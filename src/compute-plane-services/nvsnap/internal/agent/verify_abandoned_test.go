@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -97,5 +98,17 @@ func TestResolveAbandonedVerifies(t *testing.T) {
 	s := fnstatus.Project([]corev1.ConfigMap{*cm})["ns-deleted"]
 	if s.State != fnstatus.StateAbandoned || s.Method != "" || !strings.HasPrefix(s.Reason, "abandoned: namespace deleted") {
 		t.Errorf("status of an abandoned capture: state %q, method %q, reason %q", s.State, s.Method, s.Reason)
+	}
+}
+
+// The abandon reason says what happens next: captured again on the next
+// deployment within the attempts, cold until retirement past them.
+func TestAbandonReasonSaysWhatComesNext(t *testing.T) {
+	if r := abandonReason("ns", map[string]string{"captures": "1"}); !strings.Contains(r, "next deployment captures it again") {
+		t.Errorf("within the attempts: %q", r)
+	}
+	r := abandonReason("ns", map[string]string{"captures": strconv.Itoa(criuGroupMaxCaptures)})
+	if strings.Contains(r, "captures it again") || !strings.Contains(r, "until this record is retired, 7 days") {
+		t.Errorf("past the attempts: %q", r)
 	}
 }

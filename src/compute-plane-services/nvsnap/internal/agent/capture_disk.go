@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -350,6 +351,13 @@ func (a *Agent) diskFindings(procBase string, initPID int, pids []int, pod, cont
 	if err != nil {
 		f.Severity, f.Detail = preflightBlock, err.Error()+"; the capture is skipped rather than risk filling the checkpoint disk"
 		return []PreflightFinding{f}
+	}
+	if size > room {
+		// dumpBytes stops counting past room; the whole estimate tells how
+		// much a node must free for the capture (noteCaptureShortfall).
+		if full, err := a.dumpBytes(procBase, initPID, pids, math.MaxInt64); err == nil {
+			size = full
+		}
 	}
 	f.DiskBytes, f.DiskRoom = size, room
 	if size > room {

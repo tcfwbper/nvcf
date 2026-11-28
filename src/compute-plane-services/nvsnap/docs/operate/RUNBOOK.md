@@ -26,6 +26,7 @@ records are in `nvsnap-system`.
 - [NvsnapCaptureStuckVerifying](#nvsnapcapturestuckverifying)
 - [Workloads whose NCCL uses RDMA (`webhook.gpushareIBV`)](#workloads-whose-nccl-uses-rdma-webhookgpushareibv)
 - [Checkpoint disk (`agent.captureDiskKeepPercent`)](#checkpoint-disk-agentcapturediskkeeppercent)
+  - [Record retirement](#record-retirement)
 - [Node model cache](#node-model-cache)
 <!-- /toc -->
 
@@ -232,7 +233,8 @@ until the driver recovers them (minutes).
 A capture `failed`, its pods never started under the GPU library
 (`gpushare-failed`), or it restored but its pods never served
 (`unverified`). The configuration's next deployment captures again, up to
-three times.
+three times; past them it starts cold until its record is retired, 7 days
+after its last use ([Record retirement](#record-retirement)).
 
 - The capture: `kubectl get events -A --field-selector reason=NvsnapCaptureFailed`,
   then [follow it](#following-one-capture-or-restore). The record's
@@ -417,9 +419,14 @@ What the agent does:
   - any part can't be measured (GPU memory unreadable, for example);
   - a member's host checks did not run, or its node sent no disk check (its agent has the check off or predates it).
 
-  The check keeps no state, and the on-demand preflight report changes nothing.
+  The check itself keeps no state, and the on-demand preflight report (`GET /v1/capture-preflight/<namespace>/<pod>`,
+  or the per-member `GET /v1/capture-preflight/pod/<namespace>/<pod>`) changes nothing. Only a capture's own
+  preflight, which asks each member's node with `capture=1`, makes a refused member's node note the free space the
+  capture needed; a later sweep may retire records for it ([Record retirement](#record-retirement)).
 - **While the filesystem has less than the setting plus 10 points free:** the reaper retires checkpoints no record names after 15 minutes instead of 3 hours. Checkpoints of a capture still running are kept.
 - **Records abandoned during verification** (their namespace is gone) no longer keep their checkpoints.
+- **Records unused for a week, and least recently used ones on a node a capture found short,** are retired (see
+  [Record retirement](#record-retirement)), and the reaper reclaims their checkpoints.
 - **A retired instance capture's catalog row** is deleted through nvsnap-server, from a tombstone in `<checkpoint dir>/.catalog-pending/`:
   - It is retried after each sweep's local cleanup, least recently tried first, within 2 minutes per sweep, for up to 7 days.
   - A lone capture's row is left alone: nvsnap-server deletes by hash, and a lone capture shares its hash with later captures of its configuration.
@@ -431,7 +438,32 @@ Checks:
 
 - How full the filesystem is, from the agent: `kubectl -n nvsnap-system exec <agent> -c agent -- nsenter -t 1 -m -- df -h /var/lib/containers`.
 - What a capture would write, without capturing: the `disk` findings of `GET /v1/capture-preflight/<namespace>/<rank 0 pod>` on any agent.
-- Checkpoints still named by a `complete` record stay until that record is deleted. For a function that no longer exists, delete its record, then delete its checkpoints through nvsnap-server's `DELETE /api/v1/checkpoints/{id}`. That also removes the agents' and peers' copies and the catalog row.
+- Checkpoints still named by a `complete` record stay until that record is retired (below) or deleted by hand. To free them at once, delete the record; the reaper then removes its checkpoints on every node, their L2 copies and catalog rows.
+
+### Record retirement
+
+The agents retire group records on their node sweep (every 10 minutes); the reaper then reclaims what those records
+named. Each retirement logs `record retirement: retired the record` with `record`, `reason` and `lastUse`, and counts
+`nvsnap_records_retired_total{reason}`.
+
+- **`idle`:** a configuration whose records are all in a final state (`complete`, `failed`, `restore-failed`,
+  `gpushare-failed`, or `verifying` with `abandonedAt`) and that has had no capture, verification or restore for 7
+  days. It starts cold once if it comes back, and is captured again with its attempts counted afresh.
+- **`disk`:** when a capture's own preflight finds a node's checkpoint disk too small for a member, that node notes
+  the free space the capture needed: the kept-free reserve plus the member's whole estimate
+  (`<checkpoint dir>/.disk-wanted`, acted on for an hour, until that much is free). Each sweep counts what is free and
+  what the reaper is about to remove (records the idle pass or an earlier sweep retired), then retires the
+  configurations with complete captures on that node, least recently used first, until their checkpoints there cover
+  the rest; the reaper removes them in the same sweep. The refused capture is not retried: its instance serves cold, and the next
+  capture of a configuration on that node has the room. A low filesystem alone retires nothing.
+- **Never retired:** a record being captured or verified; one whose age nothing tells; for `disk`, one used within
+  the last hour or one a pod on the node restores from. A configuration's identity pool is retired whole, highest
+  slot first, so the slots it keeps have no gap.
+- **A delete names the record's resourceVersion:** a record a restore or capture updated since the sweep read it is
+  kept. A restore admitted from a retired record still runs; its checkpoint is in use on its node.
+- **Still short after a `disk` sweep:** the agent logs `record retirement: the checkpoint disk is still short` with
+  `needed` and `freed`. Every remaining capture on the node is in use or was used within the hour; free space by
+  other means or wait.
 
 ## Node model cache
 

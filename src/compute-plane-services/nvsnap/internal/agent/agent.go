@@ -360,6 +360,10 @@ type Agent struct {
 	// railsFetches counts the fetches this node's rails pod runs
 	// (railsFetchStarted).
 	railsFetchMu sync.Mutex
+	// diskNoteMu serializes the disk note's read, compare, write and
+	// removal (record_retire.go): member preflights of one node run at
+	// once.
+	diskNoteMu   sync.Mutex
 	railsFetches int
 	// checkpointing holds the pods being checkpointed (namespace/pod).
 	checkpointing sync.Map

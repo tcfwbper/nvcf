@@ -281,6 +281,14 @@ var (
 		Help:      "Node model cache operations by kind (harvest, fetch, evict) and result (ok, error, skipped).",
 	}, []string{"op", "result"})
 
+	// RecordsRetired counts the group records the agents retired, by
+	// reason: idle (unused a week) or disk (a node's checkpoint disk short).
+	RecordsRetired = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "records_retired_total",
+		Help:      "Group records retired, by reason (idle, disk); the reaper then reclaims their checkpoints.",
+	}, []string{"reason"})
+
 	// ModelCacheBytes counts the bytes harvests and fetches wrote.
 	ModelCacheBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
@@ -295,7 +303,7 @@ var lifecycleCollectors = []prometheus.Collector{
 	PodReadySeconds, PodStartSeconds, TeardownOutcomes, TeardownSeconds,
 	CaptureRecords, CaptureRecordOldestSeconds, CaptureRecordsUnrestored, InventoryLeader, InventoryScanTimestamp,
 	Admissions, WebhookRequests, WebhookSeconds, GPUProbes, BuildInfo,
-	ModelCacheInits, ModelCacheOps, ModelCacheBytes,
+	ModelCacheInits, ModelCacheOps, ModelCacheBytes, RecordsRetired,
 }
 
 // Ranks buckets an instance size: the label stays bounded for instances of
@@ -532,6 +540,12 @@ func CountModelCacheInit(result string) {
 // evict) by result, held on first sight.
 func CountModelCacheOp(op, result string) {
 	count("model_cache_operations", ModelCacheOps, op, result)
+}
+
+// CountRecordRetired counts a group record retired for reason, held on
+// first sight.
+func CountRecordRetired(reason string) {
+	count("records_retired", RecordsRetired, reason)
 }
 
 // AddModelCacheBytes adds the n bytes op wrote, held on first sight.

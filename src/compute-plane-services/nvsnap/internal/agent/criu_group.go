@@ -857,7 +857,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	}
 	// Everything that would fail the capture, found before it is claimed:
 	// a capture that fails stops the instance and uses an attempt.
-	findings := a.capturePreflight(ctx, ranks, companions, companionContainers, log)
+	findings := a.capturePreflight(withCaptureIntent(ctx), ranks, companions, companionContainers, log)
 	for _, f := range findings {
 		fl := log.WithFields(logrus.Fields{"member": f.Pod, "container": f.Container, "check": f.Check, "severity": f.Severity})
 		if f.Severity == preflightInfo {

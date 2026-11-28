@@ -52,6 +52,7 @@ function or checkpoint label: those are in the summary lines.
 | `nvsnap_model_cache_inits_total` | counter | `result` |
 | `nvsnap_model_cache_operations_total` | counter | `op`, `result` |
 | `nvsnap_model_cache_bytes_total` | counter | `op` |
+| `nvsnap_records_retired_total` | counter | `reason` |
 
 Labels:
 
@@ -61,6 +62,9 @@ Labels:
   - `nvsnap_model_cache_operations_total{op,result}`: `op` is `harvest`, `fetch` or `evict`; `result` is `ok`,
     `error` or `skipped` (no room).
   - `nvsnap_model_cache_bytes_total{op}`: bytes written by `harvest` and `fetch`.
+- `nvsnap_records_retired_total{reason}`: group records the agents retired; the reaper then reclaims their
+  checkpoints. `idle`: unused for 7 days. `disk`: retired least recently used first for a node whose checkpoint
+  disk was short.
 - `method`: `criu` (restored from a CRIU capture), `cachedir` (seeded from a
   cachedir capture, the fallback), `cold`.
 - `gpu`: the node's GPU product (`nvidia.com/gpu.product`).

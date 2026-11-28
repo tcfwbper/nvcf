@@ -35,6 +35,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
@@ -613,6 +614,27 @@ func (a *Agent) capturePreflight(ctx context.Context, ranks, companions []*corev
 	return append(fs, nodeDiskFindings(fs)...)
 }
 
+// hostPreflightOf is the node's host checks podPreflightHandler runs; a
+// variable for tests.
+var hostPreflightOf = (*Agent).hostPreflight
+
+// captureQuery marks the per-pod preflight a capture runs, as opposed to an
+// on-demand report: the member's node then notes the room the capture
+// lacks (noteCaptureShortfall).
+const captureQuery = "capture"
+
+type captureIntentKey struct{}
+
+// withCaptureIntent marks ctx as a capture's own preflight.
+func withCaptureIntent(ctx context.Context) context.Context {
+	return context.WithValue(ctx, captureIntentKey{}, true)
+}
+
+func captureIntent(ctx context.Context) bool {
+	v, _ := ctx.Value(captureIntentKey{}).(bool)
+	return v
+}
+
 // fetchHostPreflight runs the host checks of a member on its node's agent.
 func (a *Agent) fetchHostPreflight(ctx context.Context, pod *corev1.Pod, container string) ([]PreflightFinding, error) {
 	base, err := a.peerAgentURL(ctx, pod.Spec.NodeName)
@@ -620,6 +642,9 @@ func (a *Agent) fetchHostPreflight(ctx context.Context, pod *corev1.Pod, contain
 		return nil, err
 	}
 	u := fmt.Sprintf("%s/v1/capture-preflight/pod/%s/%s?container=%s", base, url.PathEscape(pod.Namespace), url.PathEscape(pod.Name), url.QueryEscape(container))
+	if captureIntent(ctx) {
+		u += "&" + captureQuery + "=1"
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
 	if err != nil {
 		return nil, err
@@ -643,10 +668,15 @@ func (a *Agent) fetchHostPreflight(ctx context.Context, pod *corev1.Pod, contain
 // podPreflightHandler serves the host checks of a pod on this node.
 func (a *Agent) podPreflightHandler(w http.ResponseWriter, r *http.Request) {
 	v := mux.Vars(r)
-	fs, err := a.hostPreflight(r.Context(), v["namespace"], v["pod"], r.URL.Query().Get("container"))
+	fs, err := hostPreflightOf(a, r.Context(), v["namespace"], v["pod"], r.URL.Query().Get("container"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
+	}
+	// Only a capture's own preflight asks this node to make room for it
+	// (record_retire.go); an on-demand report changes nothing.
+	if r.URL.Query().Get(captureQuery) == "1" {
+		a.noteCaptureShortfall(fs, time.Now())
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(fs)

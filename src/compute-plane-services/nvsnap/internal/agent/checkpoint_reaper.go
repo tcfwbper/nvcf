@@ -196,8 +196,20 @@ func (a *Agent) retirableCachedirCaptures(ctx context.Context, pods []corev1.Pod
 
 // reapCheckpoints retires this node's dead checkpoints and their L2 copies.
 func (a *Agent) reapCheckpoints(ctx context.Context, pods []corev1.Pod, now time.Time) {
+	// Records first (record_retire.go): what a retired record named is
+	// unnamed for the sweep below.
+	freeing := false
+	if records, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).List(ctx,
+		metav1.ListOptions{LabelSelector: "app.kubernetes.io/managed-by=nvsnap"}); err != nil {
+		a.log.WithError(err).Warn("record retirement: cannot list the records; retiring none this sweep")
+	} else {
+		a.retireIdleRecords(ctx, records.Items, now)
+		// What the idle pass retired is no longer named, and retireForDisk
+		// counts it among what the reaper is about to free.
+		freeing = a.retireForDisk(ctx, records.Items, pods, now)
+	}
 	age := checkpointRetireAge
-	if a.checkpointDiskLow() {
+	if freeing || a.checkpointDiskLow() {
 		age = pressureRetireAge
 	}
 	// Local space first; the catalog retries after it, within a budget,

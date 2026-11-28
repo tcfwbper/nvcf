@@ -18,6 +18,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,14 +64,12 @@ func (c *criuAutoRestorer) abandonVerify(ctx context.Context, key, ns string, no
 		marked bool
 		data   map[string]string
 	)
-	reason := fmt.Sprintf("abandoned: namespace %s was removed before a restore of this capture served; "+
-		"the configuration's next deployment captures it again", ns)
 	if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		marked = false
 		if d["state"] != criuGroupStateVerifying || d["sourceNamespace"] != ns || d[groupAbandonedKey] != "" {
 			return false // verified, captured again, or marked by another agent
 		}
-		d[groupAbandonedKey], d["reason"] = now.UTC().Format(time.RFC3339), reason
+		d[groupAbandonedKey], d["reason"] = now.UTC().Format(time.RFC3339), abandonReason(ns, d)
 		marked = true
 		data = make(map[string]string, len(d))
 		for k, v := range d {
@@ -84,6 +83,19 @@ func (c *criuAutoRestorer) abandonVerify(ctx context.Context, key, ns string, no
 	if marked {
 		c.observeAbandoned(ctx, key, ns, data, now)
 	}
+}
+
+// abandonReason is the reason recorded for the abandoned capture d of
+// namespace ns: what happens to its configuration next. Within its capture
+// attempts the next deployment captures it again (groupRecaptures); past
+// them only the record's retirement once idle (record_retire.go) does.
+func abandonReason(ns string, d map[string]string) string {
+	next := "the configuration's next deployment captures it again"
+	if n, _ := strconv.Atoi(d["captures"]); n >= criuGroupMaxCaptures {
+		next = fmt.Sprintf("the configuration has used its %d capture attempts and starts cold until this record is retired, %d days after its last use",
+			criuGroupMaxCaptures, int(idleRecordAge/(24*time.Hour)))
+	}
+	return fmt.Sprintf("abandoned: namespace %s was removed before a restore of this capture served; %s", ns, next)
 }
 
 // observeAbandoned records a capture abandoned before its verification:
