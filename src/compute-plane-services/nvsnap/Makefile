@@ -29,7 +29,7 @@ nvsnap-server:
 	CGO_ENABLED=0 GOOS=linux go build $(GO_FLAGS) -o $(BUILD_DIR)/nvsnap-server ./cmd/nvsnap-server
 
 
-# Build the agent image the way it ships: Dockerfile.app on the CRIU base
+# Build the agent image on a base built from this tree (docker/agent/Dockerfile)
 # (scripts/build-agent.sh; registry and version from scripts/versions.sh or
 # NVSNAP_REGISTRY / NVSNAP_APP_VERSION).
 docker-build:

@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# The nvsnap agent image is built whole from docker/agent/Dockerfile: its CRIU
+# and gpushare from the same commit as its Go agent. This checks that rule
+# (scripts/check-agent-dockerfile.sh) and builds the image for amd64 the way
+# the release pipeline does (the nvsnap root as context, default arguments),
+# so a change that breaks the build fails here rather than in a release.
+# Nothing is pushed. arm64 is left to the release pipeline's native runner: an
+# emulated CRIU build would take too long here.
+
+name: nvsnap agent image
+
+on:
+  push:
+    branches: [main, 'release-**']
+    paths: &paths
+      - 'src/compute-plane-services/nvsnap/docker/agent/**'
+      - 'src/compute-plane-services/nvsnap/scripts/versions.sh'
+      - 'src/compute-plane-services/nvsnap/scripts/check-agent-dockerfile.sh'
+      - 'src/compute-plane-services/nvsnap/scripts/restore-bundle-init.sh'
+      - 'src/compute-plane-services/nvsnap/.dockerignore'
+      - '.github/workflows/nvsnap-agent-image.yml'
+  pull_request:
+    branches: [main, 'release-**']
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nvsnap-agent-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: check and build the agent image (amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: src/compute-plane-services/nvsnap
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: One Dockerfile, pinned CRIU
+        run: scripts/check-agent-dockerfile.sh
+
+      - name: Build the whole image
+        run: |
+          docker build --platform linux/amd64 --build-arg APP_VERSION=ci-check \
+            -f docker/agent/Dockerfile -t nvsnap-agent:ci-check .
+
+      - name: The image records what its base was built from
+        run: |
+          cid="$(docker create nvsnap-agent:ci-check)"
+          docker cp "$cid:/criu-bundle/BASE_BUILD_INFO" BASE_BUILD_INFO
+          docker cp "$cid:/criu-bundle/BUNDLE_VERSION" BUNDLE_VERSION
+          docker rm "$cid" >/dev/null
+          cat BASE_BUILD_INFO BUNDLE_VERSION
+          . scripts/versions.sh
+          grep -qx "criu_ref=$NVSNAP_CRIU_REF" BASE_BUILD_INFO
+          want="$(cd docker/agent/gpushare && cat Makefile *.c *.h *.map | sha256sum | cut -c1-64)"
+          grep -qx "gpushare_src_sha256=$want" BASE_BUILD_INFO
+          grep -qx ci-check BUNDLE_VERSION

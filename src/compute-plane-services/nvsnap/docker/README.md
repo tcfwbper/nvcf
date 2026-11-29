@@ -10,11 +10,16 @@ Dockerfiles for every shipped image. Built by [`ci/build-image.sh`](../ci/build-
 
 ## Image map
 
-**Agent (two-stage: heavy base + fast app)**
+**Agent**
 
-- [`agent/Dockerfile.base`](agent/) — CRIU + system deps; changes rarely.
-- [`agent/Dockerfile.app`](agent/) — Go binaries layered on the base; the
-  one you rebuild most.
+- [`agent/Dockerfile`](agent/Dockerfile): the whole agent image from this tree.
+  Its base stages build CRIU (the fork and commit `scripts/versions.sh` pins),
+  the gpushare libraries and the cuda-checkpoint CLI; its final stage adds the
+  Go binaries. A default build builds both from one commit, as the release
+  pipeline does; `--target base` builds the base alone, and
+  `--build-arg BASE_IMAGE=<base>` reuses one for local iteration (the base must
+  carry `/criu-bundle/BASE_BUILD_INFO`). `scripts/check-agent-dockerfile.sh`
+  keeps it the only agent Dockerfile, its CRIU pin equal to `versions.sh`.
 
 **Services**
 

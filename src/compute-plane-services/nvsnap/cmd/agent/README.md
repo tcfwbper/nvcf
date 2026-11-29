@@ -14,7 +14,7 @@ mutating admission webhook when `--webhook` is set.
 
 - The agent DaemonSet in [`deploy/helm/nvsnap`](../../deploy/helm/nvsnap/);
   the chart's values become the flags.
-- Built by [`docker/agent/Dockerfile.app`](../../docker/agent/Dockerfile.app), the
+- Built by [`docker/agent/Dockerfile`](../../docker/agent/Dockerfile), the
   Makefile `agent` target and the root `BUILD.bazel` `nvsnap_agent_image`.
 - Entry point: `main.go:main`. Subcommands the agent runs as helper
   processes (`main.go` dispatches on `os.Args[1]`):

@@ -46,7 +46,7 @@ import (
 
 const (
 	// gpuProbeTool is the agent image's copy of the node bundle's GPU tool
-	// (docker/agent/Dockerfile.base): the probe runs in the agent, not in
+	// (docker/agent/Dockerfile): the probe runs in the agent, not in
 	// the workload.
 	gpuProbeTool = "/criu-bundle/" + gpushareToolName
 	// eventGPUFault is the reason of the Warning event on the node.

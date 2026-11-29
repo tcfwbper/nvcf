@@ -17,7 +17,7 @@ on:
     paths: &paths
       - 'src/compute-plane-services/nvsnap/docker/agent/gpushare/**'
       - 'src/compute-plane-services/nvsnap/tests/gpushare/**'
-      - 'src/compute-plane-services/nvsnap/docker/agent/Dockerfile.base'
+      - 'src/compute-plane-services/nvsnap/docker/agent/Dockerfile'
       - 'src/compute-plane-services/nvsnap/scripts/check-gpushare-build.sh'
       - '.github/workflows/nvsnap-gpushare.yml'
   pull_request:
@@ -59,7 +59,7 @@ jobs:
         shell: bash
         run: |
           nvsnap=src/compute-plane-services/nvsnap
-          cuda="$(awk '/^FROM .* AS cuda-headers$/ { print $(NF-2) }' "$nvsnap/docker/agent/Dockerfile.base")"
+          cuda="$(awk '/^FROM .* AS cuda-headers$/ { print $(NF-2) }' "$nvsnap/docker/agent/Dockerfile")"
           hdr="$(mktemp -d)"
           cid="$(docker create "$cuda")"
           docker cp "$cid:/usr/local/cuda/include/cuda.h" "$hdr/cuda.h"

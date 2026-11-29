@@ -8,7 +8,7 @@
 #
 # <component> is one of:
 #   base server blobstore l2-wait        # self-contained / CRIU
-#   agent                                # layer on the base image
+#   agent                                # base and Go binaries, one commit
 #
 # Tags come from scripts/versions.sh (the single source of truth). The
 # build is idempotent: if the target tag already exists in the registry
@@ -44,26 +44,6 @@ push_img() { [ "$PUSH" = "1" ] && "$BUILDER" push "$1" || echo "[build-image] PU
 # guard_ref: fail loud if a fork ref isn't pinned (don't guess a branch).
 guard_ref() { [ -n "$2" ] || { echo "[build-image] $1 is unset — pin the fork ref in scripts/versions.sh" >&2; exit 2; }; }
 
-# clone_fork: shallow-check-out a fork at a ref into $1.
-#
-# Fetch rather than `clone --branch`: -b takes a branch or tag name and rejects
-# a commit id, so it cannot reach NVSNAP_CRIU_REF, which is pinned to a SHA for
-# reproducibility. `fetch <ref>` accepts all three, so one path serves every
-# fork here (the others are pinned to branch names). Matches how
-# scripts/build-agent.sh reaches the same ref.
-clone_fork() {
-    local dst="$1" repo="$2" ref="$3"
-    mkdir -p "$dst"
-    git -C "$dst" init -q
-    git -C "$dst" remote add origin "$repo"
-    git -C "$dst" fetch --depth 1 origin "$ref" || {
-        echo "[build-image] fetch $ref from $repo failed" >&2
-        echo "[build-image] a commit ref must be the full 40-char SHA; an abbreviated one is not a ref name" >&2
-        exit 2
-    }
-    git -C "$dst" checkout -q FETCH_HEAD
-}
-
 build() {
     local img="$1"; shift
     if [ "${NO_SKIP:-0}" != "1" ] && exists "$img"; then
@@ -91,31 +71,28 @@ case "$COMPONENT" in
         -f docker/nvsnap-l2-wait/Dockerfile
     ;;
 
-  # ── base: CRIU bundle (context = docker/agent + cloned criu-src) ────
+  # ── base: the agent image's base stages (docker/agent/Dockerfile) ──
   base)
     base_img="$REG/nvsnap-agent-base:$NVSNAP_BASE_VERSION"
     if [ "${NO_SKIP:-0}" != "1" ] && exists "$base_img"; then
         echo "[build-image] $base_img already exists; skipping."; exit 0
     fi
     guard_ref NVSNAP_CRIU_REF "$NVSNAP_CRIU_REF"
-    ctx="$ROOT/docker/agent"
-    trap 'rm -rf "$ctx/criu-src"' EXIT
-    rm -rf "$ctx/criu-src"
-    clone_fork "$ctx/criu-src" "$NVSNAP_CRIU_REPO" "$NVSNAP_CRIU_REF"
-    ( cd "$ctx" && bud -f Dockerfile.base -t "$base_img" . )
+    bud -f docker/agent/Dockerfile --target base \
+        --build-arg NVSNAP_CRIU_REPO="$NVSNAP_CRIU_REPO" --build-arg NVSNAP_CRIU_REF="$NVSNAP_CRIU_REF" \
+        -t "$base_img" .
     push_img "$base_img"
     ;;
 
-  # ── agent: app layer over base + dep images (context = repo root) ───
+  # ── agent: base and Go binaries from this commit (context = nvsnap root) ──
+  # The whole image, as the release pipeline builds it: its CRIU and gpushare
+  # come from this tree, never from a published base.
   agent)
     img="$REG/nvsnap-agent:$NVSNAP_APP_VERSION"
     if [ "${NO_SKIP:-0}" != "1" ] && exists "$img"; then echo "[build-image] $img exists; skipping."; exit 0; fi
-    # Dockerfile.app's final stage COPYs cuda-checkpoint-wrapper.sh from
-    # the context root; stage it there for the build, then clean up.
-    cp docker/agent/cuda-checkpoint-wrapper.sh ./cuda-checkpoint-wrapper.sh
-    trap 'rm -f "$ROOT/cuda-checkpoint-wrapper.sh"' EXIT
-    bud -f docker/agent/Dockerfile.app \
-        --build-arg BASE_IMAGE="$REG/nvsnap-agent-base:$NVSNAP_BASE_VERSION" \
+    guard_ref NVSNAP_CRIU_REF "$NVSNAP_CRIU_REF"
+    bud -f docker/agent/Dockerfile \
+        --build-arg NVSNAP_CRIU_REPO="$NVSNAP_CRIU_REPO" --build-arg NVSNAP_CRIU_REF="$NVSNAP_CRIU_REF" \
         --build-arg APP_VERSION="$NVSNAP_APP_VERSION" \
         -t "$img" .
     push_img "$img"

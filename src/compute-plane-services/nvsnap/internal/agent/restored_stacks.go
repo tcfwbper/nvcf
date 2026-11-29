@@ -42,7 +42,7 @@ const (
 	diagnosticsDir = ".diagnostics"
 )
 
-// pySpyPath is py-spy in the agent image (Dockerfile.app); a variable for
+// pySpyPath is py-spy in the agent image (docker/agent/Dockerfile); a variable for
 // tests.
 var pySpyPath = "/usr/local/bin/py-spy"
 

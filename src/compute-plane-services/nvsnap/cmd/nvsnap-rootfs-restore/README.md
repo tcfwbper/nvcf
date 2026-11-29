@@ -24,7 +24,7 @@ none of this binary's environment reaches such a pod.
   which sets the container command and the `NVSNAP_*` environment this
   binary reads.
 - Built into the agent image by
-  [`docker/agent/Dockerfile.app`](../../docker/agent/Dockerfile.app) and reaches the pod
+  [`docker/agent/Dockerfile`](../../docker/agent/Dockerfile) and reaches the pod
   through the node bundle mount
   ([`internal/webhook/bundle_mount.go`](../../internal/webhook/bundle_mount.go)).
 - Entry point: `main.go:main`.

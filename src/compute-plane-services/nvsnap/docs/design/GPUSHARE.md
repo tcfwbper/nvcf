@@ -19,7 +19,7 @@ valid. `nvsnap-gpu-suspend` drives the shim and the CUDA checkpoint API.
 ![The memory gpushare releases before the driver checkpoint and re-creates after the restore](../figures/nvsnap-gpushare-memory.svg)
 
 Sources: `docker/agent/gpushare/`; tests: `tests/gpushare/`. Both binaries
-are built in the agent base image (`Dockerfile.base`, `gpushare-builder`
+are built in the agent image's base stages (`docker/agent/Dockerfile`, `gpushare-builder`
 stage, CUDA 13 headers) and installed in `/criu-bundle/`. `make
 check-gpushare` (and the `nvsnap gpushare` workflow) compiles them and the
 tests for amd64 and arm64 with warnings as errors.

@@ -4,7 +4,7 @@
 #
 # Compile libnvsnap_gpushare.so and nvsnap-gpu-suspend
 # with warnings as errors, once per platform, the way the agent base image
-# builds them (Dockerfile.base, gpushare-builder stage: Rocky Linux 8 with the
+# builds them (docker/agent/Dockerfile, gpushare-builder stage: Rocky Linux 8 with the
 # CUDA driver API header), and fail if any needs a newer glibc than workload
 # images are documented to provide. Then compile the gpushare GPU tests in the CUDA image. Needs Docker,
 # and QEMU binfmt for a foreign platform; no GPU.
@@ -14,12 +14,12 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-df="$root/docker/agent/Dockerfile.base"
+df="$root/docker/agent/Dockerfile"
 # The image is the word before AS: a FROM line may carry --platform first.
 builder="$(awk '/^FROM .* AS gpushare-builder$/ { print $(NF-2) }' "$df")"
 cuda="$(awk '/^FROM .* AS cuda-headers$/ { print $(NF-2) }' "$df")"
 if [ -z "$builder" ] || [ -z "$cuda" ]; then
-    echo "check-gpushare-build: no 'AS gpushare-builder' or 'AS cuda-headers' stage in Dockerfile.base" >&2
+    echo "check-gpushare-build: no 'AS gpushare-builder' or 'AS cuda-headers' stage in docker/agent/Dockerfile" >&2
     exit 1
 fi
 # Workload images must provide this glibc or newer (docs/design/GPUSHARE.md).

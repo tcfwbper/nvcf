@@ -32,11 +32,16 @@ workloads is gpushare (`LD_PRELOAD`), which multi-GPU CRIU capture needs.
 # 1. Clone the CRIU fork as a sibling (scripts auto-discover ../criu).
 git clone -b criu-dev https://github.com/balajinvda/criu ../criu
 
-# 2. Build the base image: CRIU, cuda_plugin and gpushare.
+# 2. Build the base image: CRIU, cuda_plugin and gpushare (the base stages of
+#    docker/agent/Dockerfile).
 BASE_VERSION=dev ./scripts/build-agent.sh base
 
-# 3. Build the agent image on top of the base (docker/agent/Dockerfile.app).
+# 3. Build the agent image on top of that base (the same Dockerfile; the app
+#    build refuses a base built from other gpushare sources).
 BASE_VERSION=dev APP_VERSION=dev ./scripts/build-agent.sh app
+
+# A release builds the whole image in one go, base included:
+#   docker build -f docker/agent/Dockerfile .
 ```
 
 Glibc: the base is `ubuntu:22.04` (glibc 2.35) and criu carries its own

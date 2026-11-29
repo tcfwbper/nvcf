@@ -21,7 +21,7 @@ the hold container of a block-storage download Job.
   block-storage download Job's pod running until the agent has copied the
   staged tree.
 - Built with `gcc -static` in
-  [`docker/agent/Dockerfile.app`](../../docker/agent/Dockerfile.app).
+  [`docker/agent/Dockerfile`](../../docker/agent/Dockerfile).
 - Compiled and run by the tests here and by the agent's cold-start tests
   (`internal/agent/cold_start_test.go`).
 

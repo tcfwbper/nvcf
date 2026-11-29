@@ -1,12 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# NVSNAP Agent Base Image
-# Contains: CRIU, system dependencies, static tools
-# This image changes rarely and should be cached/pushed to registry
+# NVSNAP agent image, built whole from this tree.
 #
-# Build: docker build -t nvsnap-agent-base:latest -f Dockerfile.base .
-# Usage: FROM nvsnap-agent-base:latest in Dockerfile.app
+# One Dockerfile for every builder (the release pipeline, ci/build-image.sh,
+# scripts/build-agent.sh), with the nvsnap directory as its context. The base
+# stages build CRIU, the gpushare libraries and the cuda-checkpoint CLI; the
+# final stage adds the Go binaries. A default build builds both from the same
+# commit, so a release can never pair the agent with an older CRIU or gpushare.
+#
+#   docker build -f docker/agent/Dockerfile .                 # the image
+#   docker build -f docker/agent/Dockerfile --target base .   # the base only
+#   docker build -f docker/agent/Dockerfile \
+#       --build-arg BASE_IMAGE=<base built from this tree> .  # local iteration
+#
+# BASE_IMAGE names the stage the final image builds on: "base" (below) by
+# default, or a prebuilt base, which must carry /criu-bundle/BASE_BUILD_INFO.
+ARG BASE_IMAGE=base
 
 # nvsnap-cuda-checkpoint: our own cuda-checkpoint CLI, built from source on
 # the public CUDA driver checkpoint API (cuCheckpointProcess*). Replaces the
@@ -16,7 +26,7 @@
 # image supplies cuda.h and the libcuda link stub; at runtime the wrapper
 # points LD_LIBRARY_PATH at the node's real driver libcuda.
 FROM nvidia/cuda:12.8.1-devel-ubuntu22.04 AS cuda-cli-builder
-COPY nvsnap-cuda-checkpoint.c /src/nvsnap-cuda-checkpoint.c
+COPY docker/agent/nvsnap-cuda-checkpoint.c /src/nvsnap-cuda-checkpoint.c
 RUN gcc -O2 -o /src/nvsnap-cuda-checkpoint /src/nvsnap-cuda-checkpoint.c \
         -I/usr/local/cuda/include -L/usr/local/cuda/lib64/stubs -lcuda && \
     strings /src/nvsnap-cuda-checkpoint | grep -q "nvsnap-cuda-checkpoint" \
@@ -36,8 +46,29 @@ FROM --platform=$BUILDPLATFORM nvidia/cuda:13.0.3-devel-ubuntu22.04 AS cuda-head
 FROM rockylinux:8 AS gpushare-builder
 RUN dnf -y install gcc make rdma-core-devel && dnf clean all
 COPY --from=cuda-headers /usr/local/cuda/include/cuda.h /cuda/include/cuda.h
-COPY gpushare /src/gpushare
-RUN make -C /src/gpushare CUDA_INC=/cuda/include
+# Sources only: binaries from a local build would look up to date to make
+# and end up in the image, possibly for the wrong architecture.
+COPY docker/agent/gpushare/Makefile docker/agent/gpushare/*.c docker/agent/gpushare/*.h docker/agent/gpushare/*.map /src/gpushare/
+RUN make -C /src/gpushare CUDA_INC=/cuda/include && \
+    (cd /src/gpushare && cat Makefile *.c *.h *.map | sha256sum | cut -c1-64) > /src/gpushare/SOURCE_SHA256
+
+# CRIU source: the fork at the commit scripts/versions.sh pins
+# (NVSNAP_CRIU_REPO, NVSNAP_CRIU_REF; scripts/check-agent-dockerfile.sh keeps
+# the defaults below equal to it). Checked out by commit, so the build cannot
+# drift with a branch. A local build may replace this stage with a checkout:
+# --build-context criu-src=<dir> (scripts/build-agent.sh).
+FROM ubuntu:22.04 AS criu-fetch
+ARG NVSNAP_CRIU_REPO=https://github.com/balajinvda/criu.git
+ARG NVSNAP_CRIU_REF=95b7728d05a17f68454fcb880b5de3fa09b76b93
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN git init -q /criu-src && \
+    git -C /criu-src fetch --depth 1 "$NVSNAP_CRIU_REPO" "$NVSNAP_CRIU_REF" && \
+    git -C /criu-src checkout -q FETCH_HEAD && \
+    test "$(git -C /criu-src rev-parse HEAD)" = "$NVSNAP_CRIU_REF" && \
+    echo "$NVSNAP_CRIU_REF" > /criu-src/.criu-ref && \
+    rm -rf /criu-src/.git
+FROM scratch AS criu-src
+COPY --from=criu-fetch /criu-src/ /
 
 FROM ubuntu:22.04 AS criu-builder
 
@@ -72,8 +103,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy and build CRIU with io_uring fixes
-COPY criu-src /criu-src
+COPY --from=criu-src / /criu-src
 WORKDIR /criu-src
+# The commit built ("local" for a checkout passed as the criu-src context).
+RUN mkdir -p /criu-install && (cat .criu-ref 2>/dev/null || echo local) > /criu-install/criu-ref
 RUN make -j$(nproc)
 # Install CRIU binary and crit/pycriu tools
 RUN mkdir -p /criu-install/usr/local/sbin /criu-install/usr/local/lib/criu && \
@@ -151,8 +184,10 @@ RUN printf '#include <stdlib.h>\nint main(){return 0;}\n' > /tmp/true.c && \
     cp /criu-bundle/iptables-restore /criu-bundle/ip6tables-restore && \
     chmod +x /criu-bundle/iptables-restore /criu-bundle/ip6tables-restore
 
-# Final base image
-FROM ubuntu:22.04
+# Base: everything but the Go binaries. A default build continues from this
+# stage, so the image's CRIU and gpushare are always built from the same
+# commit as its agent.
+FROM ubuntu:22.04 AS base
 
 # Install runtime dependencies only
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -194,12 +229,21 @@ COPY --from=cuda-cli-builder /src/nvsnap-cuda-checkpoint /criu-bundle/cuda-check
 # Wrapper is checked into the repo (single source of truth — see CLAUDE.md
 # rule 13). Composes LD_LIBRARY_PATH from runtime-discovered $NVSNAP_CUDA_LIB_DIR
 # (set by the nvsnap-agent) + a fallback list of known driver layouts.
-COPY cuda-checkpoint-wrapper.sh /criu-bundle/cuda-checkpoint
+COPY docker/agent/cuda-checkpoint-wrapper.sh /criu-bundle/cuda-checkpoint
 RUN chmod +x /criu-bundle/cuda-checkpoint
 
 # gpushare (see gpushare-builder above).
 COPY --from=gpushare-builder /src/gpushare/libnvsnap_gpushare.so /src/gpushare/nvsnap-gpu-suspend \
     /src/gpushare/libnvsnap_ibv.so /criu-bundle/
+
+# What this base was built from: the CRIU commit and a hash of the gpushare
+# sources. The final stage refuses a base without it, and a release check
+# compares it with the tree (scripts/check-agent-dockerfile.sh).
+COPY --from=gpushare-builder /src/gpushare/SOURCE_SHA256 /tmp/gpushare-src
+COPY --from=criu-builder /criu-install/criu-ref /tmp/criu-ref
+RUN printf 'criu_ref=%s\ngpushare_src_sha256=%s\n' "$(cat /tmp/criu-ref)" "$(cat /tmp/gpushare-src)" \
+        > /criu-bundle/BASE_BUILD_INFO && \
+    rm -f /tmp/gpushare-src /tmp/criu-ref && cat /criu-bundle/BASE_BUILD_INFO
 
 # Make everything executable
 RUN chmod +x /criu-bundle/*
@@ -221,3 +265,95 @@ RUN echo "=== CRIU version ===" && /criu-bundle/criu --version && \
 # Labels
 LABEL org.opencontainers.image.title="NVSNAP Agent Base"
 LABEL org.opencontainers.image.description="Base image with CRIU and system dependencies"
+
+# ============================================================================
+# Stage 1: Build Go binaries
+# ============================================================================
+# Go binaries cross-compile natively on the build host for the target
+# architecture (amd64 system nodes, arm64 Grace GPU nodes).
+FROM --platform=$BUILDPLATFORM golang:1.26.10-bookworm AS go-builder
+ARG TARGETARCH
+
+WORKDIR /app
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o /bin/nvsnap-agent ./cmd/agent
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o /bin/nvsnap-mount-prep ./cmd/nvsnap-mount-prep
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o /bin/nvsnap-rootfs-restore ./cmd/nvsnap-rootfs-restore
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o /bin/nvsnap-helper ./cmd/nvsnap-helper
+
+# nvsnap-idle (cmd/nvsnap-idle/c) is C, built static for the target platform
+# itself; the image's gcc runs under emulation for a foreign one.
+FROM golang:1.25-bookworm AS idle-builder
+COPY cmd/nvsnap-idle/c/nvsnap-idle.c /src/nvsnap-idle.c
+RUN gcc -static -Os -Wall -Wextra -Werror -o /bin/nvsnap-idle /src/nvsnap-idle.c && strip /bin/nvsnap-idle
+
+# ============================================================================
+# Final image: the Go binaries on the base (the base stage above unless
+# BASE_IMAGE names a prebuilt one for local iteration).
+# ============================================================================
+FROM ${BASE_IMAGE}
+
+# A base built from this Dockerfile records what it was built from; an older
+# published base does not, and is refused.
+RUN test -s /criu-bundle/BASE_BUILD_INFO || \
+    (echo "the base image has no /criu-bundle/BASE_BUILD_INFO: it predates docker/agent/Dockerfile; build the base from this tree" >&2 && exit 1)
+
+# Add debugging tools
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
+    python3-pip \
+    gdb \
+    strace \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip3 install --no-cache-dir py-spy
+
+# Copy Go binaries
+COPY --from=go-builder /bin/nvsnap-agent /criu-bundle/nvsnap-agent
+COPY --from=go-builder /bin/nvsnap-mount-prep /criu-bundle/nvsnap-mount-prep
+COPY --from=go-builder /bin/nvsnap-rootfs-restore /criu-bundle/nvsnap-rootfs-restore
+# Runs the steps the webhook adds to pods, from the node bundle (cmd/nvsnap-helper).
+COPY --from=go-builder /bin/nvsnap-helper /criu-bundle/nvsnap-helper
+# The node bundle version this image stages (docs/design/
+# VERSIONED-NODE-BUNDLE.md): its tag, the same for every architecture, so
+# a pod admitted by any node's agent mounts a version its own node stages.
+ARG APP_VERSION=dev
+RUN echo "${APP_VERSION}" > /criu-bundle/BUNDLE_VERSION
+# Keeps restore placeholders and staging pods alive, from the node bundle.
+COPY --from=idle-builder /bin/nvsnap-idle /criu-bundle/nvsnap-idle
+
+# Bundle staging script: the agent DaemonSet's nvsnap-bundle-stage init
+# container runs it to copy /criu-bundle/. onto a node hostPath that the
+# rootfs L2 restore mounts as /nvsnap (nvsnap-rootfs-restore).
+COPY scripts/restore-bundle-init.sh /criu-bundle/restore-bundle-init.sh
+RUN chmod +x /criu-bundle/restore-bundle-init.sh
+
+# cuda-checkpoint wrapper: resolves the host driver library path and strips
+# any preload from the environment before exec'ing the real binary. Paths are
+# relative to the nvsnap root, so the image also builds with that directory as
+# the context and no staging step.
+COPY docker/agent/cuda-checkpoint-wrapper.sh /criu-bundle/cuda-checkpoint
+RUN chmod +x /criu-bundle/cuda-checkpoint
+# Inside a workload, where the webhook mounts this bundle read-only at
+# /criu-bundle, CRIU's CUDA plugin runs cuda-checkpoint from PATH, and the
+# workload's driver libraries are already in its loader path: in-container/,
+# first on that PATH, holds the real binary without the wrapper
+# (internal/agent/bundle_tools.go, bundlePATH).
+RUN mkdir -p /criu-bundle/in-container && \
+    ln -s ../cuda-checkpoint.real /criu-bundle/in-container/cuda-checkpoint
+
+# Create symlinks
+RUN ln -sf /criu-bundle/nvsnap-agent /usr/local/bin/nvsnap-agent && \
+    ln -sf /criu-bundle/criu /usr/local/sbin/criu && \
+    ln -sf /criu-bundle/nvsnap-mount-prep /nvsnap-mount-prep
+
+# Verify everything works
+RUN echo "=== Agent ===" && /criu-bundle/nvsnap-agent --help 2>&1 | head -3 || true && \
+    echo "=== Bundle contents ===" && ls -la /criu-bundle/
+
+# Set ENTRYPOINT (not CMD) so K8s args append properly
+ENTRYPOINT ["/criu-bundle/nvsnap-agent"]

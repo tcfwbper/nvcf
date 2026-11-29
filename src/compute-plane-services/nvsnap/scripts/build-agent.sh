@@ -14,7 +14,7 @@
 #   push-app         Push app image to registry
 #   deploy           Deploy agent to k8s cluster
 #   bump             Increment app version (v0.9.22 -> v0.9.23)
-#   sync-versions    Update K8s manifests + Dockerfile.app from versions.sh
+#   sync-versions    Update K8s manifests + docker/agent/Dockerfile from versions.sh
 #   build-and-deploy Sync + build app + push + deploy (single command)
 #   show-versions    Display current versions
 
@@ -68,7 +68,7 @@ usage() {
     echo "  push-app         - Push app image to registry"
     echo "  deploy           - Deploy agent to k8s cluster"
     echo "  bump             - Increment app version in versions.sh (v0.9.22 -> v0.9.23)"
-    echo "  sync-versions    - Update K8s manifests + Dockerfile.app from versions.sh"
+    echo "  sync-versions    - Update K8s manifests + docker/agent/Dockerfile from versions.sh"
     echo "  build-and-deploy - sync-versions + build app + push + deploy"
     echo "  full-cycle       - sync + build base + verify + push + build app + push + deploy"
     echo "  show-versions    - Display current versions from versions.sh"
@@ -186,35 +186,15 @@ build_base() {
         cache_flag="--no-cache"
     fi
 
-    # Create build context for base
-    BUILD_CTX=$(mktemp -d)
-    trap "rm -rf $BUILD_CTX" RETURN
-
-    cp "${PROJECT_ROOT}/docker/agent/Dockerfile.base" "${BUILD_CTX}/Dockerfile"
-    # Use git archive to get clean source without build artifacts
-    mkdir -p "${BUILD_CTX}/criu-src"
-    git -C "${CRIU_SRC}" archive HEAD | tar -x -C "${BUILD_CTX}/criu-src"
-
-    # nvsnap-cuda-checkpoint source (required by Dockerfile.base's
-    # cuda-cli-builder stage — built from source for x86-64/arm64, replacing
-    # the previously committed NVIDIA prebuilt binary).
-    if [ -f "${PROJECT_ROOT}/docker/agent/nvsnap-cuda-checkpoint.c" ]; then
-        cp "${PROJECT_ROOT}/docker/agent/nvsnap-cuda-checkpoint.c" "${BUILD_CTX}/nvsnap-cuda-checkpoint.c"
-    else
-        echo "ERROR: nvsnap-cuda-checkpoint.c not found at ${PROJECT_ROOT}/docker/agent/"
-        exit 1
-    fi
-
-    # Wrapper script — Dockerfile.base COPYs it into /criu-bundle/cuda-checkpoint
-    # (the wrapper that the CRIU plugin actually invokes via PATH).
-    cp "${PROJECT_ROOT}/docker/agent/cuda-checkpoint-wrapper.sh" "${BUILD_CTX}/cuda-checkpoint-wrapper.sh"
-
-    # gpushare sources (Dockerfile.base's gpushare-builder stage builds
-    # libnvsnap_gpushare.so and nvsnap-gpu-suspend from them). Sources
-    # only: binaries from a local build would look up to date to make and
-    # end up in the image, possibly for the wrong architecture.
-    mkdir -p "${BUILD_CTX}/gpushare"
-    cp "${PROJECT_ROOT}"/docker/agent/gpushare/{Makefile,*.c,*.h,*.map} "${BUILD_CTX}/gpushare/"
+    # docker/agent/Dockerfile, base stages only, with the nvsnap root as the
+    # context. CRIU comes from the checkout above, passed as the criu-src
+    # stage (git archive: its committed tree, no build artifacts), so the
+    # same pinned commit is built as the release pipeline fetches.
+    local criu_ctx
+    criu_ctx=$(mktemp -d)
+    trap "rm -rf $criu_ctx" RETURN
+    git -C "${CRIU_SRC}" archive HEAD | tar -x -C "${criu_ctx}"
+    git -C "${CRIU_SRC}" rev-parse HEAD > "${criu_ctx}/.criu-ref"
 
     # PLATFORMS with a comma builds a multi-arch manifest with buildx and
     # pushes it straight to the registry (multi-platform images cannot be
@@ -225,15 +205,24 @@ build_base() {
             $cache_flag \
             --platform "${PLATFORMS}" \
             --push \
+            --target base \
+            --build-context criu-src="${criu_ctx}" \
+            -f "${PROJECT_ROOT}/docker/agent/Dockerfile" \
             -t "${BASE_IMAGE}" \
-            "${BUILD_CTX}"
+            "${PROJECT_ROOT}"
         docker pull --platform linux/amd64 "${BASE_IMAGE}"
     else
-        docker build \
+        # The Engine's own builder: the app build reads the base from the
+        # Engine image store, which a docker-container builder cannot.
+        docker buildx build --builder default \
             $cache_flag \
             --platform "${PLATFORMS:-linux/amd64}" \
+            --load \
+            --target base \
+            --build-context criu-src="${criu_ctx}" \
+            -f "${PROJECT_ROOT}/docker/agent/Dockerfile" \
             -t "${BASE_IMAGE}" \
-            "${BUILD_CTX}"
+            "${PROJECT_ROOT}"
     fi
 
     # Verify the CRIU binary has expected PIE restorer strings
@@ -307,27 +296,24 @@ build_app() {
     echo "  OK: base CRIU verified"
     echo ""
 
-    # Create build context for app
-    BUILD_CTX=$(mktemp -d)
-    trap "rm -rf $BUILD_CTX" RETURN
-
-    cp "${PROJECT_ROOT}/docker/agent/Dockerfile.app" "${BUILD_CTX}/Dockerfile"
-
-    # Copy Go project
-    rsync -a \
-        --exclude='.git' \
-        --exclude='vendor' \
-        --exclude='bin' \
-        --exclude='docker' \
-        --exclude='placeholder' \
-        --exclude='*.tar.gz' \
-        "${PROJECT_ROOT}/" "${BUILD_CTX}/"
-
-    # cuda-checkpoint wrapper only: the real binary is built from source in
-    # the BASE image (Dockerfile.base cuda-cli-builder stage); Dockerfile.app
-    # just re-overlays the wrapper at /criu-bundle/cuda-checkpoint.
-    mkdir -p "${BUILD_CTX}/docker/agent"
-    cp "${PROJECT_ROOT}/docker/agent/cuda-checkpoint-wrapper.sh" "${BUILD_CTX}/docker/agent/"
+    # The base must be built from this tree's gpushare sources: an app image
+    # on an older base would ship the agent with a gpushare it was not
+    # qualified with. A release build (ci/build-image.sh agent, or the
+    # release pipeline) builds both from one commit and needs no check.
+    local tree_sha base_sha info_id
+    tree_sha=$(cd "${PROJECT_ROOT}/docker/agent/gpushare" && cat Makefile *.c *.h *.map | sha256sum | cut -c1-64)
+    info_id=$(docker create "${BASE_IMAGE}" 2>/dev/null) || true
+    base_sha=$( [ -n "$info_id" ] && docker cp "$info_id:/criu-bundle/BASE_BUILD_INFO" - 2>/dev/null | tar -xO 2>/dev/null | sed -n 's/^gpushare_src_sha256=//p')
+    [ -n "$info_id" ] && docker rm "$info_id" > /dev/null 2>&1
+    if [ "$base_sha" != "$tree_sha" ]; then
+        if [ "${NVSNAP_ALLOW_STALE_BASE:-0}" = "1" ]; then
+            echo "WARNING: base ${BASE_IMAGE} has gpushare ${base_sha:-unknown}, this tree ${tree_sha}; building anyway (NVSNAP_ALLOW_STALE_BASE=1)"
+        else
+            echo "ERROR: base ${BASE_IMAGE} was built from other gpushare sources (${base_sha:-no BASE_BUILD_INFO}) than this tree (${tree_sha})"
+            echo "  Rebuild it: ./scripts/build-agent.sh base. Override for an experiment only: NVSNAP_ALLOW_STALE_BASE=1"
+            exit 1
+        fi
+    fi
 
     # Support NO_CACHE=1 environment variable to force rebuild
     local cache_flag=""
@@ -343,17 +329,20 @@ build_app() {
             --push \
             --build-arg BASE_IMAGE="${BASE_IMAGE}" \
             --build-arg APP_VERSION="${APP_VERSION}" \
+            -f "${PROJECT_ROOT}/docker/agent/Dockerfile" \
             -t "${APP_IMAGE}" \
-            "${BUILD_CTX}"
+            "${PROJECT_ROOT}"
         docker pull --platform linux/amd64 "${APP_IMAGE}"
     else
-        docker build \
+        docker buildx build --builder default \
             $cache_flag \
             --platform "${PLATFORMS:-linux/amd64}" \
+            --load \
             --build-arg BASE_IMAGE="${BASE_IMAGE}" \
             --build-arg APP_VERSION="${APP_VERSION}" \
+            -f "${PROJECT_ROOT}/docker/agent/Dockerfile" \
             -t "${APP_IMAGE}" \
-            "${BUILD_CTX}"
+            "${PROJECT_ROOT}"
     fi
 
     # Verify final app image CRIU binary
@@ -470,11 +459,12 @@ sync_versions() {
 
     local files_updated=0
 
-    # --- Dockerfile.app: BASE_IMAGE default ---
-    local dockerfile="${PROJECT_ROOT}/docker/agent/Dockerfile.app"
+    # --- docker/agent/Dockerfile: the CRIU fork and commit it fetches ---
+    local dockerfile="${PROJECT_ROOT}/docker/agent/Dockerfile"
     if [ -f "$dockerfile" ]; then
-        sed -i "s|ARG BASE_IMAGE=nvcr.io/0651155215864979/ncp-dev/nvsnap-agent-base:[^ ]*|ARG BASE_IMAGE=${REGISTRY}/nvsnap-agent-base:${BASE_VERSION}|" "$dockerfile"
-        echo "  Updated: docker/agent/Dockerfile.app"
+        sed -i -e "s|^ARG NVSNAP_CRIU_REPO=.*|ARG NVSNAP_CRIU_REPO=${NVSNAP_CRIU_REPO}|" \
+               -e "s|^ARG NVSNAP_CRIU_REF=.*|ARG NVSNAP_CRIU_REF=${NVSNAP_CRIU_REF}|" "$dockerfile"
+        echo "  Updated: docker/agent/Dockerfile"
         files_updated=$((files_updated + 1))
     fi
 
