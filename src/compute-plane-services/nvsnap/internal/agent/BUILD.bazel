@@ -233,6 +233,7 @@ go_test(
         "gpushare_mx_test.go",
         "gpushare_nixl_test.go",
         "gpushare_outside_test.go",
+        "gpushare_progress_test.go",
         "gpushare_store_owner_test.go",
         "gpushare_store_reaper_test.go",
         "gpushare_test.go",

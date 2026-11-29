@@ -32,6 +32,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,6 +40,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -242,17 +244,92 @@ func gpushareToolEnv(ctx context.Context, hostPID int, env []string, timeout tim
 	cmd := exec.CommandContext(cctx, "nsenter", nsArgs...) //nolint:gosec // fixed binary; args are descriptors and tool verbs built here
 	cmd.ExtraFiles = files
 	cmd.Env = append([]string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root"}, env...)
+	return runTool(cmd, args)
+}
+
+// gpushareNoProgress is how long a run of nvsnap-gpu-suspend may print
+// nothing before it is taken as stalled and stopped. The tool prints a line
+// per pid as each step ends; the longest legitimate silence is one pid's
+// release or load of its share of the store (seconds here, minutes for a
+// large model from a cold store). A resume that waited on a process whose
+// CUDA restore had been skipped printed nothing for 51 minutes, with the
+// workload frozen, until the pod was deleted. A variable for tests.
+var gpushareNoProgress = 10 * time.Minute
+
+// runTool runs cmd, the tool with args (its context carries the run's
+// deadline): a run that prints nothing on stdout or stderr for
+// gpushareNoProgress is stopped as stalled, its whole process group killed,
+// and fails with that cause.
+func runTool(cmd *exec.Cmd, args []string) (string, error) {
 	// nsenter -p forks the tool: a deadline or a cancel must stop the tool
 	// itself, not leave it running unseen behind a killed nsenter.
 	killGroupOnCancel(cmd)
 	// Stdout only is returned (the GPU map is read from it); stderr joins
 	// it in the error so a failure carries the tool's own explanation.
 	var out, errOut bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errOut
-	if err := cmd.Run(); err != nil {
-		return out.String(), &toolError{args: args, err: err, out: boundOutput(out.String() + errOut.String())}
+	p := &progress{last: time.Now()}
+	cmd.Stdout, cmd.Stderr = &progressWriter{&out, p}, &progressWriter{&errOut, p}
+	if err := cmd.Start(); err != nil {
+		return "", &toolError{args: args, err: err}
 	}
-	return out.String(), nil
+	stalled := make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	tick := time.NewTicker(min(gpushareNoProgress/10, 10*time.Second))
+	defer tick.Stop()
+	for {
+		select {
+		case err := <-done:
+			// A run that exited on its own in the instant the limit fired
+			// keeps its success; only a failure is the stall's.
+			if err != nil {
+				select {
+				case <-stalled:
+					err = fmt.Errorf("printed nothing for %s: stalled, stopped: %w", gpushareNoProgress, err)
+				default:
+				}
+			}
+			if err != nil {
+				return out.String(), &toolError{args: args, err: err, out: boundOutput(out.String() + errOut.String())}
+			}
+			return out.String(), nil
+		case <-tick.C:
+			if p.since() >= gpushareNoProgress {
+				select {
+				case <-stalled:
+				default:
+					close(stalled)
+					_ = cmd.Cancel()
+				}
+			}
+		}
+	}
+}
+
+// progress is when a tool run last printed.
+type progress struct {
+	mu   sync.Mutex
+	last time.Time
+}
+
+func (p *progress) since() time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return time.Since(p.last)
+}
+
+// progressWriter records a write to w as progress.
+type progressWriter struct {
+	w io.Writer
+	p *progress
+}
+
+func (pw *progressWriter) Write(b []byte) (int, error) {
+	pw.p.mu.Lock()
+	pw.p.last = time.Now()
+	n, err := pw.w.Write(b)
+	pw.p.mu.Unlock()
+	return n, err
 }
 
 // toolError is a failed run of nvsnap-gpu-suspend. Its message leads with
