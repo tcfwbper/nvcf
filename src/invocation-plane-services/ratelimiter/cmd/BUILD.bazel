@@ -31,6 +31,7 @@ go_library(
         "@com_github_golang_jwt_jwt_v4//:jwt",
         "@com_github_google_uuid//:uuid",
         "@com_github_grpc_ecosystem_go_grpc_middleware_v2//interceptors/logging",
+        "@com_github_kimmachinegun_automemlimit//:automemlimit",
         "@com_github_lestrrat_go_jwx//jwk",
         "@com_github_dsx_ai_factory_nvcf_src_libraries_go_lib//pkg/nvkit/config",
         "@com_github_dsx_ai_factory_nvcf_src_libraries_go_lib//pkg/nvkit/logs",

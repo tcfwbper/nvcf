@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"time"
 
+	_ "github.com/KimMachineGun/automemlimit"
 	zlog "github.com/rs/zerolog/log"
 
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/config"

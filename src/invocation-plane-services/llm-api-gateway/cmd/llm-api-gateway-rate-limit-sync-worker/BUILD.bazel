@@ -24,6 +24,7 @@ go_library(
         "//src/invocation-plane-services/llm-api-gateway/config",
         "//src/invocation-plane-services/llm-api-gateway/ratelimitsync",
         "//src/invocation-plane-services/llm-api-gateway/telemetry",
+        "@com_github_kimmachinegun_automemlimit//:automemlimit",
         "@com_github_labstack_echo_v4//:echo",
         "@com_github_rs_zerolog//log",
     ],

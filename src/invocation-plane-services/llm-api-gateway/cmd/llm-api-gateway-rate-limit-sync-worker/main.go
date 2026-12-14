@@ -25,6 +25,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	_ "github.com/KimMachineGun/automemlimit"
 	echo "github.com/labstack/echo/v4"
 	zlog "github.com/rs/zerolog/log"
 
