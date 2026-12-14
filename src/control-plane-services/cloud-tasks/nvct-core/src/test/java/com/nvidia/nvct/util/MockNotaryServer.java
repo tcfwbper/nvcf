@@ -28,6 +28,7 @@ import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
 import java.net.URI;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import lombok.SneakyThrows;
 import org.springframework.http.HttpHeaders;
@@ -79,5 +80,15 @@ public class MockNotaryServer {
                                                        Instant issuedAt) {
         return NotaryServiceResponseTransformer.generateSignedWorkerAssertion(
                 issuer, subject, ncaId, taskId, issuedAt, OBJECT_MAPPER);
+    }
+
+    public static String generateSignedWorkerAssertion(String issuer,
+                                                       String subject,
+                                                       String ncaId,
+                                                       UUID taskId,
+                                                       Instant issuedAt,
+                                                       List<String> audiences) {
+        return NotaryServiceResponseTransformer.generateSignedWorkerAssertion(
+                issuer, subject, ncaId, taskId, issuedAt, audiences, OBJECT_MAPPER);
     }
 }

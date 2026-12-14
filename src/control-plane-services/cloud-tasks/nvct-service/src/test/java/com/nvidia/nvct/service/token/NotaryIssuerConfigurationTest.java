@@ -24,10 +24,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.nvct.configuration.NotaryJwtConfiguration;
+import com.nvidia.nvct.service.token.client.NotaryAudiencesConfiguration;
+import com.nvidia.nvct.service.token.client.NotaryClient;
 import com.nvidia.nvct.util.MockNotaryServer;
 import java.io.IOException;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -43,6 +46,8 @@ import tools.jackson.databind.json.JsonMapper;
  * drives the real validator with them. Covers both the default chain and an operator override.
  */
 class NotaryIssuerConfigurationTest {
+
+    private static final String NVCT_AUDIENCE = "nvct-api";
 
     private static final String BASE_URL = "nvct.notary.base-url";
     private static final String ISSUER_URI = "nvct.notary.jwt.issuer-uri";
@@ -121,12 +126,19 @@ class NotaryIssuerConfigurationTest {
         var decoder = new NotaryJwtConfiguration()
                 .notaryJwtDecoder(MOCK_NOTARY + "/.well-known/jwks.json");
         return new WorkerAssertionValidator(
-                decoder, new JsonMapper(), Clock.systemUTC(), issuerUri, CLIENT_ID);
+                decoder, new JsonMapper(), Clock.systemUTC(), issuerUri, CLIENT_ID, audiences());
     }
 
     private static String assertion(String issuer) {
         return MockNotaryServer.generateSignedWorkerAssertion(
-                issuer, CLIENT_ID, TEST_NCA_ID, TEST_TASK_ID_1, Instant.now());
+                issuer, CLIENT_ID, TEST_NCA_ID, TEST_TASK_ID_1, Instant.now(),
+                List.of(NVCT_AUDIENCE));
+    }
+
+    private static NotaryAudiencesConfiguration audiences() {
+        var audiences = new NotaryAudiencesConfiguration();
+        audiences.setAudiences(Map.of(NotaryClient.Audience.NVCT, NVCT_AUDIENCE));
+        return audiences;
     }
 
     private static StandardEnvironment environment(Map<String, Object> overrides) throws IOException {

@@ -20,17 +20,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 
-import com.nimbusds.jose.JWSAlgorithm;
-import com.nimbusds.jose.JWSHeader;
-import com.nimbusds.jose.crypto.ECDSASigner;
 import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.ECKey;
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
-import com.nimbusds.jwt.JWTClaimsSet;
-import com.nimbusds.jwt.SignedJWT;
 import com.nvidia.nvct.service.apikeys.ApiKeysService;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -45,6 +41,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.security.authentication.AuthenticationManagerResolver;
 import org.springframework.security.authentication.AuthenticationServiceException;
+import org.springframework.security.core.Authentication;
 import org.springframework.security.oauth2.server.resource.InvalidBearerTokenException;
 import org.springframework.security.oauth2.server.resource.authentication.BearerTokenAuthenticationToken;
 
@@ -58,6 +55,9 @@ class TrustedIssuerRefreshTest {
     private static final String ISSUER_URI_KEY = "nvct.security.jwt.trusted-issuers[0].issuer-uri";
     private static final String JWK_SET_URI_KEY =
             "nvct.security.jwt.trusted-issuers[0].jwk-set-uri";
+    private static final String PRIMARY_JWK_SET_URI_KEY =
+            "spring.security.oauth2.resourceserver.jwt.jwk-set-uri";
+    private static final String AUDIENCES_KEY = "nvct.security.jwt.audiences";
 
     private static final String OVERRIDES_SOURCE = "trusted-issuer-overrides";
 
@@ -90,7 +90,7 @@ class TrustedIssuerRefreshTest {
         OVERRIDES.put("spring.application.name", "nvct-api");
         OVERRIDES.put("spring.profiles.active", "test");
         OVERRIDES.put("spring.security.oauth2.resourceserver.jwt.issuer-uri", PRIMARY_ISS);
-        OVERRIDES.put("spring.security.oauth2.resourceserver.jwt.jwk-set-uri", JWKS);
+        OVERRIDES.put(PRIMARY_JWK_SET_URI_KEY, JWKS);
         OVERRIDES.put("spring.security.oauth2.resourceserver.jwt.jws-algorithms", "ES256");
     }
 
@@ -136,6 +136,33 @@ class TrustedIssuerRefreshTest {
         });
     }
 
+    @Test
+    void primaryAudienceAddedThenRemovedAtRuntimeAppliesWithoutRestart() throws Exception {
+        resetOverrides();
+        try (var jwks = LocalJwksServer.start(signingKey)) {
+            OVERRIDES.put(PRIMARY_JWK_SET_URI_KEY, jwks.uri());
+            runner.run(context -> {
+                assertThat(authenticate(context, PRIMARY_ISS, "other-service").getName())
+                        .isEqualTo("someone");
+
+                OVERRIDES.put(AUDIENCES_KEY, "s:nvct-api");
+                context.getBean(ContextRefresher.class).refresh();
+
+                assertThatThrownBy(() -> authenticate(context, PRIMARY_ISS, "other-service"))
+                        .isInstanceOf(InvalidBearerTokenException.class);
+                assertThat(authenticate(context, PRIMARY_ISS, "client-id", "s:nvct-api")
+                                   .getName())
+                        .isEqualTo("someone");
+
+                OVERRIDES.remove(AUDIENCES_KEY);
+                context.getBean(ContextRefresher.class).refresh();
+
+                assertThat(authenticate(context, PRIMARY_ISS, "other-service").getName())
+                        .isEqualTo("someone");
+            });
+        }
+    }
+
     private static void assertRouted(AssertableApplicationContext context, String issuer) {
         assertThatThrownBy(() -> authenticate(context, issuer))
                 .isInstanceOf(AuthenticationServiceException.class);
@@ -148,24 +175,13 @@ class TrustedIssuerRefreshTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static void authenticate(AssertableApplicationContext context, String issuer) {
+    private static Authentication authenticate(
+            AssertableApplicationContext context, String issuer, String... audiences) {
         var resolver = (AuthenticationManagerResolver<HttpServletRequest>)
                 context.getBean(AuthenticationManagerResolver.class);
-        var token = signedToken(issuer);
+        var token = LocalJwksServer.signedToken(signingKey, issuer, List.of(audiences));
         var request = new MockHttpServletRequest();
         request.addHeader(HttpHeaders.AUTHORIZATION, "Bearer " + token);
-        resolver.resolve(request).authenticate(new BearerTokenAuthenticationToken(token));
-    }
-
-    private static String signedToken(String issuer) {
-        try {
-            var jwt = new SignedJWT(
-                    new JWSHeader.Builder(JWSAlgorithm.ES256).keyID(signingKey.getKeyID()).build(),
-                    new JWTClaimsSet.Builder().issuer(issuer).subject("someone").build());
-            jwt.sign(new ECDSASigner(signingKey));
-            return jwt.serialize();
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        }
+        return resolver.resolve(request).authenticate(new BearerTokenAuthenticationToken(token));
     }
 }

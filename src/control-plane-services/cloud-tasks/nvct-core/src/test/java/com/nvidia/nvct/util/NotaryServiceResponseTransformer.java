@@ -45,6 +45,7 @@ import java.security.KeyPairGenerator;
 import java.security.interfaces.ECPrivateKey;
 import java.security.interfaces.ECPublicKey;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.UUID;
@@ -114,7 +115,8 @@ public class NotaryServiceResponseTransformer implements ResponseTransformerV2 {
         }
 
         // Otherwise the request is worker access request. Issue a worker token
-        var assertion = jsonMapper.readValue(request.getBody(), SignWorkerAccessRequest.class).data();
+        var signRequest = jsonMapper.readValue(request.getBody(), SignWorkerAccessRequest.class);
+        var assertion = signRequest.data();
         var taskId = assertion.taskId();
         var ncaId = assertion.ncaId();
         log.info("NCA id '{}', Task id '{}': assertion token", ncaId, taskId);
@@ -122,6 +124,7 @@ public class NotaryServiceResponseTransformer implements ResponseTransformerV2 {
                                                                      notaryClientId,
                                                                      ncaId,
                                                                      taskId,
+                                                                     signRequest.audienceServiceIds(),
                                                                      jsonMapper));
         var serialized = jsonMapper.writeValueAsString(payload);
         return Response.Builder.like(response).body(serialized).build();
@@ -132,11 +135,24 @@ public class NotaryServiceResponseTransformer implements ResponseTransformerV2 {
                                                         String notaryClientId,
                                                         String ncaId,
                                                         UUID taskId,
+                                                        List<String> audiences,
                                                         JsonMapper jsonMapper) {
         var assertion = new WorkerAccessAssertion(ncaId, taskId);
         return NotaryUtils.getJwt(notaryClientId,
                                   jsonMapper.writeValueAsString(assertion),
-                                  URI.create(notaryBaseUrl).toURL());
+                                  URI.create(notaryBaseUrl).toURL(),
+                                  new Date(),
+                                  audiences);
+    }
+
+    public static String generateSignedWorkerAssertion(String issuer,
+                                                       String subject,
+                                                       String ncaId,
+                                                       UUID taskId,
+                                                       Instant issuedAt,
+                                                       JsonMapper jsonMapper) {
+        return generateSignedWorkerAssertion(issuer, subject, ncaId, taskId, issuedAt,
+                                             List.of(), jsonMapper);
     }
 
     @SneakyThrows
@@ -145,12 +161,14 @@ public class NotaryServiceResponseTransformer implements ResponseTransformerV2 {
                                                        String ncaId,
                                                        UUID taskId,
                                                        Instant issuedAt,
+                                                       List<String> audiences,
                                                        JsonMapper jsonMapper) {
         var assertion = new WorkerAccessAssertion(ncaId, taskId);
         return NotaryUtils.getJwt(subject,
                 jsonMapper.writeValueAsString(assertion),
                 URI.create(issuer).toURL(),
-                Date.from(issuedAt));
+                Date.from(issuedAt),
+                audiences);
     }
 
     @SneakyThrows
@@ -211,16 +229,28 @@ public class NotaryServiceResponseTransformer implements ResponseTransformerV2 {
             return getJwt(subject, assertion, issuer, new Date());
         }
 
-        @SneakyThrows
         private static String getJwt(
                 String subject, String assertion, URL issuer, Date issuedAt) {
+            return getJwt(subject, assertion, issuer, issuedAt, List.of());
+        }
+
+        // Like Notary, the requested audiences are added to the aud claim.
+        @SneakyThrows
+        private static String getJwt(
+                String subject, String assertion, URL issuer, Date issuedAt,
+                List<String> requestedAudiences) {
             var parser = new JSONParser(DEFAULT_PERMISSIVE_MODE);
             var jsonAssertion = parser.parse(assertion);
+            var audiences = new ArrayList<String>(
+                    List.of(getServiceId(issuer), subject));
+            if (requestedAudiences != null) {
+                audiences.addAll(requestedAudiences);
+            }
             var claimsSetBuilder = new JWTClaimsSet.Builder()
                     .subject(subject)
                     .issueTime(issuedAt)
                     .claim("assertion", jsonAssertion)
-                    .audience(List.of(getServiceId(issuer), subject))
+                    .audience(audiences)
                     .issuer(issuer.toString())
                     .jwtID(UUID.randomUUID().toString());
             return getJwt(claimsSetBuilder);

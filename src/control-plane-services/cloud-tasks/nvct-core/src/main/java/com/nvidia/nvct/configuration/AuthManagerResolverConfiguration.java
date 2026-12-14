@@ -23,9 +23,13 @@ import static org.springframework.security.oauth2.core.OAuth2TokenIntrospectionC
 import com.nvidia.nvct.service.apikeys.ApiKeysService;
 import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cloud.context.config.annotation.RefreshScope;
 import org.springframework.context.annotation.Bean;
@@ -35,8 +39,13 @@ import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.AuthenticationManagerResolver;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.core.OAuth2AccessToken;
+import org.springframework.security.oauth2.core.OAuth2TokenValidator;
 import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.jwt.JwtClaimNames;
+import org.springframework.security.oauth2.jwt.JwtClaimValidator;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtValidators;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
@@ -50,6 +59,7 @@ import org.springframework.security.oauth2.server.resource.introspection.OpaqueT
 import org.springframework.util.CollectionUtils;
 import org.springframework.util.StringUtils;
 
+@Slf4j
 @Configuration(proxyBeanMethods = false)
 public class AuthManagerResolverConfiguration {
 
@@ -73,7 +83,7 @@ public class AuthManagerResolverConfiguration {
         this.trustedIssuerProperties = trustedIssuerProperties;
     }
 
-    // Refresh-scoped so trusted-issuers[] changes take effect without a restart.
+    // Refresh-scoped so trusted-issuers[] and audiences changes take effect without a restart.
     @Bean
     @RefreshScope
     AuthenticationManagerResolver<HttpServletRequest> authenticationManagerResolver() {
@@ -110,7 +120,8 @@ public class AuthManagerResolverConfiguration {
     // The primary issuer wins: a trusted-issuers[] entry naming it again is ignored.
     private JwtIssuerAuthenticationManagerResolver jwtResolver() {
         Map<String, AuthenticationManager> managers = new LinkedHashMap<>();
-        managers.put(issuerUri, jwtAuthenticationManager(issuerUri, jwkSetUri));
+        managers.put(issuerUri, jwtAuthenticationManager(
+                issuerUri, jwkSetUri, trustedIssuerProperties.getAudiences()));
         for (TrustedJwtIssuerProperties.TrustedIssuer entry
                 : trustedIssuerProperties.getTrustedIssuers()) {
             if (!StringUtils.hasText(entry.getIssuerUri())
@@ -119,24 +130,39 @@ public class AuthManagerResolverConfiguration {
             }
             managers.putIfAbsent(
                     entry.getIssuerUri(),
-                    jwtAuthenticationManager(entry.getIssuerUri(), entry.getJwkSetUri()));
+                    jwtAuthenticationManager(
+                            entry.getIssuerUri(), entry.getJwkSetUri(), entry.getAudiences()));
         }
         return new JwtIssuerAuthenticationManagerResolver(managers::get);
     }
 
-    private AuthenticationManager jwtAuthenticationManager(String issuer, String jwkSet) {
-        var provider = new JwtAuthenticationProvider(jwtDecoder(issuer, jwkSet));
+    private AuthenticationManager jwtAuthenticationManager(
+            String issuer, String jwkSet, List<String> audiences) {
+        var provider = new JwtAuthenticationProvider(jwtDecoder(issuer, jwkSet, audiences));
         provider.setJwtAuthenticationConverter(jwtAuthenticationConverter());
         return provider::authenticate;
     }
 
-    private JwtDecoder jwtDecoder(String issuer, String jwkSet) {
+    private JwtDecoder jwtDecoder(String issuer, String jwkSet, List<String> audiences) {
         var decoder = NimbusJwtDecoder
                 .withJwkSetUri(jwkSet)
                 .jwsAlgorithm(jwsAlgorithm)
                 .build();
-        decoder.setJwtValidator(JwtValidators.createDefaultWithIssuer(issuer));
+        decoder.setJwtValidator(jwtValidator(issuer, audiences));
         return decoder;
+    }
+
+    private static OAuth2TokenValidator<Jwt> jwtValidator(String issuer, List<String> audiences) {
+        var issuerValidator = JwtValidators.createDefaultWithIssuer(issuer);
+        if (CollectionUtils.isEmpty(audiences)) {
+            log.warn("JWT audience validation is off for issuer '{}'", issuer);
+            return issuerValidator;
+        }
+        var accepted = Set.copyOf(audiences);
+        var audienceValidator = new JwtClaimValidator<Collection<String>>(
+                JwtClaimNames.AUD,
+                aud -> aud != null && aud.stream().anyMatch(accepted::contains));
+        return new DelegatingOAuth2TokenValidator<>(issuerValidator, audienceValidator);
     }
 
     private JwtAuthenticationConverter jwtAuthenticationConverter() {

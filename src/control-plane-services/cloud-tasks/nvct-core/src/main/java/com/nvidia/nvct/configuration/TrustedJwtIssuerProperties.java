@@ -23,12 +23,18 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.cloud.context.config.annotation.RefreshScope;
 import org.springframework.context.annotation.Configuration;
 
-/** JWT issuers trusted in addition to the primary resource-server issuer. */
+/**
+ * JWT issuers trusted in addition to the primary resource-server issuer, and the audiences each
+ * issuer's tokens must carry. An empty audience list turns the audience check off for that issuer.
+ */
 @RefreshScope
 @Configuration
 @ConfigurationProperties(prefix = "nvct.security.jwt")
 @Data
 public class TrustedJwtIssuerProperties {
+
+    /** Accepted {@code aud} values for tokens from the primary resource-server issuer. */
+    private List<String> audiences = new ArrayList<>();
 
     private List<TrustedIssuer> trustedIssuers = new ArrayList<>();
 
@@ -38,5 +44,8 @@ public class TrustedJwtIssuerProperties {
         private String issuerUri;
 
         private String jwkSetUri;
+
+        /** Accepted {@code aud} values for tokens from this issuer. */
+        private List<String> audiences = new ArrayList<>();
     }
 }
