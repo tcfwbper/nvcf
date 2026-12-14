@@ -13,15 +13,81 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
+import math
 import os
-import time
+
 import uvicorn
-from pydantic import BaseModel
-from fastapi import FastAPI, status
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field, model_validator
+
+
+def _env_limit(name, default, cast):
+    """Read a non-negative request limit from the environment."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    value = cast(raw)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite, non-negative number")
+    return value
+
+
+# Request limits. Each one can be raised or lowered with its environment variable.
+MAX_MESSAGE_BYTES = _env_limit("ECHO_MAX_MESSAGE_BYTES", 1024 * 1024, int)
+MAX_REPEATS = _env_limit("ECHO_MAX_REPEATS", 10_000, int)
+MAX_RESPONSE_BYTES = _env_limit("ECHO_MAX_RESPONSE_BYTES", 16 * 1024 * 1024, int)
+MAX_DELAY_SECONDS = _env_limit("ECHO_MAX_DELAY_SECONDS", 60.0, float)
+MAX_STREAM_SECONDS = _env_limit("ECHO_MAX_STREAM_SECONDS", 600.0, float)
+# Whole request body. JSON escapes can make a message up to six times larger.
+MAX_REQUEST_BYTES = _env_limit("ECHO_MAX_REQUEST_BYTES", 8 * 1024 * 1024, int)
+
+# Each server-sent event wraps a word in "data: " and a blank line.
+SSE_FRAME_BYTES = len("data: \n\n")
+
+
+def _body_too_large():
+    return HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                         f"request body is over {MAX_REQUEST_BYTES} bytes")
+
+
+class RequestBodyLimit:
+    """Reject a request body over MAX_REQUEST_BYTES before the app reads it all into memory."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        declared = dict(scope["headers"]).get(b"content-length", b"")
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            if declared.isdigit() and int(declared) > MAX_REQUEST_BYTES:
+                raise _body_too_large()
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > MAX_REQUEST_BYTES:
+                raise _body_too_large()
+            return message
+
+        await self.app(scope, limited_receive, send)
 
 
 app = FastAPI()
+app.add_middleware(RequestBodyLimit)
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_error(request: Request, exc: RequestValidationError):
+    # Leave out the rejected input: it can be large, and NaN cannot be encoded as JSON.
+    errors = [{"type": e["type"], "loc": e["loc"], "msg": e["msg"]} for e in exc.errors()]
+    return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, content={"detail": errors})
 
 
 class HealthCheck(BaseModel):
@@ -35,18 +101,34 @@ def get_health() -> HealthCheck:
 
 class StreamingEcho(BaseModel):
     message: str
-    repeats: int = 1
-    delay: float = 0.01
+    repeats: int = Field(default=1, ge=0, le=MAX_REPEATS, validate_default=True)
+    delay: float = Field(default=0.01, ge=0, le=MAX_DELAY_SECONDS, allow_inf_nan=False,
+                         validate_default=True)
+
+    @model_validator(mode="after")
+    def check_limits(self):
+        message_bytes = len(self.message.encode("utf-8"))
+        if message_bytes > MAX_MESSAGE_BYTES:
+            raise ValueError(f"message is {message_bytes} bytes; the limit is {MAX_MESSAGE_BYTES}")
+        words = self.message.split(" ")
+        word_bytes = sum(len(word.encode("utf-8")) + SSE_FRAME_BYTES for word in words)
+        response_bytes = word_bytes * self.repeats
+        if response_bytes > MAX_RESPONSE_BYTES:
+            raise ValueError(
+                f"response would be {response_bytes} bytes; the limit is {MAX_RESPONSE_BYTES}")
+        if self.delay * len(words) * self.repeats > MAX_STREAM_SECONDS:
+            raise ValueError(f"stream would last over {MAX_STREAM_SECONDS} seconds")
+        return self
 
 
 @app.post("/streaming_echo")
 async def streaming(echo: StreamingEcho):
     word_list = echo.message.split(" ")
 
-    def stream_text():
+    async def stream_text():
         for _ in range(echo.repeats):
             for word in word_list:
-                time.sleep(echo.delay)
+                await asyncio.sleep(echo.delay)
                 yield f"data: {word}\n\n"
 
     return StreamingResponse(stream_text(), media_type="text/event-stream")

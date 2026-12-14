@@ -856,25 +856,46 @@ If your `image` registry is private and your cluster nodes do not have built-in 
    ([create-nvcr-pull-secrets.sh](https://raw.githubusercontent.com/NVIDIA/nvcf/main/docs/overview/samples/scripts/create-nvcr-pull-secrets.sh)):
 
 ```bash
-export NGC_API_KEY="<your-ngc-api-key>"
+# For a registry other than NGC, set its host and user name.
+REGISTRY=nvcr.io
+REGISTRY_USER='$oauthtoken'
+# Enter secrets without echoing them or keeping them in shell history.
+if [ "$REGISTRY" = nvcr.io ]; then
+  # An NGC_API_KEY already set in this shell is used as is.
+  if [ -z "$NGC_API_KEY" ]; then
+    printf '%s' "NGC API key: "; read -r -s NGC_API_KEY; echo
+  fi
+  export NGC_API_KEY
+  REGISTRY_PASSWORD=$NGC_API_KEY
+else
+  printf '%s' "Password for $REGISTRY: "; read -r -s REGISTRY_PASSWORD; echo
+fi
 
 for ns in cassandra-system nats-system nvcf api-keys ess sis \
           vault-system cert-manager; do
   kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
 done
 
-for ns in cassandra-system nats-system nvcf api-keys ess sis \
-          vault-system cert-manager; do
-  kubectl create secret docker-registry nvcr-pull-secret \
-    --docker-server=nvcr.io \
-    --docker-username='$oauthtoken' \
-    --docker-password="$NGC_API_KEY" \
-    --namespace="$ns" \
-    --dry-run=client -o yaml | kubectl apply -f -
-done
+if [ -z "$REGISTRY_PASSWORD" ]; then
+  echo "No password entered. Pull secrets not changed." >&2
+else
+  for ns in cassandra-system nats-system nvcf api-keys ess sis \
+            vault-system cert-manager; do
+    printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" \
+      "$(printf '%s:%s' "$REGISTRY_USER" "$REGISTRY_PASSWORD" | base64 | tr -d '\n')" |
+      kubectl create secret generic nvcr-pull-secret \
+        --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+        --namespace="$ns" \
+        --dry-run=client -o yaml | kubectl apply -f -
+  done
+fi
 ```
 
-For registries other than NGC, replace `--docker-server`, `--docker-username`, and `--docker-password` with your registry credentials.
+For a registry other than NGC, set `REGISTRY` to the registry host and
+`REGISTRY_USER` to its user name, then enter that registry's password at the
+prompt. The NGC key is used only for `nvcr.io`. The script
+`create-nvcr-pull-secrets.sh` takes the same variables and reads the password
+from `REGISTRY_PASSWORD`.
 
 1. Reference the secret in your Helmfile environment. The Helmfile propagates
    `imagePullSecrets` to all NVCF charts automatically. Add the secret name to
@@ -1272,15 +1293,32 @@ mirrored NVCF artifacts to a CSP-managed registry with built-in credential
 helpers, as described in [Step 4](#step-4-configure-image-pull-secrets-conditional).
 
 ```bash
-export NGC_API_KEY="<your-ngc-api-key>"
+# For a registry other than NGC, set its host and user name.
+REGISTRY=nvcr.io
+REGISTRY_USER='$oauthtoken'
+# Enter secrets without echoing them or keeping them in shell history.
+if [ "$REGISTRY" = nvcr.io ]; then
+  # An NGC_API_KEY already set in this shell is used as is.
+  if [ -z "$NGC_API_KEY" ]; then
+    printf '%s' "NGC API key: "; read -r -s NGC_API_KEY; echo
+  fi
+  export NGC_API_KEY
+  REGISTRY_PASSWORD=$NGC_API_KEY
+else
+  printf '%s' "Password for $REGISTRY: "; read -r -s REGISTRY_PASSWORD; echo
+fi
 
 kubectl create namespace nvcf-ui --dry-run=client -o yaml | kubectl apply -f -
-kubectl create secret docker-registry nvcr-pull-secret \
-  --docker-server=nvcr.io \
-  --docker-username='$oauthtoken' \
-  --docker-password="$NGC_API_KEY" \
-  --namespace=nvcf-ui \
-  --dry-run=client -o yaml | kubectl apply -f -
+if [ -z "$REGISTRY_PASSWORD" ]; then
+  echo "No password entered. Pull secrets not changed." >&2
+else
+  printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" \
+    "$(printf '%s:%s' "$REGISTRY_USER" "$REGISTRY_PASSWORD" | base64 | tr -d '\n')" |
+    kubectl create secret generic nvcr-pull-secret \
+      --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+      --namespace=nvcf-ui \
+      --dry-run=client -o yaml | kubectl apply -f -
+fi
 ```
 
 By default, the route host is `nvcf-ui.<domain>` and the backend is

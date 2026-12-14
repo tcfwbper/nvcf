@@ -15,4 +15,5 @@
 # limitations under the License.
 host=$1
 shift
-echo "$*" | ssh -T -o StrictHostKeyChecking=accept-new "$host.$HEADLESS_SERVICE_NAME"
+# nvcf_ssh_setup configures the key and the expected host key for these hosts.
+echo "$*" | ssh -T "$host.$HEADLESS_SERVICE_NAME"

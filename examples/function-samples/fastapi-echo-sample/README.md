@@ -19,6 +19,27 @@ curl --request POST \
 }'
 ```
 
+## Request limits
+
+The `/echo` endpoint rejects a request with HTTP 422 when it would exceed a
+limit. Set an environment variable on the container to change a limit.
+
+| Variable | Default | Limits |
+|---|---|---|
+| `ECHO_MAX_REQUEST_BYTES` | `8388608` | Whole request body, checked before it is parsed; larger bodies get HTTP 413 |
+| `ECHO_MAX_MESSAGE_BYTES` | `1048576` | UTF-8 size of `message` |
+| `ECHO_MAX_REPEATS` | `10000` | `repeats` |
+| `ECHO_MAX_RESPONSE_BYTES` | `16777216` | `message` size times `repeats`, including event framing when `stream` is true |
+| `ECHO_MAX_DELAY_SECONDS` | `60` | `delay`, which must also be zero or more |
+| `ECHO_MAX_STREAM_SECONDS` | `600` | `delay` times `repeats` when `stream` is true |
+
+Run the unit tests from this directory:
+
+```bash
+python3 -m pip install -r requirements-test.txt
+python3 -m unittest discover -p 'test_*.py'
+```
+
 ## Invoke the sample on self-hosted NVCF
 
 Resolve the cluster gateway and generate an invocation API key via `nvcf-cli`:

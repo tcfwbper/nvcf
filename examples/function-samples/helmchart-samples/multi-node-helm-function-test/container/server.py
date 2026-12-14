@@ -181,7 +181,7 @@ def nccl_test(tp: TestParameters) -> dict:
                     "--hostfile", get_hostfile(),
                     "-N", validate_positive_int(tp.npernode, "npernode"),
                     "--bind-to", "none",
-                    "--mca", "plm_rsh_args", "-o StrictHostKeyChecking=no -o ConnectionAttempts=10",
+                    "--mca", "plm_rsh_args", "-o ConnectionAttempts=10",
                     "--mca", "orte_keep_fqdn_hostnames", "true",
                     "--mca", "pml", "ob1",
                     "--mca", "btl", "tcp,self",

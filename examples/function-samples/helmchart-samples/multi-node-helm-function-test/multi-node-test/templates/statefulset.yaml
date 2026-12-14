@@ -18,6 +18,30 @@
 {{ $resources := $profile.resources | default dict -}}
 {{ $resourceClaimTemplate := $profile.resourceClaimTemplate | default dict -}}
 {{ $resourceClaimTemplateEnabled := $resourceClaimTemplate.enabled | default false -}}
+{{- /*
+One SSH client key and one SSH host key per render. Every pod in the instance
+shares them, so pods log in to each other with the key only and verify each
+other's host key. NVCF renders a chart once per instance and again only when
+its values change. Each render names its Secret after its keys, and the pod
+template refers to that name, so a re-render restarts every pod with new keys.
+The Secret of the previous render is left in place: if the new StatefulSet is
+rejected, a pod the old StatefulSet recreates still gets the keys its peers use.
+*/}}
+{{ $sshClientKey := genPrivateKey "ecdsa" -}}
+{{ $sshHostKey := genPrivateKey "ecdsa" -}}
+{{ $sshKeysHash := printf "%s%s" $sshClientKey $sshHostKey | sha256sum | trunc 10 -}}
+{{ $sshSecretName := printf "%s-ssh-%s" (include "multi-node-test.name" .) $sshKeysHash -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $sshSecretName }}
+  labels:
+    {{- include "multi-node-test.labels" . | nindent 4 }}
+type: Opaque
+data:
+  id_ecdsa: {{ $sshClientKey | b64enc }}
+  ssh_host_ecdsa_key: {{ $sshHostKey | b64enc }}
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -69,6 +93,10 @@ spec:
             medium: Memory
         - name: temp
           emptyDir: {}
+        - name: ssh-keys
+          secret:
+            secretName: {{ $sshSecretName }}
+            defaultMode: 0400
       {{- if .Values.ngcImagePullSecretName }}
       imagePullSecrets:
       - name: {{ .Values.ngcImagePullSecretName }}
@@ -82,6 +110,9 @@ spec:
               name: dshm
             - mountPath: /tmp
               name: temp
+            - mountPath: /etc/nvcf-ssh
+              name: ssh-keys
+              readOnly: true
           securityContext:
             {{- toYaml ($profile.securityContext | default dict) | nindent 12 }}
           image: "{{ $image.repository }}:{{ $image.tag | default .Chart.AppVersion }}"

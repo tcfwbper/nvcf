@@ -1,0 +1,150 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Unit tests for the echo samples and the multi-node samples, and a key-only
+# SSH check for the multi-node samples. Runs only when those samples change.
+name: Sample checks
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/sample-checks.yml'
+      - 'examples/function-samples/fastapi-echo-sample/**'
+      - 'examples/function-samples/fastapi-multi-endpoint-sample/**'
+      - 'examples/function-samples/fastapi-streaming-sample/**'
+      - 'examples/function-samples/grpc-echo-sample/**'
+      - 'examples/function-samples/helmchart-samples/multi-node-helm-function-test/**'
+      - 'examples/task-samples/multi-node-helm-task-test/**'
+      - 'examples/tests/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/sample-checks.yml'
+      - 'examples/function-samples/fastapi-echo-sample/**'
+      - 'examples/function-samples/fastapi-multi-endpoint-sample/**'
+      - 'examples/function-samples/fastapi-streaming-sample/**'
+      - 'examples/function-samples/grpc-echo-sample/**'
+      - 'examples/function-samples/helmchart-samples/multi-node-helm-function-test/**'
+      - 'examples/task-samples/multi-node-helm-task-test/**'
+      - 'examples/tests/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sample-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-tests:
+    name: Python tests (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Match the Python version of the sample images.
+    container: python:3.10-bookworm
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: fastapi-echo-sample
+            requirements: examples/function-samples/fastapi-echo-sample/requirements-test.txt
+            test-dirs: examples/function-samples/fastapi-echo-sample
+          - name: fastapi-multi-endpoint-sample
+            requirements: examples/function-samples/fastapi-multi-endpoint-sample/requirements-test.txt
+            test-dirs: examples/function-samples/fastapi-multi-endpoint-sample
+          - name: fastapi-streaming-sample
+            requirements: examples/function-samples/fastapi-streaming-sample/requirements-test.txt
+            test-dirs: examples/function-samples/fastapi-streaming-sample
+          - name: grpc-echo-sample
+            requirements: examples/function-samples/grpc-echo-sample/requirements.txt
+            test-dirs: examples/function-samples/grpc-echo-sample
+          - name: multi-node-helm-function-test
+            requirements: examples/function-samples/helmchart-samples/multi-node-helm-function-test/container/requirements.txt
+            test-dirs: examples/function-samples/helmchart-samples/multi-node-helm-function-test/container
+          - name: multi-node-helm-task-test
+            requirements: examples/task-samples/multi-node-helm-task-test/container/requirements.txt
+            test-dirs: >-
+              examples/task-samples/multi-node-helm-task-test
+              examples/task-samples/multi-node-helm-task-test/container
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install requirements
+        env:
+          REQUIREMENTS: ${{ matrix.requirements }}
+        run: python3 -m pip install --no-cache-dir -r "$REQUIREMENTS"
+
+      - name: Run unit tests
+        env:
+          TEST_DIRS: ${{ matrix.test-dirs }}
+        run: |
+          set -euo pipefail
+          for dir in $TEST_DIRS; do
+            echo "::group::$dir"
+            python3 -m unittest discover -s "$dir" -p 'test_*.py' -v
+            echo "::endgroup::"
+          done
+
+  multi-node-ssh:
+    name: Key-only SSH (${{ matrix.sample }}, ${{ matrix.base-image }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        sample:
+          - function
+          - task
+        base-image:
+          - ubuntu:22.04
+          - ubuntu:24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Helm
+        env:
+          HELM_VERSION: '3.21.4'
+          HELM_SHA256: '61f88ab166748cb19604d7884cb100ae9ccb13804ddeb98e08af167eacbb6a14'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz" -o helm.tar.gz
+          echo "$HELM_SHA256  helm.tar.gz" | sha256sum -c -
+          tar xzf helm.tar.gz linux-amd64/helm
+          mkdir -p helm-bin
+          mv linux-amd64/helm helm-bin/helm
+          echo "$RUNNER_TEMP/helm-bin" >> "$GITHUB_PATH"
+
+      - name: Check that the multi-node containers share their SSH setup
+        run: |
+          set -euo pipefail
+          for file in sshd_config nvcf_ssh_setup; do
+            cmp examples/function-samples/helmchart-samples/multi-node-helm-function-test/container/"$file" \
+              examples/task-samples/multi-node-helm-task-test/container/"$file"
+          done
+
+      - name: Lint the chart and check SSH between pods
+        env:
+          SAMPLE: ${{ matrix.sample }}
+          BASE_IMAGE: ${{ matrix.base-image }}
+        run: |
+          set -euo pipefail
+          case "$SAMPLE" in
+            function)
+              root=examples/function-samples/helmchart-samples/multi-node-helm-function-test
+              chart="$root/multi-node-test"
+              ;;
+            task)
+              root=examples/task-samples/multi-node-helm-task-test
+              chart="$root/multi-node-task-test"
+              ;;
+          esac
+          helm lint "$chart"
+          examples/tests/multi_node_ssh_test.sh "$root/container" "$chart" "$BASE_IMAGE"

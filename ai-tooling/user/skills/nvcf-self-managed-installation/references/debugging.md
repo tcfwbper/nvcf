@@ -54,15 +54,19 @@ kubectl get sa <sa-name> -n <namespace> -o jsonpath='{.imagePullSecrets}'
 
 ### Fixes
 
-1. **Secret missing in namespace**: Create it
+1. **Secret missing in namespace**: Create it with `REGISTRY`, `REGISTRY_USER`, and `REGISTRY_PASSWORD` set as in [pull-secrets.md](pull-secrets.md)
 
    ```bash
-   kubectl create secret docker-registry nvcr-creds \
-     --docker-server=nvcr.io \
-     --docker-username='$oauthtoken' \
-     --docker-password="$NGC_API_KEY" \
-     --namespace=<namespace> \
-     --dry-run=client -o yaml | kubectl apply -f -
+   if [ -z "$REGISTRY_PASSWORD" ] || [ -z "$REGISTRY" ] || [ -z "$REGISTRY_USER" ]; then
+     echo "Set REGISTRY, REGISTRY_USER and REGISTRY_PASSWORD first. Secret not changed." >&2
+   else
+     printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" \
+       "$(printf '%s:%s' "$REGISTRY_USER" "$REGISTRY_PASSWORD" | base64 | tr -d '\n')" |
+       kubectl create secret generic nvcr-creds \
+         --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+         --namespace=<namespace> \
+         --dry-run=client -o yaml | kubectl apply -f -
+   fi
    ```
 
 2. **Secret exists but pod doesn't reference it**: The chart needs `imagePullSecrets` configured via helmfile values. See [pull-secrets.md](pull-secrets.md).

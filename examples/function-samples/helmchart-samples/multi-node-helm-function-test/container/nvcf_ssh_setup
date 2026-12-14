@@ -1,0 +1,85 @@
+#!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Key-only SSH between the pods of one multi-node instance.
+#
+#   nvcf_ssh_setup check    Fail unless the effective sshd configuration is key-only.
+#   nvcf_ssh_setup install  Install the chart's per-render keys for root.
+#
+# install reads id_ecdsa and ssh_host_ecdsa_key from SSH_KEYS_DIR (default
+# /etc/nvcf-ssh) and needs REPLICA_GROUP and HEADLESS_SERVICE_NAME. Every pod
+# gets the same keys, so a pod logs in to another with the client key and
+# checks that it presents the shared host key.
+set -euo pipefail
+
+SSH_KEYS_DIR="${SSH_KEYS_DIR:-/etc/nvcf-ssh}"
+SSHD_CONFIG="${SSHD_CONFIG:-/etc/ssh/sshd_config}"
+HOST_KEY=/etc/ssh/ssh_host_ecdsa_key
+HOST_KEY_ALIAS=nvcf-multi-node
+
+check() {
+    local effective setting
+    scratch="$(mktemp -d)"
+    trap 'rm -rf "$scratch"' EXIT
+    mkdir -p /run/sshd
+    ssh-keygen -q -t ecdsa -N '' -f "$scratch/host_key"
+    effective="$(sshd -T -f "$SSHD_CONFIG" -o HostKey="$scratch/host_key" \
+        -C user=root,host=check,addr=127.0.0.1)"
+    for setting in \
+        'permitrootlogin (without-password|prohibit-password)' \
+        'pubkeyauthentication yes' \
+        'authenticationmethods publickey' \
+        'passwordauthentication no' \
+        'permitemptypasswords no' \
+        'kbdinteractiveauthentication no'; do
+        if ! grep -Eqx "$setting" <<<"$effective"; then
+            echo "sshd is not key-only: expected '$setting'" >&2
+            return 1
+        fi
+    done
+    echo "sshd accepts public keys only"
+}
+
+install_keys() {
+    : "${REPLICA_GROUP:?REPLICA_GROUP is required}"
+    : "${HEADLESS_SERVICE_NAME:?HEADLESS_SERVICE_NAME is required}"
+    local ssh_dir="$HOME/.ssh"
+    install -d -m 700 "$ssh_dir"
+    install -m 600 "$SSH_KEYS_DIR/id_ecdsa" "$ssh_dir/id_ecdsa"
+    ssh-keygen -y -f "$ssh_dir/id_ecdsa" > "$ssh_dir/authorized_keys"
+    chmod 600 "$ssh_dir/authorized_keys"
+    install -m 600 "$SSH_KEYS_DIR/ssh_host_ecdsa_key" "$HOST_KEY"
+    echo "$HOST_KEY_ALIAS $(ssh-keygen -y -f "$HOST_KEY")" > "$ssh_dir/known_hosts"
+    cat > "$ssh_dir/config" <<CONFIG
+Host ${REPLICA_GROUP}-* *.${HEADLESS_SERVICE_NAME}
+    User root
+    IdentityFile ~/.ssh/id_ecdsa
+    IdentitiesOnly yes
+    HostKeyAlias $HOST_KEY_ALIAS
+    UserKnownHostsFile ~/.ssh/known_hosts
+    StrictHostKeyChecking yes
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+CONFIG
+    chmod 600 "$ssh_dir/config"
+    mkdir -p /run/sshd
+}
+
+case "${1:-}" in
+    check) check ;;
+    install) install_keys ;;
+    *) echo "usage: $0 check|install" >&2; exit 2 ;;
+esac

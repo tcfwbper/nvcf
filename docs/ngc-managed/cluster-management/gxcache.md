@@ -63,11 +63,11 @@ Create an image pull secret so that pods can pull container images from your reg
 </details>
 
 ```bash
- kubectl create secret docker-registry nvcr-creds \
-   --docker-server=nvcr.io \
-   --docker-username='$oauthtoken' \
-   --docker-password="${NGC_API_KEY}" \
-   --namespace=gxcache
+ printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
+   "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
+   kubectl create secret generic nvcr-creds \
+     --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+     --namespace=gxcache
 ```
 
 <details>

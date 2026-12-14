@@ -357,9 +357,11 @@ in each namespace. Create it in every control-plane namespace:
 for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
   kubectl --context "${CONTROL_PLANE_CONTEXT}" create namespace "${ns}" \
     --dry-run=client -o yaml | kubectl --context "${CONTROL_PLANE_CONTEXT}" apply -f -
-  kubectl --context "${CONTROL_PLANE_CONTEXT}" create secret docker-registry nvcr-pull-secret \
-    --docker-server=nvcr.io --docker-username='$oauthtoken' --docker-password="${NGC_API_KEY}" \
-    -n "${ns}" --dry-run=client -o yaml | kubectl --context "${CONTROL_PLANE_CONTEXT}" apply -f -
+  printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
+    "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
+    kubectl --context "${CONTROL_PLANE_CONTEXT}" create secret generic nvcr-pull-secret \
+      --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+      -n "${ns}" --dry-run=client -o yaml | kubectl --context "${CONTROL_PLANE_CONTEXT}" apply -f -
 done
 ```
 
@@ -501,9 +503,11 @@ propagates it to the managed namespaces after installation:
 ```bash
 kubectl --context "${CONTROL_PLANE_CONTEXT}" create namespace nvca-operator \
   --dry-run=client -o yaml | kubectl --context "${CONTROL_PLANE_CONTEXT}" apply -f -
-kubectl --context "${CONTROL_PLANE_CONTEXT}" create secret docker-registry nvcr-pull-secret \
-  --docker-server=nvcr.io --docker-username='$oauthtoken' --docker-password="${NGC_API_KEY}" \
-  -n nvca-operator --dry-run=client -o yaml | kubectl --context "${CONTROL_PLANE_CONTEXT}" apply -f -
+printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
+  "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
+  kubectl --context "${CONTROL_PLANE_CONTEXT}" create secret generic nvcr-pull-secret \
+    --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+    -n nvca-operator --dry-run=client -o yaml | kubectl --context "${CONTROL_PLANE_CONTEXT}" apply -f -
 ```
 
 Register, then install:
@@ -562,9 +566,11 @@ create a compute-scoped kubeconfig:
 ```bash
 kubectl --context "${COMPUTE_CONTEXT}" create namespace nvca-operator \
   --dry-run=client -o yaml | kubectl --context "${COMPUTE_CONTEXT}" apply -f -
-kubectl --context "${COMPUTE_CONTEXT}" create secret docker-registry nvcr-pull-secret \
-  --docker-server=nvcr.io --docker-username='$oauthtoken' --docker-password="${NGC_API_KEY}" \
-  -n nvca-operator --dry-run=client -o yaml | kubectl --context "${COMPUTE_CONTEXT}" apply -f -
+printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
+  "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
+  kubectl --context "${COMPUTE_CONTEXT}" create secret generic nvcr-pull-secret \
+    --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+    -n nvca-operator --dry-run=client -o yaml | kubectl --context "${COMPUTE_CONTEXT}" apply -f -
 
 kubectl --context "${COMPUTE_CONTEXT}" config view --raw --minify --flatten > compute-kubeconfig.yaml
 export COMPUTE_KUBECONFIG="$(pwd)/compute-kubeconfig.yaml"

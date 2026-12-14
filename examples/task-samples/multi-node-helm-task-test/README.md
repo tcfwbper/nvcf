@@ -46,7 +46,7 @@ curl --request POST \
   --header "Content-Type: application/json" \
   --data '{
     "name": "multi-node-helm-task-test",
-    "helmChart": "<your-chart-registry>/<namespace>/multi-node-task-test:0.1.0",
+    "helmChart": "<your-chart-registry>/<namespace>/multi-node-task-test:0.2.0",
     "gpuSpecification": {
       "gpu": "GB200",
       "instanceType": "AWS.GPU.GB200_4x.x2",

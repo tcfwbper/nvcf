@@ -80,21 +80,38 @@ helm registry login nvcr.io -u '$oauthtoken' -p "$NGC_API_KEY"
 ### Step 3: Create namespaces and pull secrets
 
 ```bash
-export NGC_API_KEY="<your-ngc-api-key>"
+# For a registry other than NGC, set its host and user name.
+REGISTRY=nvcr.io
+REGISTRY_USER='$oauthtoken'
+# Enter secrets without echoing them or keeping them in shell history.
+if [ "$REGISTRY" = nvcr.io ]; then
+  # An NGC_API_KEY already set in this shell is used as is.
+  if [ -z "$NGC_API_KEY" ]; then
+    printf '%s' "NGC API key: "; read -r -s NGC_API_KEY; echo
+  fi
+  export NGC_API_KEY
+  REGISTRY_PASSWORD=$NGC_API_KEY
+else
+  printf '%s' "Password for $REGISTRY: "; read -r -s REGISTRY_PASSWORD; echo
+fi
 
 for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
   kubectl --context <control-plane-context> create namespace "$ns" \
     --dry-run=client -o yaml | kubectl --context <control-plane-context> apply -f -
 done
 
-for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
-  kubectl --context <control-plane-context> create secret docker-registry nvcr-creds \
-    --docker-server=nvcr.io \
-    --docker-username='$oauthtoken' \
-    --docker-password="$NGC_API_KEY" \
-    --namespace="$ns" \
-    --dry-run=client -o yaml | kubectl --context <control-plane-context> apply -f -
-done
+if [ -z "$REGISTRY_PASSWORD" ]; then
+  echo "No password entered. Pull secrets not changed." >&2
+else
+  for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
+    printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" \
+      "$(printf '%s:%s' "$REGISTRY_USER" "$REGISTRY_PASSWORD" | base64 | tr -d '\n')" |
+      kubectl --context <control-plane-context> create secret generic nvcr-creds \
+        --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+        --namespace="$ns" \
+        --dry-run=client -o yaml | kubectl --context <control-plane-context> apply -f -
+  done
+fi
 ```
 
 ### Step 4: Add imagePullSecrets to helmfile releases

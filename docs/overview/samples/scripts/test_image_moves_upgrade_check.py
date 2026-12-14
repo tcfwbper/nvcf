@@ -82,6 +82,40 @@ class ImageMoveChecks(unittest.TestCase):
         self.write_render("nvcr.io/nvidia/nvcf/nvcf-service-oss:1.28.2")
         self.assertEqual(self.run_script("compare", str(self.before), str(self.render)).returncode, 1)
 
+    def test_a_same_named_image_from_another_repository_does_not_hide_a_backward_move(self):
+        self.write_before(("agent", "nvcr.io/nvidia/nvcf/agent:2.0.0"),
+                          ("other", "docker.io/example/agent:1.0.0"))
+        self.write_render("nvcr.io/nvidia/nvcf/agent:1.5.0", "docker.io/example/agent:3.0.0")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("BACKWARD agent: running 2.0.0, the render pulls 1.5.0 "
+                      "(nvcr.io/nvidia/nvcf/agent)", result.stdout)
+        self.assertNotIn("3.0.0", result.stdout)
+
+    def test_docker_hub_short_forms_are_the_same_repository(self):
+        self.write_before(("nats", "nats:2.10.1"))
+        self.write_render("docker.io/library/nats:2.9.0")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("(docker.io/library/nats)", result.stdout)
+
+    def test_a_mirror_backward_move_names_both_repositories(self):
+        self.write_before(("api", "mirror.example/team/nvcf-service-oss:1.28.4"))
+        self.write_render("nvcr.io/nvidia/nvcf/nvcf-service-oss:1.28.2")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertIn("(mirror.example/team/nvcf-service-oss -> "
+                      "nvcr.io/nvidia/nvcf/nvcf-service-oss)", result.stdout)
+
+    def test_an_ambiguous_name_is_reported_without_stopping(self):
+        self.write_before(("agent", "mirror.example/team/agent:2.0.0"))
+        self.write_render("nvcr.io/nvidia/nvcf/agent:1.0.0", "docker.io/example/agent:1.0.0")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("UNMATCHED agent: running mirror.example/team/agent:2.0.0; the render pulls "
+                      "docker.io/example/agent:1.0.0, nvcr.io/nvidia/nvcf/agent:1.0.0. "
+                      "Compare these versions by hand", result.stdout)
+        self.assertIn("(0 compared)", result.stdout)
+
     def test_before_records_every_container_including_init(self):
         items = {"items": [deployment("nvcf", "api", "nvcr.io/x/api:1.0.0")]}
         items["items"][0]["spec"]["template"]["spec"]["initContainers"] = [

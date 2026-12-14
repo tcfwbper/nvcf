@@ -51,7 +51,7 @@ def send_request(url,
 if __name__ == "__main__":
     iface = gr.Interface(fn=send_request,
                          inputs=[
-                             gr.Textbox(label="url", value="192.168.2.101:8001"),
+                             gr.Textbox(label="url", value="localhost:8001"),
                              gr.Textbox(label="access_token"),
                              gr.Textbox(label="function_id"),
                              gr.Textbox(label="function_version_id"),

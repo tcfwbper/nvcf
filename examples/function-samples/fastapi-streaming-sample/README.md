@@ -19,6 +19,29 @@ curl --request POST \
 }'
 ```
 
+## Request limits
+
+The `/streaming_echo` endpoint splits `message` on spaces and streams one event
+per word for each repeat. It rejects a request with HTTP 422 when it would
+exceed a limit. Set an environment variable on the container to change a
+limit.
+
+| Variable | Default | Limits |
+|---|---|---|
+| `ECHO_MAX_REQUEST_BYTES` | `8388608` | Whole request body, checked before it is parsed; larger bodies get HTTP 413 |
+| `ECHO_MAX_MESSAGE_BYTES` | `1048576` | UTF-8 size of `message` |
+| `ECHO_MAX_REPEATS` | `10000` | `repeats` |
+| `ECHO_MAX_RESPONSE_BYTES` | `16777216` | Streamed bytes, including event framing |
+| `ECHO_MAX_DELAY_SECONDS` | `60` | `delay`, which must also be zero or more |
+| `ECHO_MAX_STREAM_SECONDS` | `600` | `delay` times the number of words times `repeats` |
+
+Run the unit tests from this directory:
+
+```bash
+python3 -m pip install -r requirements-test.txt
+python3 -m unittest discover -p 'test_*.py'
+```
+
 ## Invoke the sample on self-hosted NVCF
 
 Resolve the cluster gateway and generate an invocation API key via `nvcf-cli`:
@@ -32,7 +55,7 @@ Request an SSE stream through the gateway, routing with the `Host` header:
 
 ```bash
 curl --request POST \
-  --url "http://${GATEWAY_ADDR}/echo" \
+  --url "http://${GATEWAY_ADDR}/streaming_echo" \
   --header "Host: <function-id>.invocation.${GATEWAY_ADDR}" \
   --header "Authorization: Bearer ${NVCF_API_KEY}" \
   --header "Content-Type: application/json" \

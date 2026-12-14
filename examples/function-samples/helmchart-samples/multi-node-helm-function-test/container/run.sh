@@ -42,6 +42,8 @@ chmod 600 "$HOME/.ssh/environment"
 sed -i '1iexport PATH=/usr/local/nvidia/bin:/usr/local/cuda/bin:$PATH' "$HOME/.bashrc"
 # Suppress the login message
 touch "$HOME/.hushlogin"
+# Install the per-render SSH keys from the chart's Secret
+nvcf_ssh_setup install
 
 # if not headnode
 if [[ $REPLICA != 0 ]]; then

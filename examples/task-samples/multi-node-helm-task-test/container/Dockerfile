@@ -33,15 +33,14 @@ RUN apt-get update && \
     && \
     apt-get clean
 
-# RUN mkdir /var/run/sshd
-
-RUN sed -i 's/#PermitRootLogin prohibit-password/PermitRootLogin yes/' /etc/ssh/sshd_config && \
-    sed -i 's/#PermitEmptyPasswords no/PermitEmptyPasswords yes/' /etc/ssh/sshd_config && \
-    sed -i 's/#PermitUserEnvironment no/PermitUserEnvironment yes/' /etc/ssh/sshd_config && \
-    sed -i 's/#Banner \/etc\/issue.net/Banner \/dev\/null/' /etc/ssh/sshd_config
-
-# Set the root password to an empty password
-RUN passwd -d root
+# Key-only SSH between pods. nvcf_ssh_setup installs the per-render keys from
+# the chart's Secret when the pod starts. Remove the host keys the package
+# generated so that no host key is shared through the image.
+COPY sshd_config /etc/ssh/sshd_config
+COPY nvcf_ssh_setup /usr/local/bin/
+RUN chmod 755 /usr/local/bin/nvcf_ssh_setup && \
+    rm -f /etc/ssh/ssh_host_* && \
+    nvcf_ssh_setup check
 
 # build nccl tests
 # RUN git clone --depth 1 --branch v2.17.5 https://github.com/NVIDIA/nccl-tests.git

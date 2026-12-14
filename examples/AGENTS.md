@@ -13,6 +13,7 @@ Top-level groups:
 - `task-samples/`: one-shot NVCT task containers and Helm charts (simple, BYOO, Helm, multi-node).
 - `load-tests/`: k6 scripts for `functions/` (HTTP, gRPC, SSE, streaming) and `tasks/` (health, create, list tasks/events/results).
 - `cluster-monitoring-sample/`: Prometheus ServiceMonitor and OTEL collector configs for NVCA.
+- `tests/`: checks shared by several samples, such as the multi-node SSH test.
 
 Local development tooling for self-hosted NVCF lives in `tools/ncp-local-cluster/`, not under `examples/`.
 
@@ -107,8 +108,21 @@ Each task sample README documents the self-hosted NVCT launch flow (registry cre
 Each sample is its own unit. There is no shared test runner for `examples/`. When changing a sample:
 
 - Rebuild its container or chart.
-- Run its documented smoke test.
-- Note the verification you ran in the MR `## Testing` section.
+- Run its documented smoke test and its `test_*.py` unit tests.
+- Note the verification you ran in the Pull Request `## Testing` section.
+
+`.github/workflows/sample-checks.yml` runs only when the echo or multi-node
+samples change. It runs their unit tests on Python 3.10 and
+`tests/multi_node_ssh_test.sh`, which checks key-only SSH between multi-node
+pods with Docker and Helm:
+
+```bash
+examples/tests/multi_node_ssh_test.sh <container-dir> <chart-dir> [base-image]
+```
+
+Add a new sample test directory to that workflow's matrix and path filters.
+The two multi-node containers share `sshd_config` and `nvcf_ssh_setup`; keep
+the copies identical.
 
 If a change does not lend itself to an automated test (docs only, configuration-only tuning), say so in the MR.
 

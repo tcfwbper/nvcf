@@ -21,7 +21,7 @@ set -uo pipefail
 TARGETED_DEPLOYMENT_SPECIFICATION=GB200:AWS.GPU.GB200_4x.x2:nvcf-dgxc-k8s-aws-use1-prd8
 CONFIGURATION_FILE=gb200-override.yaml
 CHART_NAME=multi-node-task-test
-CHART_VERSION=0.1.0
+CHART_VERSION=0.2.0
 
 # ngc registry chart create $ORG/$CHART_NAME --short-desc "Multi-node task test"
 

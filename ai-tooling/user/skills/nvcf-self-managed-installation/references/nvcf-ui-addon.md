@@ -29,13 +29,30 @@ registry:
 kubectl create namespace nvcf-ui --dry-run=client -o yaml | kubectl apply -f -
 
 # Only if pulling from a private registry (e.g., NGC nvcr.io)
-export NGC_API_KEY="<your-key>"
-kubectl create secret docker-registry nvcr-creds \
-  --docker-server=nvcr.io \
-  --docker-username='$oauthtoken' \
-  --docker-password="$NGC_API_KEY" \
-  --namespace=nvcf-ui \
-  --dry-run=client -o yaml | kubectl apply -f -
+# For a registry other than NGC, set its host and user name.
+REGISTRY=nvcr.io
+REGISTRY_USER='$oauthtoken'
+# Enter secrets without echoing them or keeping them in shell history.
+if [ "$REGISTRY" = nvcr.io ]; then
+  # An NGC_API_KEY already set in this shell is used as is.
+  if [ -z "$NGC_API_KEY" ]; then
+    printf '%s' "NGC API key: "; read -r -s NGC_API_KEY; echo
+  fi
+  export NGC_API_KEY
+  REGISTRY_PASSWORD=$NGC_API_KEY
+else
+  printf '%s' "Password for $REGISTRY: "; read -r -s REGISTRY_PASSWORD; echo
+fi
+if [ -z "$REGISTRY_PASSWORD" ]; then
+  echo "No password entered. Pull secrets not changed." >&2
+else
+  printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" \
+    "$(printf '%s:%s' "$REGISTRY_USER" "$REGISTRY_PASSWORD" | base64 | tr -d '\n')" |
+    kubectl create secret generic nvcr-creds \
+      --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+      --namespace=nvcf-ui \
+      --dry-run=client -o yaml | kubectl apply -f -
+fi
 ```
 
 The default route host is `nvcf-ui.<domain>` and the backend is

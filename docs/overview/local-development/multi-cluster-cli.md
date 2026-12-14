@@ -161,12 +161,12 @@ kubectl config use-context k3d-ncp-local-cp
 for ns in cassandra-system nats-system nvcf api-keys ess sis \
           vault-system nvca-operator nvca-system nvcf-backend cert-manager; do
   kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
-  kubectl create secret docker-registry nvcr-pull-secret \
-    --docker-server=nvcr.io \
-    --docker-username='$oauthtoken' \
-    --docker-password="${NGC_API_KEY}" \
-    --namespace="$ns" \
-    --dry-run=client -o yaml | kubectl apply -f -
+  printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
+    "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
+    kubectl create secret generic nvcr-pull-secret \
+      --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+      --namespace="$ns" \
+      --dry-run=client -o yaml | kubectl apply -f -
 done
 ```
 
@@ -272,12 +272,12 @@ kubectl config use-context k3d-ncp-local-compute-1
 
 for ns in nvca-operator nvca-system nvcf-backend; do
   kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
-  kubectl create secret docker-registry nvcr-pull-secret \
-    --docker-server=nvcr.io \
-    --docker-username='$oauthtoken' \
-    --docker-password="${NGC_API_KEY}" \
-    --namespace="$ns" \
-    --dry-run=client -o yaml | kubectl apply -f -
+  printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
+    "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
+    kubectl create secret generic nvcr-pull-secret \
+      --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+      --namespace="$ns" \
+      --dry-run=client -o yaml | kubectl apply -f -
 done
 ```
 

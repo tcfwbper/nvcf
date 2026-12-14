@@ -17,12 +17,25 @@ IMAGE = re.compile(r"""image:\s*["']?([^\s"']+)""")
 
 
 def split_image(reference):
-    """Return (name, tag) for a reference, or None when it has no comparable tag."""
+    """Return (repository, tag) for a reference, or None when it has no comparable tag.
+
+    The repository keeps its registry, so images that share a name but come
+    from different repositories stay apart. Docker Hub short forms are expanded.
+    """
     reference = reference.split("@", 1)[0]
-    name, _, tag = reference.rpartition(":")
-    if not name or "/" in tag:
+    repository, _, tag = reference.rpartition(":")
+    if not repository or "/" in tag:
         return None
-    return name.rsplit("/", 1)[-1], tag
+    parts = repository.split("/")
+    if len(parts) == 1 or not ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
+        parts.insert(0, "docker.io")
+    if parts[0] == "docker.io" and len(parts) == 2:
+        parts.insert(1, "library")
+    return "/".join(parts), tag
+
+
+def image_name(repository):
+    return repository.rsplit("/", 1)[-1]
 
 
 def version_key(tag):
@@ -59,6 +72,35 @@ def record(kubeconfig, output):
     print(f"Recorded {len(lines)} container images in {output}")
 
 
+def pair_repositories(running, target):
+    """Pair running and rendered repositories, and list names that cannot be paired.
+
+    Repositories pair when they match exactly. A repository that has no exact
+    match pairs by image name only when that name maps to one repository on
+    each side, as when a mirror registry replaces the source registry.
+    """
+    pairs = [(repository, repository) for repository in sorted(running.keys() & target.keys())]
+    by_name = {}
+    for side, repositories in ((0, running.keys() - target.keys()), (1, target.keys() - running.keys())):
+        for repository in repositories:
+            by_name.setdefault(image_name(repository), ([], []))[side].append(repository)
+    unmatched = []
+    for name, (current, planned) in sorted(by_name.items()):
+        if not current or not planned:
+            continue
+        if len(current) == 1 and len(planned) == 1:
+            pairs.append((current[0], planned[0]))
+        else:
+            unmatched.append((name, sorted(current), sorted(planned)))
+    return pairs, unmatched
+
+
+def tagged(found, repositories):
+    """Return each repository with every tag recorded for it, for manual comparison."""
+    return ", ".join(f"{repository}:{tag}" for repository in repositories
+                     for tag in sorted(found[repository]))
+
+
 def compare(before_file, render_dir):
     running = collect(line.split("\t", 1)[1]
                       for line in Path(before_file).read_text(encoding="utf-8").splitlines()
@@ -68,16 +110,23 @@ def compare(before_file, render_dir):
         if path.is_file() and path.suffix in {".yaml", ".yml"}:
             references += IMAGE.findall(path.read_text(encoding="utf-8", errors="replace"))
     target = collect(references)
+    pairs, unmatched = pair_repositories(running, target)
     backward, compared = [], 0
-    for name in sorted(running.keys() & target.keys()):
-        current, planned = newest(running[name]), newest(target[name])
+    for current_repository, planned_repository in pairs:
+        current, planned = newest(running[current_repository]), newest(target[planned_repository])
         if current is None or planned is None:
             continue
         compared += 1
         if planned[0] < current[0]:
-            backward.append((name, current[1], planned[1]))
-    for name, current, planned in backward:
-        print(f"BACKWARD {name}: running {current}, the render pulls {planned}")
+            backward.append((image_name(current_repository), current_repository,
+                             planned_repository, current[1], planned[1]))
+    for name, current_repository, planned_repository, current, planned in backward:
+        where = (current_repository if current_repository == planned_repository
+                 else f"{current_repository} -> {planned_repository}")
+        print(f"BACKWARD {name}: running {current}, the render pulls {planned} ({where})")
+    for name, current, planned in unmatched:
+        print(f"UNMATCHED {name}: running {tagged(running, current)}; the render pulls "
+              f"{tagged(target, planned)}. Compare these versions by hand")
     if backward:
         print(f"{len(backward)} image(s) would move to an older version; stop and read "
               "'Releases not covered yet' and Step 3", file=sys.stderr)
