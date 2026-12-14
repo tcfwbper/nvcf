@@ -656,10 +656,12 @@ fn engine_stats_exit_is_expected(mode: Option<EngineStatsStreamMode>, result: &T
 async fn start_pylon_runtime(args: &Args, plan: &PylonStartupPlan) -> Result<RunningPylon> {
     let grpc_tls_ca_cert_pem = load_grpc_tls_ca_cert(args)?;
     let metrics = PylonMetrics::new()?;
+    // Bazel release builds stamp the release version and commit; other builds fall back.
     metrics.observe_target_info(
-        env!("CARGO_PKG_VERSION"),
+        option_env!("PYLON_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
         env!("CARGO_PKG_NAME"),
-        option_env!("GIT_COMMIT_HASH")
+        option_env!("PYLON_BUILD_COMMIT")
+            .or(option_env!("GIT_COMMIT_HASH"))
             .or(option_env!("GIT_COMMIT_SHA"))
             .unwrap_or(""),
     );

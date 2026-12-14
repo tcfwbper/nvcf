@@ -893,6 +893,7 @@ async fn registration_model_update_publishes_advertised_generation_and_retains_c
             .state
             .registrations
             .begin_advertised_model_update(&running, first.clone(), Instant::now())
+            .1
             .is_empty()
     );
     scenario.assert_registered_models(&["model-a", "model-b"], &[]);
@@ -907,11 +908,11 @@ async fn registration_model_update_publishes_advertised_generation_and_retains_c
 
     let second = model_set(["model-b", "model-c"]);
     assert_eq!(
-        scenario.state.registrations.begin_advertised_model_update(
-            &running,
-            second.clone(),
-            Instant::now()
-        ),
+        scenario
+            .state
+            .registrations
+            .begin_advertised_model_update(&running, second.clone(), Instant::now())
+            .1,
         model_set(["model-a"])
     );
     scenario.assert_registered_models(&["model-b", "model-c"], &["model-a"]);
@@ -1674,6 +1675,67 @@ async fn removing_retired_cluster_generation_settles_held_reservations() {
         RetiredClusterReplacement::InactiveRemoval,
     )
     .await;
+}
+
+#[tokio::test]
+async fn first_advertisement_of_a_target_creates_its_failure_series_at_zero() {
+    use prometheus::Encoder;
+
+    let metrics = crate::metrics::StargateMetrics::new().expect("metrics should initialize");
+    let state = StargateState::new_with_metrics(metrics.clone());
+    let target = make_target(Some("rk-zero-series"), "model-zero-series");
+    let identity = RegistrationIdentity {
+        inference_server_id: "inst-zero-series".to_string(),
+        cluster_id: "cluster-zero-series".to_string(),
+        inference_server_url: "quic://127.0.0.1:3333".to_string(),
+        routing_key: target.routing_key.clone(),
+        reverse_tunnel: false,
+    };
+    let update = InferenceServerRegistration {
+        inference_server_id: identity.inference_server_id.clone(),
+        cluster_id: identity.cluster_id.clone(),
+        inference_server_url: identity.inference_server_url.clone(),
+        models: HashMap::from([(
+            target.model_id.clone(),
+            InferenceServerModelRegistration {
+                stats: Some(priority_stats(100.0, [(0, 5)])),
+                // An inactive model has no backend yet but can already get requests.
+                status: Inactive as i32,
+            },
+        )]),
+        reverse_tunnel: identity.reverse_tunnel,
+    };
+    let metrics_text = || {
+        let mut encoded = Vec::new();
+        prometheus::TextEncoder::new()
+            .encode(&metrics.registry().gather(), &mut encoded)
+            .expect("metrics should encode");
+        String::from_utf8(encoded).expect("metrics should be UTF-8")
+    };
+    let rejection_series = "stargate_admission_rejections_total{model=\"model-zero-series\",\
+        reason=\"input_work_limit_exceeded\",routing_key=\"rk-zero-series\"} 0";
+    assert!(!metrics_text().contains(rejection_series));
+
+    let registration = state.begin_registration(&identity).unwrap();
+    state
+        .apply_registration_update(
+            &registration,
+            &update,
+            true,
+            Some(Duration::from_millis(10)),
+        )
+        .await;
+
+    assert!(state.has_registered_model_for_target(&target));
+    assert!(state.candidates_for_target(&target).await.is_empty());
+    let body = metrics_text();
+    assert!(body.contains(rejection_series), "{body}");
+    assert!(
+        body.contains(
+            "stargate_proxy_ambiguous_delivery_total{model=\"model-zero-series\",routing_key=\"rk-zero-series\"} 0"
+        ),
+        "{body}"
+    );
 }
 
 #[tokio::test]

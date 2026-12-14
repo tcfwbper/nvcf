@@ -44,6 +44,14 @@ const BUILD_VERSION: &str = match option_env!("STARGATE_BUILD_VERSION") {
         None => "unknown",
     },
 };
+// Bazel stamps the commit; a cargo build takes it from the checkout.
+const BUILD_REVISION: &str = match option_env!("STARGATE_BUILD_COMMIT") {
+    Some(commit) => commit,
+    None => match built_info::GIT_COMMIT_HASH_SHORT {
+        Some(commit) => commit,
+        None => "",
+    },
+};
 const DEFAULT_PROXY_MAX_REPLAY_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 fn parse_nonzero_millis(value: &str) -> std::result::Result<u64, String> {
@@ -455,7 +463,7 @@ async fn run(args: Args) -> Result<()> {
 fn log_startup(args: &Args) {
     info!(
         version = BUILD_VERSION,
-        commit_short_sha = built_info::GIT_COMMIT_HASH_SHORT.unwrap_or("unknown"),
+        commit_short_sha = BUILD_REVISION,
         config = ?args,
         "starting stargate"
     );
@@ -807,7 +815,7 @@ mod tests {
              --secrets-json-path auth.token",
         );
         let (_, output) = capture_logs(tracing::Level::INFO, || log_startup(&args));
-        let expected_commit = built_info::GIT_COMMIT_HASH_SHORT.unwrap_or("unknown");
+        let expected_commit = BUILD_REVISION;
         for expected in [
             format!("version=\"{BUILD_VERSION}\""),
             format!("commit_short_sha=\"{expected_commit}\""),

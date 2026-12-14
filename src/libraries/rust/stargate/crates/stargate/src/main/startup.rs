@@ -33,7 +33,7 @@ use stargate_forwarding::{ForwardingResolver, HeadlessDnsResolver, render_hostna
 use stargate_protocol::BackendConnectivity;
 use stargate_tls::{ServerIdentityReloader, ServerTlsIdentity};
 
-use super::Args;
+use super::{Args, BUILD_REVISION, BUILD_VERSION};
 
 pub(super) struct RuntimeStartup {
     pub(super) runtime: StargateRuntime,
@@ -217,6 +217,8 @@ pub(super) fn runtime_config_from_args(
         proxy_transport,
         lb_config_path: args.lb_config_path.clone(),
         metrics_prefix: args.metrics_prefix.clone(),
+        build_version: BUILD_VERSION.to_string(),
+        build_revision: BUILD_REVISION.to_string(),
         forwarding: None,
         authenticator: Arc::new(OpenAuthenticator),
         warmup: WarmupConfig {

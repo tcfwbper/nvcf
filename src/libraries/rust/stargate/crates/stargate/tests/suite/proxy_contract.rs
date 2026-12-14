@@ -3946,7 +3946,16 @@ async fn submitted_post_is_not_replayed_after_header_timeout() {
     );
     let ambiguous = ambiguous.expect("ambiguous delivery counter missing");
     assert_eq!(ambiguous.get_metric().len(), 1);
-    assert!(ambiguous.get_metric()[0].get_label().is_empty());
+    let labels = ambiguous.get_metric()[0]
+        .get_label()
+        .iter()
+        .map(|label| (label.name(), label.value()))
+        .collect::<Vec<_>>();
+    assert!(labels.contains(&("model", model)), "labels: {labels:?}");
+    assert!(
+        labels.iter().any(|(name, _)| *name == "routing_key"),
+        "labels: {labels:?}"
+    );
     assert_eq!(ambiguous.get_metric()[0].get_counter().value(), 1.0);
 }
 

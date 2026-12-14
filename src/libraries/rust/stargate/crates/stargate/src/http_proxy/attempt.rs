@@ -422,7 +422,9 @@ fn finish_attempt(
     let upstream = match disposition {
         FinalRetryDisposition::PassThrough | FinalRetryDisposition::ReplayIncomplete(_) => upstream,
         FinalRetryDisposition::AmbiguousDelivery => {
-            metrics.proxy_ambiguous_delivery_total().inc();
+            metrics
+                .proxy_ambiguous_delivery_total(run.routing_key(), run.model_id())
+                .inc();
             upstream
         }
         FinalRetryDisposition::Exhausted(retry_reason) => {

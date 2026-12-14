@@ -243,12 +243,13 @@ impl RegistrationRegistry {
         self.membership.write().end(running, now)
     }
 
+    /// Returns the model IDs that this update adds and removes, in that order.
     pub(super) fn begin_advertised_model_update(
         &self,
         running: &RunningRegistration,
         advertised_models: BTreeSet<String>,
         now: Instant,
-    ) -> BTreeSet<String> {
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut membership = self.membership.write();
         let registration = &running.0;
         let (added, removed) = {
@@ -257,7 +258,7 @@ impl RegistrationRegistry {
         };
         membership.remove_advertised_targets(&registration.identity.routing_key, &removed, now);
         membership.add_advertised_targets(&registration.identity.routing_key, &added);
-        removed
+        (added, removed)
     }
 
     pub(super) fn finish_advertised_model_update(&self, running: &RunningRegistration) {

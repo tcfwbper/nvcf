@@ -130,6 +130,7 @@ go_test(
         "request_body_errors_test.go",
         "request_id_test.go",
         "responses_handler_test.go",
+        "responses_stream_metrics_test.go",
         "routing_key_case_test.go",
         "session_affinity_test.go",
         "stargate_error_test.go",

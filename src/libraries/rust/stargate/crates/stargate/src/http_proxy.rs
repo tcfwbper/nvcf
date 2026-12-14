@@ -53,6 +53,7 @@ use request::{
 };
 pub use retry::ProxyRetryConfig;
 use retry::{ReplayableRequestBody, retry_budget_deadline};
+pub(crate) use routing::ADMISSION_REJECTION_REASONS;
 use run::{PreparedProxyRequest, ProxyRequestRun};
 use trace::{RequestTraceFields, proxy_openai_request_span, record_request_to_span};
 use unread_body::track_unread_body;

@@ -184,6 +184,19 @@ impl RoutingLifecycle {
         });
     }
 
+    pub(super) fn init_target_series(
+        &self,
+        routing_key: &Option<String>,
+        model_ids: &BTreeSet<String>,
+    ) {
+        let Some(metrics) = &self.metrics else {
+            return;
+        };
+        for model_id in model_ids {
+            metrics.init_routing_target_series(routing_key.as_deref(), model_id);
+        }
+    }
+
     pub(super) async fn target_state(
         &self,
         target: &RoutingTargetKey,

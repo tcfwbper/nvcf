@@ -86,6 +86,10 @@ pub struct StargateRuntimeConfig {
     pub lb_config_path: Option<String>,
     /// Prefix prepended to Prometheus metric names.
     pub metrics_prefix: String,
+    /// Release version of the binary, exported as the `version` label of the build info series.
+    pub build_version: String,
+    /// Commit of the binary, exported as the `revision` label of the build info series.
+    pub build_revision: String,
     /// Optional resolver for the development-only peer relay.
     pub forwarding: Option<Arc<dyn ForwardingResolver>>,
     /// Authenticates worker registrations and tunneled requests.
@@ -290,6 +294,7 @@ impl StargateRuntime {
 
         let metrics = StargateMetrics::new_with_prefix(&self.config.metrics_prefix)
             .context("failed to create prometheus metrics registry")?;
+        metrics.set_build_info(&self.config.build_version, &self.config.build_revision);
         let metrics_listener = metrics_listener
             .map(|listener| into_tokio_tcp_listener(listener, "metrics"))
             .transpose()?;
@@ -668,6 +673,8 @@ mod tests {
             },
             lb_config_path: None,
             metrics_prefix: crate::metrics::DEFAULT_PREFIX.to_string(),
+            build_version: "test".to_string(),
+            build_revision: String::new(),
             forwarding: None,
             authenticator: Arc::new(crate::auth::OpenAuthenticator),
             warmup: WarmupConfig::default(),

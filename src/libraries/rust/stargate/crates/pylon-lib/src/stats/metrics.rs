@@ -130,6 +130,7 @@ macro_rules! metrics {
 metrics! {
     process {
         plain_gauge target_info("target_info", "Target metadata", ["service_version", "service_name", "commit"]);
+        gauge build_info("build_info", "Build version and commit of the running binary; the value is always 1", ["version", "revision"]);
         gauge registration_stream_connected("registration_stream_connected", "Binary gauge: 1 when a stargate registration stream is connected", ["router"]);
         gauge reverse_tunnel_connected("reverse_tunnel_connected", "Binary gauge: 1 when a reverse QUIC tunnel is connected to a stargate router", ["router"]);
         counter watch_stargates_timeouts_total("watch_stargates_timeouts_total", "Total stargate discovery watches reconnected because they sent nothing within the watch idle timeout", []);
@@ -266,7 +267,12 @@ impl PylonMetrics {
         String::from_utf8(buffer).map_err(Into::into)
     }
 
+    /// Publishes the build identity as `pylon_build_info` and as the OpenTelemetry-style
+    /// `target_info` that existing readers query.
     pub fn observe_target_info(&self, service_version: &str, service_name: &str, commit: &str) {
+        self.build_info
+            .with_label_values(&[service_version, commit])
+            .set(1);
         self.target_info
             .with_label_values(&[service_version, service_name, commit])
             .set(1);
@@ -627,8 +633,9 @@ const DURATION_BUCKETS: &[f64] = &[
 const REQUEST_DURATION_BUCKETS: &[f64] = &[
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
+// The 0 bound separates replies with no output from 1-token replies.
 const TOKEN_BUCKETS: &[f64] = &[
-    1.0, 2.5, 5.0, 7.5, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1_000.0, 2_500.0,
+    0.0, 1.0, 2.5, 5.0, 7.5, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1_000.0, 2_500.0,
     5_000.0, 7_500.0, 10_000.0, 25_000.0, 50_000.0, 75_000.0, 100_000.0, 250_000.0, 500_000.0,
 ];
 const CALIBRATION_BUCKETS: &[f64] = &[
@@ -956,6 +963,7 @@ mod tests {
         assert_metrics(
             &metrics,
             &[
+                r#"pylon_build_info{revision="abc123",version="0.1.0"} 1"#,
                 r#"target_info{commit="abc123",service_name="pylon",service_version="0.1.0"} 1"#,
                 r#"pylon_registration_stream_connected{router="router-a"} 1"#,
                 r#"pylon_reverse_tunnel_connected{router="router-a"} 1"#,
@@ -1117,6 +1125,33 @@ mod tests {
                 r#"pylon_request_output_tokens_count{model="model-a",routing_key="rk-a",status="complete"} 1"#,
             ],
         );
+    }
+
+    #[test]
+    fn output_token_histogram_separates_zero_from_one_token() {
+        let labels = r#"model="model-a",routing_key="rk-a",status="complete""#;
+        // (output tokens, expected le="0" count, expected le="1" count)
+        for (output_tokens, zero_bucket, one_bucket) in [(0, 1, 1), (1, 0, 1)] {
+            let metrics = PylonMetrics::new().expect("metrics should initialize");
+            let runtime_state = metrics_runtime(metrics.clone());
+            runtime_state.transition_request_observation(observation(
+                "req-1",
+                RequestObservationState::Complete,
+                11,
+                output_tokens,
+            ));
+            assert_metrics(
+                &metrics,
+                &[
+                    &format!(
+                        r#"pylon_request_output_tokens_bucket{{{labels},le="0"}} {zero_bucket}"#
+                    ),
+                    &format!(
+                        r#"pylon_request_output_tokens_bucket{{{labels},le="1"}} {one_bucket}"#
+                    ),
+                ],
+            );
+        }
     }
 
     #[test]

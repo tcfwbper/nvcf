@@ -587,6 +587,8 @@ pub fn base_config(
         },
         lb_config_path: None,
         metrics_prefix: stargate::metrics::DEFAULT_PREFIX.to_string(),
+        build_version: "test".to_string(),
+        build_revision: String::new(),
         forwarding: None,
         authenticator: Arc::new(stargate::auth::OpenAuthenticator),
         warmup: WarmupConfig::default(),

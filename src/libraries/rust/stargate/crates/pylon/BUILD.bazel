@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+load("@aspect_bazel_lib//lib:expand_template.bzl", "expand_template")
 load("@rules_go//go:def.bzl", "go_test")
+load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("@stargate_crates//:defs.bzl", "aliases", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
@@ -27,12 +29,29 @@ _TEST_WORKSPACE_DEPS = _WORKSPACE_DEPS_WITHOUT_PYLON_LIB + [
     "//src/libraries/rust/stargate/crates/pylon-lib:pylon-lib-test-support",
 ]
 
+# Stamp the release version and commit into the binary, even when Bazel is
+# invoked with --nostamp, as for Stargate.
+expand_template(
+    name = "version_env",
+    out = "version.env",
+    stamp = 1,
+    stamp_substitutions = {
+        "{COMMIT}": "{{STABLE_GIT_COMMIT}}",
+        "{VERSION}": "{{STABLE_VERSION}}",
+    },
+    template = [
+        "PYLON_BUILD_VERSION={VERSION}",
+        "PYLON_BUILD_COMMIT={COMMIT}",
+    ],
+)
+
 rust_binary(
     name = "pylon",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_env_files = [":version_env"],
     visibility = ["//visibility:public"],
     deps = _WORKSPACE_DEPS + all_crate_deps(normal = True),
 )
@@ -54,6 +73,21 @@ rust_test(
     name = "pylon_test",
     crate = ":pylon_test_crate",
     deps = _TEST_WORKSPACE_DEPS + all_crate_deps(normal_dev = True),
+)
+
+py_test(
+    name = "version_test",
+    size = "small",
+    srcs = ["version_test.py"],
+    args = [
+        "$(location :pylon)",
+        "$(location :version_env)",
+    ],
+    data = [
+        ":pylon",
+        ":version_env",
+    ],
+    python_version = "3.11",
 )
 
 # Multi-arch OCI image. distroless/cc base, binary at /usr/local/bin/pylon.
