@@ -25,6 +25,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
 import java.util.List;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import lombok.RequiredArgsConstructor;
 import org.springframework.cloud.context.config.annotation.RefreshScope;
 import org.springframework.context.annotation.Bean;
@@ -49,7 +50,7 @@ public class AuthManagerResolverConfiguration {
     private final JwtAuthManagerConfiguration jwtAuthManagerConfiguration;
     private final TrustedJwtIssuerProperties trustedIssuerProperties;
 
-    // Refresh-scoped so trusted-issuers[] changes take effect without a restart.
+    // Refresh-scoped so trusted-issuers[] and audience changes take effect without a restart.
     @Bean
     @RefreshScope
     AuthenticationManagerResolver<HttpServletRequest> authenticationManagerResolver() {
@@ -87,8 +88,9 @@ public class AuthManagerResolverConfiguration {
 
     // Built-in issuers win: a trusted-issuers[] entry naming one of them is ignored.
     private JwtIssuerAuthenticationManagerResolver jwtResolver() {
-        var managers = jwtAuthManagers
-                .stream()
+        var primary = jwtAuthManagerConfiguration.primaryAuthManager(
+                trustedIssuerProperties.getAudiences());
+        var managers = Stream.concat(Stream.of(primary), jwtAuthManagers.stream())
                 .collect(Collectors.toMap(
                         IssuerAuthenticationManagerEntry::issuer,
                         IssuerAuthenticationManagerEntry::authenticationManager));
@@ -101,7 +103,7 @@ public class AuthManagerResolverConfiguration {
             managers.putIfAbsent(
                     entry.getIssuerUri(),
                     jwtAuthManagerConfiguration.jwtAuthenticationManager(
-                            entry.getIssuerUri(), entry.getJwkSetUri()));
+                            entry.getIssuerUri(), entry.getJwkSetUri(), entry.getAudiences()));
         }
         return new JwtIssuerAuthenticationManagerResolver(managers::get);
     }

@@ -16,14 +16,22 @@
  */
 package com.nvidia.nvcf.configuration;
 
+import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
+import java.util.Set;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
+import org.springframework.security.oauth2.core.OAuth2TokenValidator;
 import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.jwt.JwtClaimNames;
+import org.springframework.security.oauth2.jwt.JwtClaimValidator;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtValidators;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
@@ -31,6 +39,7 @@ import org.springframework.security.oauth2.server.resource.authentication.JwtAut
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationProvider;
 import org.springframework.util.CollectionUtils;
 
+@Slf4j
 @Configuration(proxyBeanMethods = false)
 public class JwtAuthManagerConfiguration {
 
@@ -47,26 +56,42 @@ public class JwtAuthManagerConfiguration {
         this.jwsAlgorithm = SignatureAlgorithm.valueOf(jwsAlgorithm); // Fail-fast if invalid.
     }
 
-    @Bean
-    IssuerAuthenticationManagerEntry jwtAuthManager() {
+    // Built by the refresh-scoped AuthManagerResolverConfiguration, so audience changes take
+    // effect without a restart.
+    IssuerAuthenticationManagerEntry primaryAuthManager(List<String> audiences) {
         return new IssuerAuthenticationManagerEntry(
-                issuerUri, jwtAuthenticationManager(issuerUri, jwkSetUri));
+                issuerUri, jwtAuthenticationManager(issuerUri, jwkSetUri, audiences));
     }
 
     // Package-private: reused by AuthManagerResolverConfiguration for each trusted issuer.
-    AuthenticationManager jwtAuthenticationManager(String issuer, String jwkSet) {
-        var provider = new JwtAuthenticationProvider(jwtDecoder(issuer, jwkSet));
+    AuthenticationManager jwtAuthenticationManager(
+            String issuer, String jwkSet, List<String> audiences) {
+        var provider = new JwtAuthenticationProvider(jwtDecoder(issuer, jwkSet, audiences));
         provider.setJwtAuthenticationConverter(jwtAuthenticationConverter());
         return provider::authenticate;
     }
 
-    private JwtDecoder jwtDecoder(String issuer, String jwkSet) {
+    private JwtDecoder jwtDecoder(String issuer, String jwkSet, List<String> audiences) {
         var decoder = NimbusJwtDecoder
                 .withJwkSetUri(jwkSet)
                 .jwsAlgorithm(jwsAlgorithm)
                 .build();
-        decoder.setJwtValidator(JwtValidators.createDefaultWithIssuer(issuer));
+        decoder.setJwtValidator(jwtValidator(issuer, audiences));
         return decoder;
+    }
+
+    // The aud claim may hold several values; a token passes if any of them is accepted.
+    private static OAuth2TokenValidator<Jwt> jwtValidator(String issuer, List<String> audiences) {
+        var issuerValidator = JwtValidators.createDefaultWithIssuer(issuer);
+        if (CollectionUtils.isEmpty(audiences)) {
+            log.warn("JWT audience validation is off for issuer '{}'", issuer);
+            return issuerValidator;
+        }
+        var accepted = Set.copyOf(audiences);
+        var audienceValidator = new JwtClaimValidator<Collection<String>>(
+                JwtClaimNames.AUD,
+                aud -> aud != null && aud.stream().anyMatch(accepted::contains));
+        return new DelegatingOAuth2TokenValidator<>(issuerValidator, audienceValidator);
     }
 
     private JwtAuthenticationConverter jwtAuthenticationConverter() {

@@ -21,14 +21,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import com.nimbusds.jose.JWSAlgorithm;
-import com.nimbusds.jose.JWSHeader;
-import com.nimbusds.jose.crypto.ECDSASigner;
 import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.ECKey;
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
-import com.nimbusds.jwt.JWTClaimsSet;
-import com.nimbusds.jwt.SignedJWT;
 import com.nvidia.nvcf.configuration.TrustedJwtIssuerProperties.TrustedIssuer;
 import com.nvidia.nvcf.service.apikeys.ApiKeyValidationResult;
 import com.nvidia.nvcf.service.apikeys.ApiKeysService;
@@ -66,7 +61,7 @@ class JwtAuthManagerConfigurationTest {
 
     @Test
     void registersThePrimaryIssuer() {
-        var entry = jwtAuthManagerConfiguration.jwtAuthManager();
+        var entry = jwtAuthManagerConfiguration.primaryAuthManager(List.of());
 
         assertThat(entry.issuer()).isEqualTo(PRIMARY_ISS);
         assertThat(entry.authenticationManager()).isNotNull();
@@ -133,32 +128,74 @@ class JwtAuthManagerConfigurationTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void primaryIssuerAcceptsAnyAudienceWhenNoneIsConfigured() throws Exception {
+        try (var jwks = LocalJwksServer.start(signingKey)) {
+            var resolver = resolver(primaryServedBy(jwks), properties());
+
+            assertThat(authenticate(resolver, PRIMARY_ISS, "some-other-service").getName())
+                    .isEqualTo("someone");
+            assertThat(authenticate(resolver, PRIMARY_ISS).getName()).isEqualTo("someone");
+        }
+    }
+
+    @Test
+    void primaryIssuerRequiresAnAcceptedAudience() throws Exception {
+        try (var jwks = LocalJwksServer.start(signingKey)) {
+            var properties = properties();
+            properties.setAudiences(List.of("s:nvcf-api"));
+            var resolver = resolver(primaryServedBy(jwks), properties);
+
+            assertThatThrownBy(() -> authenticate(resolver, PRIMARY_ISS, "some-other-service"))
+                    .isInstanceOf(InvalidBearerTokenException.class);
+            assertThatThrownBy(() -> authenticate(resolver, PRIMARY_ISS))
+                    .isInstanceOf(InvalidBearerTokenException.class);
+            // The accepted value need not come first; the caller's client ID often does.
+            assertThat(authenticate(resolver, PRIMARY_ISS, "client-id", "s:nvcf-api").getName())
+                    .isEqualTo("someone");
+        }
+    }
+
+    @Test
+    void eachIssuerChecksOnlyItsOwnAudiences() throws Exception {
+        try (var jwks = LocalJwksServer.start(signingKey)) {
+            var entry = trustedIssuer(EXTERNAL_ISS, jwks.uri());
+            entry.setAudiences(List.of("nvcf-api"));
+            var resolver = resolver(primaryServedBy(jwks), properties(entry));
+
+            assertThatThrownBy(() -> authenticate(resolver, EXTERNAL_ISS, "some-other-service"))
+                    .isInstanceOf(InvalidBearerTokenException.class);
+            assertThat(authenticate(resolver, EXTERNAL_ISS, "nvcf-api").getName())
+                    .isEqualTo("someone");
+            assertThat(authenticate(resolver, PRIMARY_ISS, "some-other-service").getName())
+                    .isEqualTo("someone");
+        }
+    }
+
+    private static JwtAuthManagerConfiguration primaryServedBy(LocalJwksServer jwks) {
+        return new JwtAuthManagerConfiguration(PRIMARY_ISS, jwks.uri(), "ES256");
+    }
+
     private AuthenticationManagerResolver<HttpServletRequest> resolver(
             TrustedJwtIssuerProperties properties) {
+        return resolver(jwtAuthManagerConfiguration, properties);
+    }
+
+    private AuthenticationManagerResolver<HttpServletRequest> resolver(
+            JwtAuthManagerConfiguration configuration, TrustedJwtIssuerProperties properties) {
         return new AuthManagerResolverConfiguration(
-                List.of(jwtAuthManagerConfiguration.jwtAuthManager()),
-                apiKeysService, jwtAuthManagerConfiguration, properties)
+                List.of(), apiKeysService, configuration, properties)
                 .authenticationManagerResolver();
     }
 
     private static Authentication authenticate(
-            AuthenticationManagerResolver<HttpServletRequest> resolver, String issuer) {
-        var token = signedToken(issuer);
+            AuthenticationManagerResolver<HttpServletRequest> resolver,
+            String issuer,
+            String... audiences) {
+        var token = LocalJwksServer.signedToken(signingKey, issuer, List.of(audiences));
         var request = new MockHttpServletRequest();
         request.addHeader(HttpHeaders.AUTHORIZATION, "Bearer " + token);
         return resolver.resolve(request).authenticate(new BearerTokenAuthenticationToken(token));
-    }
-
-    private static String signedToken(String issuer) {
-        try {
-            var jwt = new SignedJWT(
-                    new JWSHeader.Builder(JWSAlgorithm.ES256).keyID(signingKey.getKeyID()).build(),
-                    new JWTClaimsSet.Builder().issuer(issuer).subject("someone").build());
-            jwt.sign(new ECDSASigner(signingKey));
-            return jwt.serialize();
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        }
     }
 
     private static TrustedJwtIssuerProperties properties(TrustedIssuer... entries) {
