@@ -94,6 +94,32 @@ jobs:
         if: ${{ !cancelled() }}
         run: ./tools/ci/check-go-codegen src/libraries/go/lib --install k8s.io/code-generator/cmd/deepcopy-gen@v0.34.2 --command 'make codegen-update'
 
+      # The CLI embeds two public user skills (nvcf-self-managed-cli and
+      # nvcf-self-managed-installation) from ai-tooling/user/skills.
+      # Runs here because this job is not filtered by paths.
+      #
+      # The setup-go step above reads the anchor's go directive, which is
+      # older than the Go release the CLI module requires. Select the CLI's
+      # version explicitly so the check does not depend on an implicit
+      # toolchain download. This stays the last Go step in the job.
+      - name: Set up Go for nvcf-cli
+        if: ${{ !cancelled() }}
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: src/clis/nvcf-cli/go.mod
+          cache: false
+
+      - name: Run nvcf-cli embedded skill data freshness check
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          # check-go-codegen compares tracked content only. If the generated
+          # file were deleted, the generator would recreate it untracked and
+          # the comparison would pass.
+          git ls-files --error-unmatch -- \
+            src/clis/nvcf-cli/internal/agentskill/skilldata_generated.go >/dev/null
+          ./tools/ci/check-go-codegen src/clis/nvcf-cli --command 'go generate ./internal/agentskill/...'
+
   helm-charts:
     name: helm charts
     runs-on: ubuntu-latest
