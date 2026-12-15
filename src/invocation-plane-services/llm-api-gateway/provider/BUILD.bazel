@@ -63,6 +63,7 @@ go_test(
         "//src/invocation-plane-services/llm-api-gateway/models",
         "//src/invocation-plane-services/llm-api-gateway/requestctx",
         "@com_github_rs_zerolog//:zerolog",
+        "@com_github_rs_zerolog//log",
         "@com_github_stretchr_testify//require",
         "@io_opentelemetry_go_otel//:otel",
         "@io_opentelemetry_go_otel//attribute",

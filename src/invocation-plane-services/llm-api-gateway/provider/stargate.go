@@ -375,7 +375,7 @@ func (p *StargateProvider) recordUpstreamRequest(
 		Str("upstream_status", status).
 		Dur("duration", time.Since(start))
 	if err != nil {
-		log = log.Err(err)
+		log = log.Err(TelemetryError(err))
 	}
 	if reqCtx != nil {
 		log = log.

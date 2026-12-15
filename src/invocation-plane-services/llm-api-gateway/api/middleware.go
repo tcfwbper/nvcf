@@ -213,7 +213,7 @@ func requestLogger(requestID, routingKey, targetRegion, method, routePath string
 func finishHTTPSpan(span trace.Span, statusCode int, err error) {
 	span.SetAttributes(attribute.Int("http.response.status_code", statusCode))
 	if err != nil {
-		span.RecordError(err)
+		span.RecordError(provider.TelemetryError(err))
 	}
 	if statusCode >= http.StatusBadRequest {
 		span.SetStatus(codes.Error, http.StatusText(statusCode))
@@ -248,7 +248,7 @@ func completionLogEvent(ctx context.Context, statusCode int, err error) *zerolog
 	case statusCode >= http.StatusInternalServerError:
 		log = telemetry.Logger(ctx).Warn()
 		if err != nil {
-			log = log.Err(err)
+			log = log.Err(provider.TelemetryError(err))
 		}
 	case routerCode != "":
 		log = telemetry.Logger(ctx).Info()

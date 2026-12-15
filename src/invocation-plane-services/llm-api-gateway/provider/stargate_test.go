@@ -35,6 +35,7 @@ import (
 
 	echo "github.com/labstack/echo/v4"
 	"github.com/rs/zerolog"
+	zlog "github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -647,6 +648,48 @@ func TestStargateProviderCompletePropagatesStreamingHTTPError(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, response)
 	require.Contains(t, err.Error(), "stream denied")
+}
+
+func TestStargateProviderKeepsUpstreamErrorTextOutOfLogs(t *testing.T) {
+	// Not parallel: it captures the global logger.
+	const sentinel = "prompt-sentinel-7f3a"
+	var logs bytes.Buffer
+	oldLogger := zlog.Logger
+	zlog.Logger = zerolog.New(&logs)
+	t.Cleanup(func() { zlog.Logger = oldLogger })
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
+		logs.Reset()
+		request := &NormalizedRequest{
+			ChatRequest: &models.ChatCompletionRequest{
+				Model: "error-model",
+				Messages: &[]models.ChatMessage{
+					{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("fail")},
+				},
+			},
+		}
+		reqCtx := &requestctx.RequestContext{RequestID: "req-error", RoutingKey: "fn-error", Model: "error-model"}
+		provider, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
+		require.NoError(t, err)
+		provider.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: status,
+				Header:     http.Header{headerContentType: []string{contentTypeJSON}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"bad input: ` + sentinel + `"}}`)),
+				Request:    r,
+			}, nil
+		})}
+
+		_, err = provider.Complete(context.Background(), reqCtx, request)
+
+		// The client still gets the upstream message; the log does not.
+		var httpErr *echo.HTTPError
+		require.ErrorAs(t, err, &httpErr)
+		require.Equal(t, status, httpErr.Code)
+		require.Contains(t, httpErr.Message, sentinel)
+		require.Contains(t, logs.String(), "completed upstream request")
+		require.NotContains(t, logs.String(), sentinel, "status %d", status)
+	}
 }
 
 func TestCheckHTTPErrorKeepsStargateErrorCodeForLogs(t *testing.T) {

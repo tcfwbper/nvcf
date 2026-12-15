@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -110,6 +111,19 @@ func NewUpstreamHTTPError(status int, header http.Header, body []byte) *echo.HTT
 		Body:       body,
 	}
 	return echo.NewHTTPError(status, upstream.Message()).SetInternal(upstream)
+}
+
+// TelemetryError returns err as logs and trace spans may record it. The
+// *echo.HTTPError of NewUpstreamHTTPError carries the upstream message, which
+// can echo request content, in its Error() text; it is replaced by its
+// *UpstreamError, whose text carries none. Other errors are returned as is.
+func TelemetryError(err error) error {
+	var httpErr *echo.HTTPError
+	var upstream *UpstreamError
+	if errors.As(err, &httpErr) && errors.As(httpErr.Internal, &upstream) {
+		return upstream
+	}
+	return err
 }
 
 func (e *UpstreamError) Error() string {
