@@ -48,6 +48,8 @@ pub const RETRY_REASON_UPSTREAM_MODEL_UNREGISTERED: &str = "upstream_model_unreg
 
 pub const HEADER_INFERENCE_SERVER_ID: &str = "x-inference-server-id";
 pub const HEADER_REVERSE_AUTH_TOKEN: &str = "x-stargate-auth-token";
+pub const HEADER_TUNNEL_PROBE: &str = "x-stargate-tunnel-probe";
+pub const TUNNEL_PROBE_PATH: &str = "/_stargate/tunnel-probe";
 
 pub const WEBTRANSPORT_TUNNEL_PATH: &str = "/_stargate/webtransport";
 

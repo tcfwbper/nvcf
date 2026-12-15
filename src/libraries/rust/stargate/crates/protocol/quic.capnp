@@ -56,6 +56,7 @@ struct Handshake {
     authToken         @1 :Text;
     # Null (unset) when the client has no auth token configured.
     # Checked via has_auth_token() on the reader side.
+    supportsTunnelProbe @2 :Bool;
 }
 
 struct HandshakeAck {

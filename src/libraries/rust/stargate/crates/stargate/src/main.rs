@@ -199,7 +199,8 @@ struct Args {
     /// Grace period for shutdown tasks after Stargate starts draining.
     #[arg(long, default_value_t = 30000, value_name = "MS")]
     shutdown_drain_timeout_ms: u64,
-    /// Timeout for establishing outbound direct QUIC connections and development-only peer relays.
+    /// Timeout for direct QUIC connections, development-only peer relays,
+    /// reverse HTTP/3 setup, handshake replies and WebTransport CONNECT responses.
     #[arg(long, default_value_t = 2000, value_name = "MS")]
     quic_connect_timeout_ms: u64,
     /// Timeout for response headers on each proxied request over an

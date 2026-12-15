@@ -21,7 +21,8 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use tokio::sync::watch;
 
-use crate::routing_state::RegistrationGeneration;
+use crate::metrics::StargateMetrics;
+use crate::routing_state::{RegistrationGeneration, StargateState};
 
 use super::body::OpenStreamingRequest;
 use super::http3::Http3ConnectionHandle;
@@ -51,6 +52,8 @@ enum ConnectionState {
 
 pub(super) struct ReverseConnectionInstall {
     registration: Arc<RegistrationGeneration>,
+    stale_id: Option<usize>,
+    committed: bool,
 }
 
 /// Follows one registration's tunnel state from its registration session.
@@ -157,11 +160,10 @@ impl RegistrationConnections {
         self.state.send_if_modified(|state| {
             let next = match state {
                 ConnectionState::Disconnected => ConnectionState::ReverseInstalling,
-                ConnectionState::Connected(connections) if !connections.is_healthy() => {
+                ConnectionState::Connected(connections) => {
                     ConnectionState::ReverseReplacing(connections.clone())
                 }
-                ConnectionState::Connected(_)
-                | ConnectionState::ReverseInstalling
+                ConnectionState::ReverseInstalling
                 | ConnectionState::ReverseReplacing(_)
                 | ConnectionState::Retired => return false,
             };
@@ -170,19 +172,44 @@ impl RegistrationConnections {
         })
     }
 
-    fn finish_reverse_install(&self, connection: TunnelConnection) -> bool {
+    fn finish_reverse_install(
+        &self,
+        connection: TunnelConnection,
+        supports_tunnel_probe: bool,
+        stale_id: Option<usize>,
+    ) -> bool {
         self.state.send_if_modified(move |state| {
+            if !connection.is_healthy() {
+                return false;
+            }
             match &*state {
                 ConnectionState::ReverseInstalling => {}
-                ConnectionState::ReverseReplacing(previous) if !previous.is_healthy() => {}
+                ConnectionState::ReverseReplacing(previous)
+                    if !previous.is_healthy()
+                        || stale_id.is_some_and(|id| previous.contains_stable_id(id)) => {}
                 ConnectionState::Disconnected
                 | ConnectionState::Connected(_)
                 | ConnectionState::ReverseReplacing(_)
                 | ConnectionState::Retired => return false,
             }
-            *state = ConnectionState::Connected(TunnelConnectionSet::single(connection));
+            *state = ConnectionState::Connected(TunnelConnectionSet::reverse(
+                connection,
+                supports_tunnel_probe,
+            ));
             true
         })
+    }
+
+    pub(super) async fn wait_until_removed(&self, stable_id: usize) {
+        let mut state = self.state.subscribe();
+        // The sender belongs to self, so it cannot close during this wait.
+        let _ = state
+            .wait_for(|current| {
+                current
+                    .connections()
+                    .is_none_or(|set| !set.contains_stable_id(stable_id))
+            })
+            .await;
     }
 
     pub(super) fn remove_connection(&self, stable_id: usize) -> bool {
@@ -271,36 +298,89 @@ impl fmt::Debug for RegistrationConnections {
 }
 
 impl RegistrationGeneration {
-    pub(super) fn begin_reverse_connection_install(
+    pub(super) async fn begin_reverse_connection_install(
         self: &Arc<Self>,
     ) -> Option<ReverseConnectionInstall> {
-        self.tunnel_connections()
-            .begin_reverse_install()
-            .then(|| ReverseConnectionInstall {
-                registration: Arc::clone(self),
-            })
+        let connections = self.tunnel_connections();
+        if !connections.begin_reverse_install() {
+            return None;
+        }
+        // Reserve before awaiting the probe. Cancellation restores the old tunnel.
+        let mut install = ReverseConnectionInstall {
+            registration: Arc::clone(self),
+            stale_id: None,
+            committed: false,
+        };
+        if let Some(set) = connections.connection_set()
+            && let Some(old) = set.choose_healthy()
+        {
+            if super::reverse::probe_headers_timed_out(old.clone(), self, set.supports_tunnel_probe)
+                .await
+            {
+                install.stale_id = Some(old.stable_id());
+            } else if old.is_healthy() {
+                return None;
+            }
+        }
+        connections.is_active().then_some(install)
     }
 }
 
 impl ReverseConnectionInstall {
-    pub(super) fn finish(self, connection: TunnelConnection) -> bool {
-        self.registration
-            .tunnel_connections()
-            .finish_reverse_install(connection)
+    pub(super) fn is_current(&self, state: &StargateState) -> bool {
+        self.registration.tunnel_connections().is_active()
+            && state
+                .reverse_tunnel_registration(self.registration.inference_server_id())
+                .is_some_and(|current| Arc::ptr_eq(&current, &self.registration))
+    }
+
+    pub(super) fn replaces_open_tunnel(&self) -> bool {
+        self.stale_id.is_some()
+    }
+
+    pub(super) fn finish(
+        mut self,
+        state: &StargateState,
+        connection: TunnelConnection,
+        supports_tunnel_probe: bool,
+        metrics: &StargateMetrics,
+    ) -> bool {
+        self.committed = state.commit_reverse_install(&self.registration, || {
+            self.registration
+                .tunnel_connections()
+                .finish_reverse_install(connection, supports_tunnel_probe, self.stale_id)
+        });
+        if self.committed
+            && let Some(stable_id) = self.stale_id
+        {
+            metrics.reverse_tunnel_replacements_total().inc();
+            tracing::warn!(
+                inference_server_id = %self.registration.inference_server_id(),
+                cluster_id = %self.registration.cluster_id(),
+                stable_id,
+                "replaced reverse tunnel after probe header timeout"
+            );
+        }
+        self.committed
     }
 }
 
 impl Drop for ReverseConnectionInstall {
     fn drop(&mut self) {
-        self.registration
-            .tunnel_connections()
-            .cancel_reverse_install();
+        // A new installer can reserve the replacement as soon as commit returns.
+        if !self.committed {
+            self.registration
+                .tunnel_connections()
+                .cancel_reverse_install();
+        }
     }
 }
 
 #[derive(Clone)]
 pub(super) struct TunnelConnectionSet {
     inner: Arc<TunnelConnectionSetInner>,
+    // A reverse set contains exactly one tunnel. Its peer can change on every install.
+    supports_tunnel_probe: bool,
 }
 
 struct TunnelConnectionSetInner {
@@ -322,6 +402,7 @@ impl TunnelConnectionSet {
     pub(super) fn new(connections: Vec<TunnelConnection>) -> Result<Self> {
         ensure!(!connections.is_empty(), "tunnel connection set is empty");
         Ok(Self {
+            supports_tunnel_probe: false,
             inner: Arc::new(TunnelConnectionSetInner {
                 connections,
                 cursor: AtomicUsize::new(0),
@@ -329,8 +410,10 @@ impl TunnelConnectionSet {
         })
     }
 
-    pub(super) fn single(connection: TunnelConnection) -> Self {
-        Self::new(vec![connection]).expect("single tunnel connection is nonempty")
+    pub(super) fn reverse(connection: TunnelConnection, supports_tunnel_probe: bool) -> Self {
+        let mut set = Self::new(vec![connection]).expect("single tunnel connection is nonempty");
+        set.supports_tunnel_probe = supports_tunnel_probe;
+        set
     }
 
     #[cfg(test)]

@@ -144,6 +144,10 @@ fn pairs(values: &[(&str, &str)]) -> Vec<(String, String)> {
 
 #[test]
 fn released_handshakes_decode() {
+    for frame in [V0_19_2_HANDSHAKE_TOKEN, V0_19_2_HANDSHAKE_NO_TOKEN] {
+        let message = reader::<quic_capnp::handshake::Owned>(frame);
+        assert!(!message.get().unwrap().get_supports_tunnel_probe());
+    }
     let request = HandshakeRequest::from_reader(reader::<quic_capnp::handshake::Owned>(
         V0_19_2_HANDSHAKE_TOKEN,
     ))

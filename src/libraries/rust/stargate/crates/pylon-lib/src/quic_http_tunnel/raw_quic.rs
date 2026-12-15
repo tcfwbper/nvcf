@@ -203,6 +203,7 @@ mod tests {
 
     fn test_app() -> TunnelServerApp {
         TunnelServerApp {
+            is_reverse: false,
             http_client: reqwest::Client::new(),
             inference_server_id: "inst-a".to_string(),
             upstream_http_base_url: "http://127.0.0.1:1".to_string(),

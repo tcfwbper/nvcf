@@ -299,16 +299,17 @@ impl RegistrationRegistry {
         self.membership.read().recently_advertised.len()
     }
 
-    pub(super) fn reverse_tunnel_registration(
+    pub(super) fn with_reverse_tunnel_registration<T>(
         &self,
         inference_server_id: &str,
-    ) -> Option<Arc<RegistrationGeneration>> {
+        apply: impl FnOnce(&Arc<RegistrationGeneration>) -> T,
+    ) -> Option<T> {
         let membership = self.membership.read();
         membership
             .registrations_by_id
             .get(inference_server_id)
             .filter(|record| record.state.identity.reverse_tunnel)
-            .map(|record| record.state.clone())
+            .map(|record| apply(&record.state))
     }
 }
 

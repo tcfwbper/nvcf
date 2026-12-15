@@ -29,10 +29,10 @@ use stargate_protocol::common::{connection_header_names, is_hop_by_hop_header};
 use stargate_protocol::tunnel_contract::{
     HEADER_MODEL, HEADER_STARGATE_ERROR_CODE, HEADER_STARGATE_EXPECTED_QUEUE_MS,
     HEADER_STARGATE_RETRY_AFTER_MS, HEADER_STARGATE_RETRY_REASON, HEADER_STARGATE_RETRYABLE,
-    RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED, RETRY_REASON_QUEUE_ESTIMATE_MISMATCH,
-    RETRY_REASON_UPSTREAM_MODEL_UNREGISTERED, RETRY_REASON_UPSTREAM_OVERLOADED,
-    RETRY_REASON_UPSTREAM_REDIRECT_REFUSED, RETRY_REASON_UPSTREAM_UNAVAILABLE,
-    is_internal_control_header,
+    HEADER_TUNNEL_PROBE, RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED,
+    RETRY_REASON_QUEUE_ESTIMATE_MISMATCH, RETRY_REASON_UPSTREAM_MODEL_UNREGISTERED,
+    RETRY_REASON_UPSTREAM_OVERLOADED, RETRY_REASON_UPSTREAM_REDIRECT_REFUSED,
+    RETRY_REASON_UPSTREAM_UNAVAILABLE, TUNNEL_PROBE_PATH, is_internal_control_header,
 };
 use stargate_telemetry::{
     inject_trace_context, parent_context_from_headers, traceparent_from_headers,
@@ -151,6 +151,7 @@ impl Default for TunnelForwardingConfig {
 
 #[derive(Clone)]
 pub(super) struct TunnelServerApp {
+    pub(super) is_reverse: bool,
     pub(super) http_client: Client,
     pub(super) inference_server_id: String,
     pub(super) upstream_http_base_url: String,
@@ -179,6 +180,7 @@ impl TunnelServerApp {
         forwarding: TunnelForwardingConfig,
     ) -> Self {
         Self {
+            is_reverse: false,
             // Follows redirects only within the upstream origin. A redirect
             // status it returns is refused before relay.
             http_client: crate::upstream_url::upstream_http_client(),
@@ -729,6 +731,19 @@ pub(super) async fn forward_tunnel_request(
         path_and_query,
         headers: mut request_headers,
     } = request;
+    if app.is_reverse
+        && method == Method::GET
+        && path_and_query == TUNNEL_PROBE_PATH
+        && request_headers
+            .get(HEADER_TUNNEL_PROBE)
+            .is_some_and(|value| value == "1")
+        && !request_headers.contains_key(HEADER_MODEL)
+    {
+        transport
+            .send_response_head(StatusCode::NO_CONTENT, HeaderMap::new())
+            .await?;
+        return transport.finish_response().await;
+    }
     let health_request = is_health_request_path(&path_and_query);
     // Counted for the drain summary. A health probe is not a request.
     let _drain_request = (!health_request).then(|| app.runtime_state.begin_drain_request());
@@ -2541,6 +2556,73 @@ mod tests {
             path_and_query: path.to_string(),
             headers,
         }
+    }
+
+    #[tokio::test]
+    async fn only_internal_reverse_probe_skips_request_accounting() {
+        let query = format!("{TUNNEL_PROBE_PATH}?q=1");
+        for (label, reverse, method, path, marker, local) in [
+            ("probe", true, Method::GET, TUNNEL_PROBE_PATH, "1", true),
+            ("direct", false, Method::GET, TUNNEL_PROBE_PATH, "1", false),
+            ("post", true, Method::POST, TUNNEL_PROBE_PATH, "1", false),
+            ("query", true, Method::GET, query.as_str(), "1", false),
+            ("unmarked", true, Method::GET, TUNNEL_PROBE_PATH, "", false),
+            ("unknown", true, Method::GET, TUNNEL_PROBE_PATH, "2", false),
+        ] {
+            let (mut app, observations) = observed_app("http://127.0.0.1:1");
+            app.is_reverse = reverse;
+            let mut headers = HeaderMap::new();
+            if !marker.is_empty() {
+                headers.insert(HEADER_TUNNEL_PROBE, marker.parse().unwrap());
+            }
+            let request = TunnelRequestParts {
+                method,
+                path_and_query: path.into(),
+                headers,
+            };
+            let mut transport = TestTransport::default();
+            forward_tunnel_request(&app, request, &mut transport)
+                .await
+                .unwrap();
+            let expected = if local {
+                StatusCode::NO_CONTENT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(transport.response_heads, [expected], "{label}");
+            assert_eq!(transport.response_events.is_empty(), local, "{label}");
+            assert_eq!(
+                app.runtime_state.drain_counters().snapshot() == Default::default(),
+                local,
+                "{label}"
+            );
+            assert!(observations.is_empty(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn model_request_on_probe_path_still_reaches_backend() {
+        let server = TestHttpServer::spawn(Router::new().route(
+            TUNNEL_PROBE_PATH,
+            axum::routing::get(|| async { "application" }),
+        ))
+        .await;
+        let (mut app, _) = observed_app(server.as_str());
+        app.is_reverse = true;
+        let mut request = observed_request(TUNNEL_PROBE_PATH);
+        request.method = Method::GET;
+        request
+            .headers
+            .insert(HEADER_TUNNEL_PROBE, HeaderValue::from_static("1"));
+        let mut transport = TestTransport {
+            request_body: b"{}".to_vec(),
+            ..TestTransport::default()
+        };
+        forward_tunnel_request(&app, request, &mut transport)
+            .await
+            .unwrap();
+        assert_eq!(transport.response_heads, [StatusCode::OK]);
+        assert_eq!(transport.response_events.concat(), b"application");
     }
 
     fn observed_states(

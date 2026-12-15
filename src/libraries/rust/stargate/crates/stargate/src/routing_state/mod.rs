@@ -291,7 +291,21 @@ impl StargateState {
         inference_server_id: &str,
     ) -> Option<Arc<RegistrationGeneration>> {
         self.registrations
-            .reverse_tunnel_registration(inference_server_id)
+            .with_reverse_tunnel_registration(inference_server_id, Arc::clone)
+    }
+
+    // Deregistration removes membership before it releases the tunnel owner.
+    // Serialize the final swap with removal, never the probe or handshake I/O.
+    pub(crate) fn commit_reverse_install(
+        &self,
+        registration: &Arc<RegistrationGeneration>,
+        commit: impl FnOnce() -> bool,
+    ) -> bool {
+        self.registrations
+            .with_reverse_tunnel_registration(registration.inference_server_id(), |current| {
+                Arc::ptr_eq(current, registration) && commit()
+            })
+            .unwrap_or(false)
     }
 }
 

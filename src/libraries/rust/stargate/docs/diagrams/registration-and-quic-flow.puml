@@ -72,19 +72,53 @@ loop heartbeat / model stats updates
     end note
     Watcher -> Quic: await_reverse_connection(id, timeout)
     alt reverse connection arrives in time
-      Tunnel -> Reverse: QUIC connect + handshake stream\n(includes auth_token)
-      Reverse -> State: registered_reverse_tunnel(id)?
+      Tunnel -> Reverse: QUIC connect + handshake stream\n(auth_token, optional supportsTunnelProbe)
+      Reverse -> NVCF: AuthLlmWorker(handshake.auth_token)
+      NVCF --> Reverse: routing_key
+      Reverse -> State: reverse_tunnel_registration(id)
       alt registered
         State --> Reverse: stored registration routing_key
-        Reverse -> NVCF: AuthLlmWorker(handshake.auth_token)
-        NVCF --> Reverse: routing_key
         alt routing_key matches stored registration
-          Reverse -> Quic: store_reverse_connection(id, conn)
-          alt stored successfully
-            Quic --> Watcher: Connected
-          else duplicate connection exists
+          Reverse -> Quic: Reserve one install for this registration
+          alt another install in progress
             Reverse --> Tunnel: NACK (duplicate)
-            Quic --> Watcher: ReverseDisconnected
+          else slot reserved
+            opt old tunnel open
+              note over Quic,Tunnel: One probe on the old tunnel: 200 ms setup, then 200 ms for headers
+              alt old tunnel advertised local probe support
+                Quic -> Tunnel: GET /_stargate/tunnel-probe with internal marker
+                note right of Tunnel: Pylon replies 204 locally if reachable.
+              else no advertisement
+                Quic -> Tunnel: GET /health through Pylon to backend
+              end
+            end
+            alt old tunnel still open: any headers (even 503) or inconclusive probe
+              Quic -> Quic: Release slot and keep old tunnel
+              Reverse --> Tunnel: NACK (duplicate)
+            else HTTP/3 setup fails or times out
+              Quic -> Quic: Release slot
+              Reverse --> Tunnel: NACK (tunnel setup failed)
+            else header timeout or no open tunnel
+              opt header timeout
+                Reverse --> Tunnel: ACK only if registration is current\nand new tunnel is healthy
+                note right of Reverse: On failure or timeout, release the slot\nand keep the old tunnel.
+              end
+              Reverse -> State: Commit tunnel and probe support only for\nthe same registration and a healthy new tunnel
+              alt commit succeeds
+                Quic --> Watcher: Connected
+                alt replacement after header timeout
+                  note over Tunnel,Quic: Existing streams drain on the old tunnel without replay.
+                else first install or old tunnel closed
+                  Reverse --> Tunnel: ACK new tunnel
+                  opt ACK write fails or times out
+                    Reverse -> Tunnel: Close new tunnel
+                    Quic -> Quic: Remove closed tunnel
+                  end
+                end
+              else commit fails
+                Reverse -> Tunnel: Close new tunnel
+              end
+            end
           end
         else routing_key mismatch
           Reverse --> Tunnel: NACK (routing key mismatch)

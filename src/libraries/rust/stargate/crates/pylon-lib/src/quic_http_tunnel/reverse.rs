@@ -25,7 +25,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use stargate_protocol::TunnelTransportProtocol;
 use stargate_protocol::tunnel_contract::{
-    HEADER_INFERENCE_SERVER_ID, HEADER_REVERSE_AUTH_TOKEN, WEBTRANSPORT_TUNNEL_PATH,
+    HEADER_INFERENCE_SERVER_ID, HEADER_REVERSE_AUTH_TOKEN, HEADER_TUNNEL_PROBE,
+    WEBTRANSPORT_TUNNEL_PATH,
 };
 
 use super::core::{
@@ -74,11 +75,13 @@ impl ReverseQuicTunnelConfig {
 
 impl TunnelServerApp {
     pub(super) fn from_reverse_config(config: ReverseQuicTunnelConfig) -> Self {
-        Self::new(
+        let mut app = Self::new(
             config.inference_server_id,
             config.upstream_http_base_url,
             config.forwarding,
-        )
+        );
+        app.is_reverse = true;
+        app
     }
 }
 
@@ -310,9 +313,13 @@ pub async fn start_reverse_quic_tunnel(
         inference_server_id: config.inference_server_id.clone(),
         auth_token,
     };
-    stargate_protocol::write_handshake(&mut send, &handshake_request)
-        .await
-        .map_err(|source| handshake_error("writing reverse tunnel handshake", source))?;
+    stargate_protocol::protocol::write_handshake_with_tunnel_probe(
+        &mut send,
+        &handshake_request,
+        true,
+    )
+    .await
+    .map_err(|source| handshake_error("writing reverse tunnel handshake", source))?;
     send.finish()
         .map_err(|source| handshake_error("finishing reverse tunnel handshake stream", source))?;
 
@@ -395,6 +402,7 @@ async fn start_reverse_webtransport_tunnel(
             HEADER_INFERENCE_SERVER_ID,
             config.inference_server_id.as_str(),
         )
+        .header(HEADER_TUNNEL_PROBE, "1")
         .body(())
         .map_err(|source| handshake_error("building WebTransport CONNECT request", source))?;
     if let Some(token) = &auth_token {

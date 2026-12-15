@@ -585,11 +585,36 @@ pub async fn write_handshake(
     tx: &mut quinn::SendStream,
     request: &HandshakeRequest,
 ) -> Result<(), ProtocolError> {
-    write_capnp(tx, request.to_builder()?).await
+    write_handshake_with_tunnel_probe(tx, request, false).await
+}
+
+pub async fn write_handshake_with_tunnel_probe(
+    tx: &mut quinn::SendStream,
+    request: &HandshakeRequest,
+    supports_tunnel_probe: bool,
+) -> Result<(), ProtocolError> {
+    let mut builder = request.to_builder()?;
+    builder
+        .get_root()?
+        .set_supports_tunnel_probe(supports_tunnel_probe);
+    write_capnp(tx, builder).await
 }
 
 pub async fn read_handshake(rx: &mut quinn::RecvStream) -> Result<HandshakeRequest, ProtocolError> {
-    HandshakeRequest::from_reader(read_required(rx, "expected handshake message, got none").await?)
+    Ok(read_handshake_with_tunnel_probe(rx).await?.0)
+}
+
+pub async fn read_handshake_with_tunnel_probe(
+    rx: &mut quinn::RecvStream,
+) -> Result<(HandshakeRequest, bool), ProtocolError> {
+    let reader =
+        read_required::<quic_capnp::handshake::Owned>(rx, "expected handshake message, got none")
+            .await?;
+    let supports_tunnel_probe = reader.get()?.get_supports_tunnel_probe();
+    Ok((
+        HandshakeRequest::from_reader(reader)?,
+        supports_tunnel_probe,
+    ))
 }
 
 pub async fn write_handshake_ack(
