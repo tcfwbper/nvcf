@@ -22,13 +22,15 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.Scheduler;
+import com.github.benmanes.caffeine.cache.Ticker;
 import com.google.common.annotations.VisibleForTesting;
 import com.nvidia.boot.exceptions.UpstreamException;
 import com.nvidia.nvct.service.apikeys.ApiKeyValidationResult.ApiKeyTaskAccess;
 import java.time.Duration;
 import java.util.Optional;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.oauth2.core.OAuth2AuthenticatedPrincipal;
 import org.springframework.stereotype.Service;
@@ -36,8 +38,9 @@ import org.springframework.web.reactive.function.client.WebClientRequestExceptio
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class ApiKeysService {
+    static final Duration DEFAULT_OUTAGE_FALLBACK_TTL = Duration.ofMinutes(60);
+
     private static final String MESG_POLICY_RESULT_FROM_BACKUP_CACHE =
             "Returning ApiKeyValidationResult from backup cache as ApiKeys is not reachable - '{}'";
     private static final String MESG_POLICY_RESULT_NOT_IN_BACKUP_CACHE =
@@ -46,14 +49,37 @@ public class ApiKeysService {
             "Api Key Validation Result: '{}'";
 
     private final ApiKeysClient apiKeysClient;
-    private final LoadingCache<String, ApiKeyValidationResult> apiKeysCache = Caffeine.newBuilder()
-            .maximumSize(512).expireAfterWrite(Duration.ofMinutes(1))
-            .scheduler(Scheduler.systemScheduler())
-            .build(this::fetchApiKeyValidationResult);
-    private final Cache<String, ApiKeyValidationResult> apiKeysBackupCache = Caffeine.newBuilder()
-            .maximumSize(512).expireAfterWrite(Duration.ofMinutes(60))
-            .scheduler(Scheduler.systemScheduler())
-            .build();
+    private final LoadingCache<String, ApiKeyValidationResult> apiKeysCache;
+    private final Cache<String, ApiKeyValidationResult> apiKeysBackupCache;
+
+    /**
+     * @param outageFallbackTtl how long a successful validation may be reused while API Keys is
+     *                          unreachable, counted from that validation. A result served this
+     *                          way is then kept in the one-minute primary cache, so the effective
+     *                          limit is this value plus one minute.
+     */
+    @Autowired
+    public ApiKeysService(
+            ApiKeysClient apiKeysClient,
+            @Value("${nvct.api-keys.outage-fallback-cache.ttl:60m}")
+            Duration outageFallbackTtl) {
+        this(apiKeysClient, outageFallbackTtl, Ticker.systemTicker());
+    }
+
+    @VisibleForTesting
+    ApiKeysService(ApiKeysClient apiKeysClient, Duration outageFallbackTtl, Ticker ticker) {
+        this.apiKeysClient = apiKeysClient;
+        this.apiKeysCache = Caffeine.newBuilder()
+                .maximumSize(512).expireAfterWrite(Duration.ofMinutes(1))
+                .ticker(ticker)
+                .scheduler(Scheduler.systemScheduler())
+                .build(this::fetchApiKeyValidationResult);
+        this.apiKeysBackupCache = Caffeine.newBuilder()
+                .maximumSize(512).expireAfterWrite(outageFallbackTtl)
+                .ticker(ticker)
+                .scheduler(Scheduler.systemScheduler())
+                .build();
+    }
 
     private ApiKeyValidationResult fetchApiKeyValidationResult(String apiKey) {
         try {
@@ -66,6 +92,12 @@ public class ApiKeysService {
             // reachable. NVCT should use the backup cache only when Api Keys is not reachable. For
             // other exceptions, backup cache should not be used.
             return fetchApiKeyValidationResultFromBackupCache(apiKey, ex);
+        } catch (RuntimeException ex) {
+            // Api Keys answered but did not grant the key: valid=false, a 4xx response, or a
+            // response that could not be read. Drop the backup entry so a later outage cannot
+            // revive the old grant.
+            apiKeysBackupCache.invalidate(apiKey);
+            throw ex;
         }
     }
 
