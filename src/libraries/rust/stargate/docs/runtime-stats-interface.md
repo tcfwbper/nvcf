@@ -36,6 +36,10 @@ two cases:
 - As a heartbeat when nothing has been sent for `--min-update-interval-ms`
   (default `1000`). Stargate uses this interval for registration liveness.
 
+Each update is a full snapshot, so a Stargate that falls behind gets the next
+snapshot instead of every update. Pylon reconnects a registration stream that
+gets no ack for `--registration-ack-timeout-ms` (default `60000`).
+
 Stargate routes on the most recent update plus its own pending reservations.
 Change-driven updates keep that view within the coalescing window and network
 delay of the backend's actual load, instead of up to one heartbeat behind.

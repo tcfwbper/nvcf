@@ -883,6 +883,8 @@ fn registration_config_from_plan(
         stats_update_coalesce: Duration::from_millis(args.stats_update_coalesce_ms),
         watch_idle_timeout: (args.watch_idle_timeout_ms > 0)
             .then(|| Duration::from_millis(args.watch_idle_timeout_ms)),
+        registration_ack_timeout: (args.registration_ack_timeout_ms > 0)
+            .then(|| Duration::from_millis(args.registration_ack_timeout_ms)),
         reverse_tunnel: plan.backend_tunnel.is_reverse(),
         tls_cert_pem,
         grpc_tls_ca_cert_pem,
@@ -2047,6 +2049,10 @@ mod tests {
             config.watch_idle_timeout,
             Some(pylon_lib::DEFAULT_WATCH_IDLE_TIMEOUT)
         );
+        assert_eq!(
+            config.registration_ack_timeout,
+            Some(pylon_lib::DEFAULT_REGISTRATION_ACK_TIMEOUT)
+        );
         assert!(!config.reverse_tunnel);
         assert_eq!(
             config.shutdown_drain_timeout,
@@ -2091,6 +2097,8 @@ mod tests {
             "55000",
             "--watch-idle-timeout-ms",
             "0",
+            "--registration-ack-timeout-ms",
+            "0",
         ]);
         let forwarding = test_forwarding(&plan);
         let metrics = forwarding.metrics.clone().unwrap();
@@ -2110,6 +2118,7 @@ mod tests {
         assert_eq!(config.inference_server_url, "http://127.0.0.1:8090");
         assert_eq!(config.min_update_interval, Duration::from_millis(250));
         assert_eq!(config.watch_idle_timeout, None);
+        assert_eq!(config.registration_ack_timeout, None);
         assert!(config.reverse_tunnel);
         assert_eq!(
             config.tls_cert_pem.as_deref(),

@@ -118,6 +118,9 @@ macro_rules! metrics {
                 metrics.watch_stargates_timeouts_total
                     .with_label_values::<&str>(&[])
                     .inc_by(0);
+                metrics.registration_ack_timeouts_total
+                    .with_label_values::<&str>(&[])
+                    .inc_by(0);
                 Ok(metrics)
             }
         }
@@ -134,6 +137,7 @@ metrics! {
         gauge registration_stream_connected("registration_stream_connected", "Binary gauge: 1 when a stargate registration stream is connected", ["router"]);
         gauge reverse_tunnel_connected("reverse_tunnel_connected", "Binary gauge: 1 when a reverse QUIC tunnel is connected to a stargate router", ["router"]);
         counter watch_stargates_timeouts_total("watch_stargates_timeouts_total", "Total stargate discovery watches reconnected because they sent nothing within the watch idle timeout", []);
+        counter registration_ack_timeouts_total("registration_ack_timeouts_total", "Total stargate registration streams reconnected because the router sent no ack within the registration ack timeout", []);
         counter tls_reloads_total("tls_reloads_total", "TLS material reload attempts by material type and result", ["material_type", "result"]);
         gauge tls_certificate_expiry_seconds("tls_certificate_expiry_seconds", "Unix timestamp when the active TLS certificate expires", ["material_type"]);
     }
@@ -226,6 +230,12 @@ macro_rules! metric_observer {
 impl PylonMetrics {
     pub(crate) fn observe_watch_stargates_timeout(&self) {
         self.watch_stargates_timeouts_total
+            .with_label_values::<&str>(&[])
+            .inc();
+    }
+
+    pub(crate) fn observe_registration_ack_timeout(&self) {
+        self.registration_ack_timeouts_total
             .with_label_values::<&str>(&[])
             .inc();
     }

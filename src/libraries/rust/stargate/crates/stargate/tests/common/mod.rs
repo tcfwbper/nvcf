@@ -1467,6 +1467,7 @@ fn test_registration_config(
         min_update_interval: Duration::from_millis(100),
         stats_update_coalesce: Duration::from_millis(10),
         watch_idle_timeout: Some(pylon_lib::DEFAULT_WATCH_IDLE_TIMEOUT),
+        registration_ack_timeout: Some(pylon_lib::DEFAULT_REGISTRATION_ACK_TIMEOUT),
         reverse_tunnel,
         tls_cert_pem: None,
         grpc_tls_ca_cert_pem: None,

@@ -2362,6 +2362,7 @@ async fn transport_local_shared_cluster_failover_stays_within_selected_cluster()
             min_update_interval: Duration::from_millis(100),
             stats_update_coalesce: Duration::from_millis(10),
             watch_idle_timeout: Some(pylon_lib::DEFAULT_WATCH_IDLE_TIMEOUT),
+            registration_ack_timeout: Some(pylon_lib::DEFAULT_REGISTRATION_ACK_TIMEOUT),
             reverse_tunnel: true,
             forwarding: pylon_lib::TunnelForwardingConfig {
                 runtime_state: bad_runtime.clone(),

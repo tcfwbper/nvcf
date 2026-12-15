@@ -388,6 +388,7 @@ pub(super) fn test_registration_config() -> InferenceServerRegistrationConfig {
         min_update_interval: Duration::from_secs(2),
         stats_update_coalesce: Duration::from_millis(10),
         watch_idle_timeout: Some(crate::DEFAULT_WATCH_IDLE_TIMEOUT),
+        registration_ack_timeout: Some(crate::DEFAULT_REGISTRATION_ACK_TIMEOUT),
         reverse_tunnel: false,
         tls_cert_pem: None,
         grpc_tls_ca_cert_pem: None,
@@ -1918,8 +1919,8 @@ async fn silent_watch_reconnects_after_the_idle_timeout_and_keeps_its_routers() 
 }
 
 #[test]
-fn watch_idle_timeout_too_large_for_an_instant_waits_without_a_bound() {
-    assert_eq!(watch_deadline(Some(Duration::MAX)), None);
+fn timeout_too_large_for_an_instant_waits_without_a_bound() {
+    assert_eq!(super::deadline_after(Some(Duration::MAX)), None);
 }
 
 #[tokio::test]
@@ -2246,4 +2247,220 @@ async fn registration_stream_termination_delays_reconnect_and_cancels_promptly()
         }));
         server.shutdown().await;
     }
+}
+
+/// How a scripted `RegisterInferenceServer` call answers updates.
+#[derive(Clone, Copy)]
+enum ScriptedAcks {
+    /// Never answers the call.
+    NeverAnswer,
+    /// Acks each update, the given time after reading it.
+    Each(Duration),
+    /// Acks the first update, then keeps the stream open but stops reading
+    /// and acking, as a network path that drops packets does.
+    FirstThenSilent,
+}
+
+#[derive(Clone)]
+struct ScriptedRegistrationService {
+    calls: Arc<Mutex<VecDeque<ScriptedAcks>>>,
+    call_events: mpsc::UnboundedSender<()>,
+}
+
+#[tonic::async_trait]
+impl StargateControlPlane for ScriptedRegistrationService {
+    type WatchStargatesStream = TestWatchStream;
+    type RegisterInferenceServerStream = TestRegistrationStream;
+
+    async fn watch_stargates(
+        &self,
+        _request: Request<WatchStargatesRequest>,
+    ) -> Result<Response<Self::WatchStargatesStream>, Status> {
+        Err(Status::unimplemented("registration tests do not watch"))
+    }
+
+    async fn register_inference_server(
+        &self,
+        request: Request<tonic::Streaming<InferenceServerRegistration>>,
+    ) -> Result<Response<Self::RegisterInferenceServerStream>, Status> {
+        let acks = self
+            .calls
+            .lock()
+            .expect("registration script lock should not be poisoned")
+            .pop_front()
+            .unwrap_or(ScriptedAcks::Each(Duration::ZERO));
+        let _ = self.call_events.send(());
+        if let ScriptedAcks::NeverAnswer = acks {
+            return std::future::pending().await;
+        }
+        let mut updates = request.into_inner();
+        Ok(Response::new(Box::pin(async_stream::stream! {
+            while let Ok(Some(_update)) = updates.message().await {
+                match acks {
+                    ScriptedAcks::NeverAnswer => {}
+                    ScriptedAcks::Each(delay) => {
+                        tokio::time::sleep(delay).await;
+                        yield Ok(InferenceServerAck::default());
+                    }
+                    ScriptedAcks::FirstThenSilent => {
+                        yield Ok(InferenceServerAck::default());
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        })))
+    }
+}
+
+struct ScriptedRegistrationServer {
+    url: String,
+    calls: mpsc::UnboundedReceiver<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ScriptedRegistrationServer {
+    async fn spawn(calls: Vec<ScriptedAcks>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("registration server should bind");
+        let url = format!(
+            "http://{}",
+            listener
+                .local_addr()
+                .expect("registration server address should resolve")
+        );
+        let (call_events, calls_rx) = mpsc::unbounded_channel();
+        let service = ScriptedRegistrationService {
+            calls: Arc::new(Mutex::new(calls.into())),
+            call_events,
+        };
+        let incoming = async_stream::stream! {
+            loop {
+                yield listener.accept().await.map(|(stream, _)| stream);
+            }
+        };
+        let task = tokio::spawn(async move {
+            Server::builder()
+                // A router that stops reading then fills Pylon's send queue
+                // within a few updates, as a stalled network path does.
+                .initial_stream_window_size(1024)
+                .add_service(StargateControlPlaneServer::new(service))
+                .serve_with_incoming(incoming)
+                .await
+                .expect("registration server should serve");
+        });
+        Self {
+            url,
+            calls: calls_rx,
+            task,
+        }
+    }
+
+    async fn next_call(&mut self) {
+        tokio::time::timeout(TEST_WAIT, self.calls.recv())
+            .await
+            .expect("registration call should arrive")
+            .expect("registration call channel should remain open");
+    }
+
+    async fn shutdown(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+struct AckTimeoutRun {
+    metrics: Arc<PylonMetrics>,
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl AckTimeoutRun {
+    /// Registers with a 1 s ack timeout.
+    fn start(server: &ScriptedRegistrationServer, min_update_interval: Duration) -> Self {
+        let metrics = PylonMetrics::new().expect("metrics should build");
+        let mut config = test_registration_config();
+        config.min_update_interval = min_update_interval;
+        config.registration_ack_timeout = Some(Duration::from_secs(1));
+        config.forwarding.metrics = Some(Arc::clone(&metrics));
+        let config = RegistrationSessionConfig::try_from(config)
+            .expect("registration config should be valid");
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(run_router_registration_stream(
+            grpc_endpoint(&server.url),
+            Arc::new(config),
+            stop.clone(),
+        ));
+        Self {
+            metrics,
+            stop,
+            task,
+        }
+    }
+
+    async fn stop(self) {
+        self.stop.cancel();
+        tokio::time::timeout(TEST_WAIT, self.task)
+            .await
+            .expect("registration should stop")
+            .expect("registration should not panic");
+    }
+}
+
+#[tokio::test]
+async fn registration_stream_without_acks_reconnects_after_the_ack_timeout() {
+    let mut server = ScriptedRegistrationServer::spawn(vec![
+        ScriptedAcks::FirstThenSilent,
+        ScriptedAcks::Each(Duration::ZERO),
+    ])
+    .await;
+    // Updates every 10 ms fill the send queue well before the ack timeout,
+    // as load does when the network path stalls.
+    let run = AckTimeoutRun::start(&server, Duration::from_millis(10));
+
+    server.next_call().await;
+    server.next_call().await;
+    assert_metrics(&run.metrics, &["pylon_registration_ack_timeouts_total 1"]);
+
+    run.stop().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn registration_stream_whose_router_acks_behind_its_updates_is_kept() {
+    // Each ack takes 300 ms and updates go out every 100 ms, so acks fall
+    // further behind the updates. Some ack still lands within every 1 s.
+    let mut server =
+        ScriptedRegistrationServer::spawn(vec![ScriptedAcks::Each(Duration::from_millis(300))])
+            .await;
+    let run = AckTimeoutRun::start(&server, Duration::from_millis(100));
+
+    server.next_call().await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), server.calls.recv())
+            .await
+            .is_err(),
+        "acks within the timeout should keep the registration stream"
+    );
+    assert_metrics(&run.metrics, &["pylon_registration_ack_timeouts_total 0"]);
+
+    run.stop().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn registration_stream_open_that_never_answers_times_out_and_reconnects() {
+    let mut server = ScriptedRegistrationServer::spawn(vec![
+        ScriptedAcks::NeverAnswer,
+        ScriptedAcks::Each(Duration::ZERO),
+    ])
+    .await;
+    let run = AckTimeoutRun::start(&server, Duration::from_millis(100));
+
+    server.next_call().await;
+    server.next_call().await;
+    assert_metrics(&run.metrics, &["pylon_registration_ack_timeouts_total 1"]);
+
+    run.stop().await;
+    server.shutdown().await;
 }

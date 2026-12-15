@@ -15,6 +15,8 @@
 
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 mod client;
 mod discovery;
 mod grpc_endpoint;
@@ -39,6 +41,12 @@ const GRPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// its next snapshot. Routers send a snapshot every 5 to 6 s by default, so
 /// this tolerates about two missed heartbeats.
 pub const DEFAULT_WATCH_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default bound on the wait to open a registration stream, or for its router
+/// to ack an update, before Pylon reconnects the stream. A router acks each
+/// update it applies, after it waits up to its reverse tunnel connect timeout
+/// (10 s by default) for the tunnel and up to 30 s for an RTT probe, so this
+/// leaves room above that.
+pub const DEFAULT_REGISTRATION_ACK_TIMEOUT: Duration = Duration::from_secs(60);
 // Routers keep sending requests until they see the registration close, so a
 // stopping reverse tunnel keeps accepting streams this long after the close.
 const REVERSE_TUNNEL_ACCEPT_WINDOW: Duration = Duration::from_secs(2);
@@ -51,3 +59,19 @@ pub(crate) const REVERSE_TUNNEL_CLOSE_LINGER: Duration = Duration::from_secs(1);
 /// period must be at least this bound plus 5 s, which is longer than the
 /// Kubernetes default of 30 s.
 pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// A timeout too large to represent as an instant waits without a bound.
+fn deadline_after(timeout: Option<Duration>) -> Option<Instant> {
+    timeout.and_then(|timeout| Instant::now().checked_add(timeout))
+}
+
+/// Returns `None` when the deadline passes before the future completes.
+async fn within_deadline<T>(
+    deadline: Option<Instant>,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, future).await.ok(),
+        None => Some(future.await),
+    }
+}

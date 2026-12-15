@@ -19,7 +19,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use stargate_proto::pb::stargate_control_plane_client::StargateControlPlaneClient;
@@ -193,12 +192,12 @@ async fn watch_stargate_endpoint(
         // One deadline covers opening the watch and each wait for its next
         // snapshot. A network path can drop the connection without a reset,
         // and then only this deadline ends the wait.
-        let mut deadline = watch_deadline(config.idle_timeout);
+        let mut deadline = super::deadline_after(config.idle_timeout);
         let stream = match target.channel_endpoint(config.grpc_tls_ca_cert_pem.as_deref()) {
             Ok(endpoint) => {
                 let mut client = StargateControlPlaneClient::new(endpoint.connect_lazy());
                 let response = tokio::select! {
-                    response = within_deadline(deadline, client.watch_stargates(WatchStargatesRequest {})) => response,
+                    response = super::within_deadline(deadline, client.watch_stargates(WatchStargatesRequest {})) => response,
                     _ = stop.cancelled() => return,
                 };
                 match response {
@@ -254,13 +253,13 @@ async fn watch_stargate_endpoint(
         if let Some(mut stream) = stream {
             loop {
                 let message = tokio::select! {
-                    message = within_deadline(deadline, stream.message()) => message,
+                    message = super::within_deadline(deadline, stream.message()) => message,
                     _ = stop.cancelled() => return,
                 };
                 match message {
                     Some(Ok(Some(response))) => {
                         last_certificate_failure = None;
-                        deadline = watch_deadline(config.idle_timeout);
+                        deadline = super::deadline_after(config.idle_timeout);
                         let update = WatchEndpointUpdate {
                             watch_url: watch_url.clone(),
                             generation,
@@ -310,22 +309,6 @@ async fn watch_stargate_endpoint(
         {
             return;
         }
-    }
-}
-
-/// A timeout too large to represent as an instant waits without a bound.
-pub(super) fn watch_deadline(idle_timeout: Option<Duration>) -> Option<Instant> {
-    idle_timeout.and_then(|idle_timeout| Instant::now().checked_add(idle_timeout))
-}
-
-/// Returns `None` when the deadline passes before the future completes.
-async fn within_deadline<T>(
-    deadline: Option<Instant>,
-    future: impl Future<Output = T>,
-) -> Option<T> {
-    match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline, future).await.ok(),
-        None => Some(future.await),
     }
 }
 

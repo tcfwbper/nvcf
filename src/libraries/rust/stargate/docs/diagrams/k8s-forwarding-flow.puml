@@ -103,6 +103,11 @@ GrpcB -> HeadlessSvc: DNS resolves only ready endpoints
 GrpcB -> GrpcA: open gRPC channel to peer\nrelay protobuf streams
 GrpcA --> GrpcB: InferenceServerAck stream
 GrpcB --> BackendCli: relayed InferenceServerAck
+note right of BackendCli
+  Pylon reconnects a registration stream that
+  gets no ack for --registration-ack-timeout-ms
+  (default 60 s).
+end note
 
 note over GrpcA
   Pod A now has the registration
