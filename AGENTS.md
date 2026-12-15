@@ -77,6 +77,16 @@ secrets, or artifact directories without explicit user confirmation.
 If creating a net-new environment, use unique cluster names, ports, Helmfile
 environments, secrets files, CLI configs, and artifact directories.
 
+For changes that affect cross-cluster worker registration, callbacks, request
+routing, reverse tunnels, transport PKI, DNS, or endpoints, validate with
+separate control-plane and compute-plane clusters. Launch a real worker on
+the compute cluster and validate at least one invocation through the affected
+control-plane path. Installation, registration, readiness, and single-cluster
+results alone do not prove cross-cluster behavior. Broaden coverage when the
+change affects multiple paths. If blocked or failing, report validation as
+incomplete and include the first broken hop and evidence from both clusters.
+Use `.cursor/skills/nvcf-self-hosted-local-dev/SKILL.md` for the workflow.
+
 ## GitLab CI Manual Actions
 
 Treat manual GitLab CI actions as remote write operations. Before triggering a
@@ -221,6 +231,7 @@ public snapshot; still follow OSS Snapshot Hygiene manually before finishing.
 |-------|----------|---------|
 | `documentation-style` | `ai-tooling/dev/skills/` | Public docs, AGENTS, and skill-writing style |
 | `nvcf-explore-stack` | `ai-tooling/dev/skills/` | Navigate the self-hosted stack topology and dependency graph |
+| `nvcf-self-hosted-local-dev` | `ai-tooling/dev/skills/` | Validate changes to cross-cluster worker connectivity with real invocations |
 | `nvca-self-managed-install` | `ai-tooling/dev/skills/` | Install or validate the NVCA Operator chart against a self-managed control plane |
 | `nvca-values-customization` | `ai-tooling/dev/skills/` | Customize NVCA Operator Helm chart values in the monorepo |
 | `nvcf-self-managed-cli` | `ai-tooling/user/skills/` | Install, operate, and manage self-managed NVCF through `nvcf-cli` |

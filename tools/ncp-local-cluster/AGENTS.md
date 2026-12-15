@@ -26,6 +26,14 @@ Cluster lifecycle targets require local tools such as `k3d`, `kubectl`, `helm`, 
 For detailed local k3d workflow and cleanup safety, see
 `docs/dev/local-development.md` from the repo root.
 
+## Split-cluster validation
+
+For changes affecting cross-cluster connectivity, use the split topology in
+`docs/dev/local-development.md` and the validation workflow in
+`ai-tooling/dev/skills/nvcf-self-hosted-local-dev/SKILL.md`. The
+`build-and-deploy-multicluster` target creates cluster infrastructure; validate
+worker traffic after installing the stack and registering compute.
+
 ## Ownership
 
 This subtree is monorepo-native. Do not sync it from the old standalone repo.

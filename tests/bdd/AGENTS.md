@@ -280,6 +280,15 @@ multi-cluster feature:
    compute context explicitly through `COMPUTE_KUBE_CONTEXT` (or a
    compute-scoped kubeconfig) before `make register-cluster`, not after.
 
+## Topology-sensitive coverage
+
+For changes affecting cross-cluster worker connectivity, follow the root
+validation rule and `ai-tooling/dev/skills/nvcf-self-hosted-local-dev/SKILL.md`.
+Reuse the workload scenarios in `features/multi-cluster-helmfile.feature` for
+HTTP, gRPC, Helm functions, and LLM invocation. Select coverage for the affected
+path; the CLI multi-cluster install/profile checks alone do not prove worker
+traffic. Keep feature setup dependencies intact when selecting scenarios.
+
 ## Tests
 
 - Every Go file under `tests/bdd/` carries the SPDX header in
