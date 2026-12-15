@@ -35,11 +35,11 @@ publications:
     registry: public-images
   - name: nvcf-container-cache
     type: image
-    version: v1.1.36
+    version: v1.1.45
     registry: public-images
   - name: nvcf-proxy-tls-certs
     type: image
-    version: v1.2.10
+    version: v1.2.17
     registry: public-images
   - name: nvcf-container-cache
     type: chart
@@ -1819,7 +1819,7 @@ supplemental_artifacts:
     name: nvcf-container-cache
     type: image
     registry: public-images
-    version: v1.1.36
+    version: v1.1.45
   - id: nvcf-container-cache-chart
     name: nvcf-container-cache
     type: chart
@@ -1828,7 +1828,7 @@ supplemental_artifacts:
   - name: nvcf-proxy-tls-certs
     type: image
     registry: public-images
-    version: v1.2.10
+    version: v1.2.17
   - name: fluent-bit
     type: image
     registry: public-images
