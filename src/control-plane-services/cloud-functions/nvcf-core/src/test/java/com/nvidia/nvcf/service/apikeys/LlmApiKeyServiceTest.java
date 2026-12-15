@@ -22,12 +22,22 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.boot.exceptions.UpstreamException;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.http.HttpHeaders;
+import org.springframework.security.oauth2.core.OAuth2AuthorizationException;
+import org.springframework.security.oauth2.core.OAuth2Error;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 
 @ExtendWith(MockitoExtension.class)
 class LlmApiKeyServiceTest {
@@ -45,11 +55,16 @@ class LlmApiKeyServiceTest {
                 new ApiKeyValidationResult.RateLimitAttributes("1000-M", "500-M"));
     }
 
+    private LlmApiKeyService service() {
+        return new LlmApiKeyService(
+                apiKeysClient, ApiKeysService.DEFAULT_OUTAGE_FALLBACK_TTL, System::nanoTime);
+    }
+
     @Test
     void resolveForLlmInvocation_cachesRepeatedRequestsForSameKey() {
         var result = result("nca-1");
         when(apiKeysClient.fetchLlmApiKeyValidationResult("key-1")).thenReturn(result);
-        var llmApiKeyService = new LlmApiKeyService(apiKeysClient);
+        var llmApiKeyService = service();
 
         var first = llmApiKeyService.resolveForLlmInvocation("key-1");
         var second = llmApiKeyService.resolveForLlmInvocation("key-1");
@@ -65,7 +80,7 @@ class LlmApiKeyServiceTest {
         var resultForKey2 = result("nca-2");
         when(apiKeysClient.fetchLlmApiKeyValidationResult("key-1")).thenReturn(resultForKey1);
         when(apiKeysClient.fetchLlmApiKeyValidationResult("key-2")).thenReturn(resultForKey2);
-        var llmApiKeyService = new LlmApiKeyService(apiKeysClient);
+        var llmApiKeyService = service();
 
         assertThat(llmApiKeyService.resolveForLlmInvocation("key-1")).isEqualTo(resultForKey1);
         assertThat(llmApiKeyService.resolveForLlmInvocation("key-2")).isEqualTo(resultForKey2);
@@ -82,7 +97,7 @@ class LlmApiKeyServiceTest {
         when(apiKeysClient.fetchLlmApiKeyValidationResult("key-1"))
                 .thenReturn(result)
                 .thenThrow(new UpstreamException("NAK unreachable"));
-        var llmApiKeyService = new LlmApiKeyService(apiKeysClient);
+        var llmApiKeyService = service();
 
         // populates both the primary and the backup cache
         assertThat(llmApiKeyService.resolveForLlmInvocation("key-1")).isEqualTo(result);
@@ -98,7 +113,99 @@ class LlmApiKeyServiceTest {
     void resolveForLlmInvocation_throwsWhenUnreachableAndNotInBackupCache() {
         when(apiKeysClient.fetchLlmApiKeyValidationResult("key-1"))
                 .thenThrow(new UpstreamException("NAK unreachable"));
-        var llmApiKeyService = new LlmApiKeyService(apiKeysClient);
+        var llmApiKeyService = service();
+
+        assertThatThrownBy(() -> llmApiKeyService.resolveForLlmInvocation("key-1"))
+                .isInstanceOf(UpstreamException.class);
+    }
+
+    @Test
+    void resolveForLlmInvocation_doesNotServeARejectedKeyFromBackupDuringALaterOutage() {
+        when(apiKeysClient.fetchLlmApiKeyValidationResult("key-1"))
+                .thenReturn(result("nca-1"))
+                .thenThrow(new ForbiddenException("Authorization failed"))
+                .thenThrow(new UpstreamException("NAK unreachable"));
+        var llmApiKeyService = service();
+
+        llmApiKeyService.resolveForLlmInvocation("key-1");
+        llmApiKeyService.invalidatePrimaryCache();
+        assertThatThrownBy(() -> llmApiKeyService.resolveForLlmInvocation("key-1"))
+                .isInstanceOf(ForbiddenException.class);
+        llmApiKeyService.invalidatePrimaryCache();
+
+        assertThatThrownBy(() -> llmApiKeyService.resolveForLlmInvocation("key-1"))
+                .isInstanceOf(UpstreamException.class);
+    }
+
+    @Test
+    void resolveForLlmInvocation_doesNotServeAKeyRejectedWithA4xxFromBackupDuringALaterOutage() {
+        when(apiKeysClient.fetchLlmApiKeyValidationResult("key-1"))
+                .thenReturn(result("nca-1"))
+                .thenThrow(WebClientResponseException.create(
+                        404, "Not Found", new HttpHeaders(), new byte[0], StandardCharsets.UTF_8))
+                .thenThrow(new UpstreamException("NAK unreachable"));
+        var llmApiKeyService = service();
+
+        llmApiKeyService.resolveForLlmInvocation("key-1");
+        llmApiKeyService.invalidatePrimaryCache();
+        assertThatThrownBy(() -> llmApiKeyService.resolveForLlmInvocation("key-1"))
+                .isInstanceOf(WebClientResponseException.class);
+        llmApiKeyService.invalidatePrimaryCache();
+
+        assertThatThrownBy(() -> llmApiKeyService.resolveForLlmInvocation("key-1"))
+                .isInstanceOf(UpstreamException.class);
+    }
+
+    // 401 and 403 reject NVCF's own credentials, and 408 and 429 are transient.
+    @ParameterizedTest
+    @ValueSource(ints = {401, 403, 408, 429})
+    void resolveForLlmInvocation_keepsTheLastGrantAfterA4xxThatIsNotAboutTheKey(int status) {
+        var result = result("nca-1");
+        when(apiKeysClient.fetchLlmApiKeyValidationResult("key-1"))
+                .thenReturn(result)
+                .thenThrow(WebClientResponseException.create(
+                        status, "", new HttpHeaders(), new byte[0], StandardCharsets.UTF_8))
+                .thenThrow(new UpstreamException("NAK unreachable"));
+        var llmApiKeyService = service();
+
+        llmApiKeyService.resolveForLlmInvocation("key-1");
+        llmApiKeyService.invalidatePrimaryCache();
+        assertThatThrownBy(() -> llmApiKeyService.resolveForLlmInvocation("key-1"))
+                .isInstanceOf(WebClientResponseException.class);
+        llmApiKeyService.invalidatePrimaryCache();
+
+        assertThat(llmApiKeyService.resolveForLlmInvocation("key-1")).isEqualTo(result);
+    }
+
+    @Test
+    void resolveForLlmInvocation_keepsTheLastGrantAfterAnOAuthTokenFailure() {
+        var result = result("nca-1");
+        when(apiKeysClient.fetchLlmApiKeyValidationResult("key-1"))
+                .thenReturn(result)
+                .thenThrow(new OAuth2AuthorizationException(new OAuth2Error("server_error")))
+                .thenThrow(new UpstreamException("NAK unreachable"));
+        var llmApiKeyService = service();
+
+        llmApiKeyService.resolveForLlmInvocation("key-1");
+        llmApiKeyService.invalidatePrimaryCache();
+        assertThatThrownBy(() -> llmApiKeyService.resolveForLlmInvocation("key-1"))
+                .isInstanceOf(OAuth2AuthorizationException.class);
+        llmApiKeyService.invalidatePrimaryCache();
+
+        assertThat(llmApiKeyService.resolveForLlmInvocation("key-1")).isEqualTo(result);
+    }
+
+    @Test
+    void resolveForLlmInvocation_stopsServingTheLastGrantOnceTheConfiguredFallbackTtlPasses() {
+        var nanos = new AtomicLong();
+        var llmApiKeyService = new LlmApiKeyService(
+                apiKeysClient, Duration.ofMinutes(10), nanos::get);
+        when(apiKeysClient.fetchLlmApiKeyValidationResult("key-1"))
+                .thenReturn(result("nca-1"))
+                .thenThrow(new UpstreamException("NAK unreachable"));
+
+        llmApiKeyService.resolveForLlmInvocation("key-1");
+        nanos.addAndGet(Duration.ofMinutes(11).toNanos());
 
         assertThatThrownBy(() -> llmApiKeyService.resolveForLlmInvocation("key-1"))
                 .isInstanceOf(UpstreamException.class);

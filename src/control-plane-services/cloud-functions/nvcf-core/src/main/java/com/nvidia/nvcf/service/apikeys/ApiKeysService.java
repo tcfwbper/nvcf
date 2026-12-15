@@ -20,22 +20,32 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.Scheduler;
+import com.github.benmanes.caffeine.cache.Ticker;
 import com.google.common.annotations.VisibleForTesting;
+import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.boot.exceptions.UpstreamException;
 import com.nvidia.nvcf.service.apikeys.ApiKeyValidationResult.ApiKeyFunctionAccess;
 import java.time.Duration;
 import java.util.Optional;
-import lombok.RequiredArgsConstructor;
+import java.util.Set;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.oauth2.core.OAuth2AuthenticatedPrincipal;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClientRequestException;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class ApiKeysService {
+    static final Duration DEFAULT_OUTAGE_FALLBACK_TTL = Duration.ofMinutes(60);
+
+    // 401 and 403 reject NVCF's own credentials, and 408 and 429 are transient. None of them is a
+    // decision about the key.
+    private static final Set<Integer> STATUSES_NOT_ABOUT_THE_KEY = Set.of(401, 403, 408, 429);
+
     private static final String MESG_POLICY_RESULT_FROM_BACKUP_CACHE =
             "Returning ApiKeyValidationResult from backup cache as NAK is not reachable - '{}'";
     private static final String MESG_POLICY_RESULT_NOT_IN_BACKUP_CACHE =
@@ -44,14 +54,34 @@ public class ApiKeysService {
             "ApiKey validation result: '{}'";
 
     private final ApiKeysClient apiKeysClient;
-    private final LoadingCache<String, ApiKeyValidationResult> apiKeysCache = Caffeine.newBuilder()
-            .maximumSize(512).expireAfterWrite(Duration.ofMinutes(1))
-            .scheduler(Scheduler.systemScheduler())
-            .build(this::fetchApiKeyValidationResult);
-    private final Cache<String, ApiKeyValidationResult> apiKeysBackupCache = Caffeine.newBuilder()
-            .maximumSize(512).expireAfterWrite(Duration.ofMinutes(60))
-            .scheduler(Scheduler.systemScheduler())
-            .build();
+    private final LoadingCache<String, ApiKeyValidationResult> apiKeysCache;
+    private final Cache<String, ApiKeyValidationResult> apiKeysBackupCache;
+
+    // outageFallbackTtl is how long a successful validation may be reused while NAK is
+    // unreachable, counted from that validation. A result served this way is then kept in the
+    // one-minute primary cache, so the effective limit is this value plus one minute.
+    @Autowired
+    public ApiKeysService(
+            ApiKeysClient apiKeysClient,
+            @Value("${nvcf.api-keys.outage-fallback-cache.ttl:60m}")
+            Duration outageFallbackTtl) {
+        this(apiKeysClient, outageFallbackTtl, Ticker.systemTicker());
+    }
+
+    @VisibleForTesting
+    ApiKeysService(ApiKeysClient apiKeysClient, Duration outageFallbackTtl, Ticker ticker) {
+        this.apiKeysClient = apiKeysClient;
+        this.apiKeysCache = Caffeine.newBuilder()
+                .maximumSize(512).expireAfterWrite(Duration.ofMinutes(1))
+                .ticker(ticker)
+                .scheduler(Scheduler.systemScheduler())
+                .build(this::fetchApiKeyValidationResult);
+        this.apiKeysBackupCache = Caffeine.newBuilder()
+                .maximumSize(512).expireAfterWrite(outageFallbackTtl)
+                .ticker(ticker)
+                .scheduler(Scheduler.systemScheduler())
+                .build();
+    }
 
     private ApiKeyValidationResult fetchApiKeyValidationResult(String apiKey) {
         try {
@@ -60,15 +90,33 @@ public class ApiKeysService {
             apiKeysBackupCache.put(apiKey, result);
             return result;
         } catch (WebClientRequestException | UpstreamException ex) {
-            // WebClientRequestException is thrown when external service(such as NAK) is not
-            // reachable. NVCF should use the backup cache only when NAK is not reachable. For
-            // other exceptions, backup cache should not be used.
+            // Use the backup cache only when NAK did not answer: WebClientRequestException when
+            // the request to NAK, or to the OAuth token endpoint used to call it, fails before a
+            // response arrives, and UpstreamException for a 5xx or an empty response after
+            // retries. Other exceptions do not use the backup cache.
             return fetchApiKeyValidationResultFromBackupCache(apiKey, ex);
+        } catch (ForbiddenException | WebClientResponseException ex) {
+            if (deniesKey(ex)) {
+                apiKeysBackupCache.invalidate(apiKey);
+            }
+            throw ex;
         }
     }
 
     public ApiKeyValidationResult resolveNCAIdFromApiKey(String apiKey) {
         return apiKeysCache.get(apiKey);
+    }
+
+    // Whether NAK answered and did not grant the key: valid=false, or a 4xx about the key. A
+    // cached grant for such a key is dropped so a later NAK outage cannot revive it. Any other
+    // failure, such as an OAuth token error, keeps the cached grant.
+    static boolean deniesKey(RuntimeException ex) {
+        if (ex instanceof WebClientResponseException response) {
+            var status = response.getStatusCode();
+            return status.is4xxClientError()
+                    && !STATUSES_NOT_ABOUT_THE_KEY.contains(status.value());
+        }
+        return ex instanceof ForbiddenException;
     }
 
     @VisibleForTesting

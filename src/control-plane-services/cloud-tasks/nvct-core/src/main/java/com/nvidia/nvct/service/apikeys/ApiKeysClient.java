@@ -147,8 +147,8 @@ public class ApiKeysClient {
                 .bodyToMono(ApiKeyValidationResponse.class)
                 .retryWhen(RETRY_SPEC)
                 .switchIfEmpty(Mono.error(() -> new UpstreamException("No response from ApiKeys Svc")))
-                .map(apiKeysResponse -> jsonMapper.convertValue(apiKeysResponse.getResult(),
-                                                                ApiKeyValidationResult.class))
+                .mapNotNull(apiKeysResponse -> jsonMapper.convertValue(
+                        apiKeysResponse.getResult(), ApiKeyValidationResult.class))
                 .filter(ApiKeyValidationResult::valid)
                 .switchIfEmpty(Mono.error(() -> new ForbiddenException("Authorization failed")))
                 .block();

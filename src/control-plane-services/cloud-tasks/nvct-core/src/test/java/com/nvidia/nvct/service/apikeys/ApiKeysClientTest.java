@@ -22,10 +22,12 @@ import static com.github.tomakehurst.wiremock.client.WireMock.postRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo;
 import static com.nvidia.nvct.util.MockApiKeysServer.EVALUATION_URI_PATH;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.http.HttpHeaders.CONTENT_TYPE;
 import static org.springframework.http.MediaType.APPLICATION_JSON_VALUE;
 
 import tools.jackson.databind.json.JsonMapper;
+import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.nvct.IntegrationTestConfiguration;
 import com.nvidia.nvct.NvctTestApp;
 import com.nvidia.nvct.configuration.staticclientauth.StaticClientAuthConfiguration.StaticClientApiKeysProperties;
@@ -100,6 +102,22 @@ class ApiKeysClientTest {
         assertThat(result.valid()).isTrue();
         assertThat(result.ncaId()).isEqualTo("nca-1");
         assertThat(result.ownerNcaId()).isNull();
+    }
+
+    // A response without a result is a denial, so ApiKeysService evicts any cached grant.
+    @Test
+    void fetchApiKeyValidationResultWithoutResultIsForbidden() {
+        MockApiKeysServer.getMockApiKeysServer().stubFor(
+                post(urlPathEqualTo(EVALUATION_URI_PATH))
+                        .willReturn(aResponse().withStatus(200)
+                                            .withHeader(CONTENT_TYPE, APPLICATION_JSON_VALUE)
+                                            .withBody("""
+                                                    {"namespace": "nvct",
+                                                     "rule_name": "apikey.allow"}
+                                                    """)));
+
+        assertThatThrownBy(() -> apiKeysClient().fetchApiKeyValidationResult("my-api-key"))
+                .isInstanceOf(ForbiddenException.class);
     }
 
     private static ApiKeysClient apiKeysClient() {

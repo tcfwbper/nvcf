@@ -31,8 +31,12 @@ import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
+import org.springframework.security.oauth2.core.OAuth2AuthorizationException;
+import org.springframework.security.oauth2.core.OAuth2Error;
 import org.springframework.web.reactive.function.client.WebClientRequestException;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 
@@ -106,6 +110,41 @@ class ApiKeysServiceTest {
 
         assertThatThrownBy(() -> apiKeysService.resolveNCAIdFromApiKey(API_KEY))
                 .isInstanceOf(UpstreamException.class);
+    }
+
+    // 401 and 403 reject NVCT's own credentials, and 408 and 429 are transient.
+    @ParameterizedTest
+    @ValueSource(ints = {401, 403, 408, 429})
+    void keepsTheLastGrantAfterA4xxThatIsNotAboutTheKey(int status) {
+        when(apiKeysClient.fetchApiKeyValidationResult(API_KEY))
+                .thenReturn(VALID_RESULT)
+                .thenThrow(WebClientResponseException.create(
+                        status, "", new HttpHeaders(), new byte[0], StandardCharsets.UTF_8))
+                .thenThrow(new UpstreamException("unavailable"));
+
+        apiKeysService.resolveNCAIdFromApiKey(API_KEY);
+        apiKeysService.invalidatePrimaryCache();
+        assertThatThrownBy(() -> apiKeysService.resolveNCAIdFromApiKey(API_KEY))
+                .isInstanceOf(WebClientResponseException.class);
+        apiKeysService.invalidatePrimaryCache();
+
+        assertThat(apiKeysService.resolveNCAIdFromApiKey(API_KEY)).isEqualTo(VALID_RESULT);
+    }
+
+    @Test
+    void keepsTheLastGrantAfterAnOAuthTokenFailure() {
+        when(apiKeysClient.fetchApiKeyValidationResult(API_KEY))
+                .thenReturn(VALID_RESULT)
+                .thenThrow(new OAuth2AuthorizationException(new OAuth2Error("server_error")))
+                .thenThrow(new UpstreamException("unavailable"));
+
+        apiKeysService.resolveNCAIdFromApiKey(API_KEY);
+        apiKeysService.invalidatePrimaryCache();
+        assertThatThrownBy(() -> apiKeysService.resolveNCAIdFromApiKey(API_KEY))
+                .isInstanceOf(OAuth2AuthorizationException.class);
+        apiKeysService.invalidatePrimaryCache();
+
+        assertThat(apiKeysService.resolveNCAIdFromApiKey(API_KEY)).isEqualTo(VALID_RESULT);
     }
 
     @Test

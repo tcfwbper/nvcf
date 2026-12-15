@@ -24,10 +24,12 @@ import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.Scheduler;
 import com.github.benmanes.caffeine.cache.Ticker;
 import com.google.common.annotations.VisibleForTesting;
+import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.boot.exceptions.UpstreamException;
 import com.nvidia.nvct.service.apikeys.ApiKeyValidationResult.ApiKeyTaskAccess;
 import java.time.Duration;
 import java.util.Optional;
+import java.util.Set;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -35,11 +37,16 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.oauth2.core.OAuth2AuthenticatedPrincipal;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClientRequestException;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 
 @Slf4j
 @Service
 public class ApiKeysService {
     static final Duration DEFAULT_OUTAGE_FALLBACK_TTL = Duration.ofMinutes(60);
+
+    // 401 and 403 reject NVCT's own credentials, and 408 and 429 are transient. None of them is a
+    // decision about the key.
+    private static final Set<Integer> STATUSES_NOT_ABOUT_THE_KEY = Set.of(401, 403, 408, 429);
 
     private static final String MESG_POLICY_RESULT_FROM_BACKUP_CACHE =
             "Returning ApiKeyValidationResult from backup cache as ApiKeys is not reachable - '{}'";
@@ -52,12 +59,9 @@ public class ApiKeysService {
     private final LoadingCache<String, ApiKeyValidationResult> apiKeysCache;
     private final Cache<String, ApiKeyValidationResult> apiKeysBackupCache;
 
-    /**
-     * @param outageFallbackTtl how long a successful validation may be reused while API Keys is
-     *                          unreachable, counted from that validation. A result served this
-     *                          way is then kept in the one-minute primary cache, so the effective
-     *                          limit is this value plus one minute.
-     */
+    // outageFallbackTtl is how long a successful validation may be reused while API Keys is
+    // unreachable, counted from that validation. A result served this way is then kept in the
+    // one-minute primary cache, so the effective limit is this value plus one minute.
     @Autowired
     public ApiKeysService(
             ApiKeysClient apiKeysClient,
@@ -88,21 +92,33 @@ public class ApiKeysService {
             apiKeysBackupCache.put(apiKey, result);
             return result;
         } catch (WebClientRequestException | UpstreamException ex) {
-            // WebClientRequestException is thrown when external service(such as Api Keys) is not
-            // reachable. NVCT should use the backup cache only when Api Keys is not reachable. For
-            // other exceptions, backup cache should not be used.
+            // Use the backup cache only when Api Keys did not answer: WebClientRequestException
+            // when the request to Api Keys, or to the OAuth token endpoint used to call it, fails
+            // before a response arrives, and UpstreamException for a 5xx or an empty response
+            // after retries. Other exceptions do not use the backup cache.
             return fetchApiKeyValidationResultFromBackupCache(apiKey, ex);
-        } catch (RuntimeException ex) {
-            // Api Keys answered but did not grant the key: valid=false, a 4xx response, or a
-            // response that could not be read. Drop the backup entry so a later outage cannot
-            // revive the old grant.
-            apiKeysBackupCache.invalidate(apiKey);
+        } catch (ForbiddenException | WebClientResponseException ex) {
+            if (deniesKey(ex)) {
+                apiKeysBackupCache.invalidate(apiKey);
+            }
             throw ex;
         }
     }
 
     public ApiKeyValidationResult resolveNCAIdFromApiKey(String apiKey) {
         return apiKeysCache.get(apiKey);
+    }
+
+    // Whether Api Keys answered and did not grant the key: valid=false, or a 4xx about the key.
+    // A cached grant for such a key is dropped so a later Api Keys outage cannot revive it. Any
+    // other failure, such as an OAuth token error, keeps the cached grant.
+    static boolean deniesKey(RuntimeException ex) {
+        if (ex instanceof WebClientResponseException response) {
+            var status = response.getStatusCode();
+            return status.is4xxClientError()
+                    && !STATUSES_NOT_ABOUT_THE_KEY.contains(status.value());
+        }
+        return ex instanceof ForbiddenException;
     }
 
     @VisibleForTesting
