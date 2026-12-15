@@ -33,7 +33,7 @@ documentation rules.
 | A superseded document | Nowhere: delete it (git history keeps it) after moving any still-true rule into ARCHITECTURE.md |
 
 A new document goes into [README.md](README.md) in the same commit that adds
-it.
+it. `CLAUDE.md` is exempt: it only imports this file for Claude Code.
 
 ## What every document does
 
@@ -51,7 +51,7 @@ it.
   `registry.example.com`.
 - When it finds another document or a code comment that disagrees with the
   code, fixes it in the same PR or adds a row to
-  [ARCHITECTURE.md §13](ARCHITECTURE.md#13-where-other-documents-disagree-with-the-code).
+  [ARCHITECTURE.md section 13](ARCHITECTURE.md#13-where-other-documents-disagree-with-the-code).
 
 ## Numbers
 

@@ -33,9 +33,9 @@ workflow) enforces the ones a script can check; the rest are for review.
 | A superseded document | Nowhere: delete it (git history keeps it), after moving any still-true rule into ARCHITECTURE.md and any result that has no other record into a record under `results/` |
 
 The top level holds only START-HERE, ARCHITECTURE, SUPPORT, BENCHMARKS, GLOSSARY,
-REFERENCE, README and this file. A new document goes into
+REFERENCE, README, this file and its `CLAUDE.md` import. A new document goes into
 [README.md](README.md) in the same commit that adds it, with what it answers
-and its status.
+and its status. The `CLAUDE.md` import is exempt.
 
 ## What every document does
 
@@ -51,7 +51,7 @@ and its status.
 - Cites no file that is not in this repository, such as a personal agent
   instructions file.
 - When it finds another document that disagrees with the code, adds a row to
-  [ARCHITECTURE.md §14](ARCHITECTURE.md#14-where-other-documents-disagree-with-the-code)
+  [ARCHITECTURE.md section 14](ARCHITECTURE.md#14-where-other-documents-disagree-with-the-code)
   or fixes that document in the same PR.
 
 ## Numbers

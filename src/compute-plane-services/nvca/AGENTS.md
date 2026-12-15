@@ -4,12 +4,9 @@ Quick reference for working with NVCA (NVIDIA Cloud Functions Agent), a Kubernet
 
 ## Quick Start
 
-Use standard Go tooling by default:
-
-```bash
-go test ./internal/miniservice/... \
-    -ldflags '-X github.com/NVIDIA/k8s-dra-driver-gpu/internal/info.version=v25.8.0'
-```
+Use standard Go tooling by default. Run `go`, `gofmt`, and `make` commands from
+this directory. Run `bazel` commands from the repository root. Test entry
+points are under Build & Test Commands.
 
 Repository structure:
 
@@ -17,54 +14,77 @@ Repository structure:
 - `cmd/webhook-server/` - Admission webhook server
 - `cmd/discover-gpus/` - GPU discovery tool
 - `cmd/nvca-operator/` - NVCA Operator binary (manages agent lifecycle)
-- `cmd/nvca-self-managed/` - Self-managed cluster setup binary
 - `cmd/nvca-mirror/` - Image mirroring binary
 - `pkg/nvca/` - Core agent logic (queue processing, workload management)
 - `pkg/webhook/` - Webhook handlers
 - `pkg/storage/` - Storage request controller
+- `pkg/queue/` - SQS/NATS queue clients
+- `pkg/featureflag/` - Feature flag management
 - `pkg/operator/` - Operator reconciliation logic (NVCFBackend lifecycle)
+- `pkg/operator/types/` - Operator-specific types
 - `pkg/apis/` - CRD definitions (triggers codegen)
 - `pkg/apis/nvcf/v1/` - NVCFBackend CRD types (operator)
 - `internal/miniservice/` - MiniService controller
 - `internal/gc/` - Garbage collection cleaners
 - `internal/metrics/` - Prometheus metrics
-- Operator Helm chart: `deploy/helm/nvca-operator/nvca-operator/`
-- `test/` - E2E and integration tests
-
-## Dev Environment Tips
-
-- Use the direct `go test` pattern below, including `-ldflags`, to run a single test
-- Run `make test-e2e` for full end-to-end validation
-- Set `KUBEBUILDER_ASSETS` for VSCode/Cursor to run envtest tests in-editor (see README.md)
+- `internal/util/` - Shared utilities
+- Operator Helm chart, from the repository root: `deploy/helm/nvca-operator/nvca-operator/`
+- `test/` - Kind environment configs, Helm lint values, and chart test data
 
 ## Build & Test Commands
 
-Quick check before commit:
+CI tests NVCA with Bazel from the repository root. In
+`.github/workflows/bazel.yml`, the `nvca` matrix row gets the scope
+`//src/compute-plane-services/nvca/...`, and the `bazel test` step runs it with
+`--test_tag_filters=-requires-docker`. Run the same from the repository root:
 
 ```bash
-make test           # Unit tests (excludes generated code)
-make lint           # golangci-lint + helm lint
+bazel test //src/compute-plane-services/nvca/pkg/dra/...    # one package
+bazel test //src/compute-plane-services/nvca/... --test_tag_filters=-requires-docker
 ```
 
-Run specific tests:
+The Bazel test targets set the DRA driver version through `x_defs`, so they
+need no extra flag. See `BAZEL.md` at the repository root for Bazel setup.
+CI runs this in a Linux container. On macOS arm64, tests in
+`pkg/operator/reconcile` fail under both Bazel and `go test` (runtime patching
+of `os.Exit` is denied), and `pkg/nvca:nvca_test` fails under Bazel only.
+
+After adding a Go file, an import, or generated code, refresh the
+`BUILD.bazel` files with Gazelle (see `BAZEL.md`), then re-run the Bazel
+command. A change can pass `go test` and still fail the Bazel row.
+
+Direct `go test` works from this directory. Pass `-ldflags` to set the DRA
+driver version. Without it, packages that link the DRA driver panic with
+`could not parse "unknown" as version`:
 
 ```bash
+go test ./pkg/dra \
+    -ldflags '-X github.com/NVIDIA/k8s-dra-driver-gpu/internal/info.version=v25.8.0'
 go test ./pkg/nvca -run TestBackend \
     -ldflags '-X github.com/NVIDIA/k8s-dra-driver-gpu/internal/info.version=v25.8.0'
 go test -v ./pkg/storage \
     -ldflags '-X github.com/NVIDIA/k8s-dra-driver-gpu/internal/info.version=v25.8.0'
 ```
 
-Running tests in AI agents / IDEs:
+Envtest-backed packages such as `./pkg/storage` also need `KUBEBUILDER_ASSETS`,
+under both Bazel and `go test`. See Envtest setup under Testing Instructions.
 
-When running `go test` directly (not via `make test`), you must pass ldflags to set the DRA driver version, otherwise tests will panic with `could not parse "unknown" as version`:
+Do not use `make test` or `make test-e2e` here. `make test` needs the
+`nv_gotest` wrapper, which this tree does not provide, and `make test-e2e`
+calls `test/e2e.sh`, which is absent. This subtree has no local end-to-end
+suite. Live cluster scenarios live in `tests/bdd/` at the repository root; read
+`tests/bdd/AGENTS.md` before running them.
+
+Lint, from this directory:
 
 ```bash
-go test ./internal/miniservice/... -v \
-    -ldflags '-X github.com/NVIDIA/k8s-dra-driver-gpu/internal/info.version=v25.8.0'
+make lint-go     # needs golangci-lint v2 on PATH; uses .golangci.yml
+make lint-helm   # needs helm, yq, and python3 on PATH; installs kubeconform and pip packages
+make lint        # both
 ```
 
-This is automatically handled by `make test`, but required when using `go test` directly.
+No tracked workflow runs `make lint-go`, and the tree has existing findings.
+Add no new ones in the files you change.
 
 Build artifacts:
 
@@ -75,59 +95,28 @@ go build -o _output/bin/nvca-operator ./cmd/nvca-operator
 go build -o _output/bin/webhook-server ./cmd/webhook-server
 ```
 
-Code generation (MUST run after CRD changes):
-
-```bash
-make codegen-update      # Generate clientsets, informers, listers, DeepCopy
-make openapigen-update   # Update OpenAPI schema
-make testdata-update     # Regenerate test data
-make docs-update         # Regenerate docs
-```
-
-Local E2E tests:
-
-```bash
-make test-e2e
-```
+Code generation MUST run after CRD changes. See Code Generation Triggers.
 
 ## Testing Instructions
 
-Before committing:
-
-```bash
-# Format YOUR code only (DO NOT run gofmt on vendor/)
-gofmt -w $(find . -name '*.go' -not -path './vendor/*')
-
-# Run all CI checks locally
-make test        # Must pass (>73% coverage target)
-make lint        # Must pass (golangci-lint)
-
-# Verify vendor check will pass (no uncommitted changes)
-git diff --exit-code
-```
-
-Quick pre-commit validation:
-
-```bash
-# Run all checks in one go
-gofmt -w $(find . -name '*.go' -not -path './vendor/*') && make test && make lint && git diff --exit-code
-```
+Before committing, run the pre-commit checks under Commit & PR Instructions.
 
 Test structure:
 
 - Tests live next to code: `foo.go` -> `foo_test.go`
 - Use table-driven tests for multiple scenarios
 - Test naming: `TestFunctionName` or `TestStructName_MethodName`
-- Test data in `pkg/nvca/testdata/`, `internal/*/testdata/`
-- E2E tests in `test/e2e/` (run with `make test-e2e`)
+- Test data in `pkg/nvca/testdata/`, `pkg/operator/reconcile/testdata/`, `internal/util/k8sutil/testdata/`
 
-Envtest setup (for K8s controller tests):
+Envtest setup (for K8s controller tests), from this directory:
 
 ```bash
-# Automatically handled by make test, but for IDE:
+# Installs setup-envtest into _output/ and exports KUBEBUILDER_ASSETS
 source <(./scripts/setup_envtest)
 echo $KUBEBUILDER_ASSETS
 ```
+
+Export it in the shell that runs `go test` or `bazel test`, or in the IDE.
 
 Example test pattern:
 
@@ -166,9 +155,8 @@ Go standards:
 
 - All exported symbols need godoc comments
 - Use `logrus` for app logging, `klog` for K8s logging
-- Handle all errors explicitly
-- Follow standard Go formatting (gofmt, goimports - enforced by CI)
-- 120 char line limit
+- Follow standard Go formatting (gofmt, goimports)
+- 150 char line limit (`lll` in `.golangci.yml`)
 
 NVCA-specific patterns:
 
@@ -196,35 +184,13 @@ Reconcile error handling:
 - Log transient errors at `log.V(1).Info()`, non-transient at `log.Error()`
 - Keep NotFound handling scoped to resource discovery and Kubernetes API errors that can recover on retry.
 
-Package structure:
-
-```text
-cmd/                    - Binary entry points (nvca, webhook-server, nvca-operator, nvca-self-managed, nvca-mirror)
-pkg/apis/               - CRD definitions (triggers codegen)
-pkg/apis/nvcf/v1/       - NVCFBackend CRD types
-pkg/nvca/               - Core agent logic
-pkg/storage/            - StorageRequest controller
-pkg/webhook/            - Admission webhooks
-pkg/queue/              - SQS/NATS queue clients
-pkg/featureflag/        - Feature flag management
-pkg/operator/           - Operator reconciliation logic
-pkg/operator/types/     - Operator-specific types
-internal/               - Private packages
-  miniservice/          - MiniService controller
-  gc/                   - Garbage collection
-  metrics/              - Prometheus metrics
-  util/                 - Shared utilities
-(chart lives in deploy/helm/nvca-operator/nvca-operator/)
-```
-
 ## Commit & PR Instructions
 
 General PR authoring guidance (applies to AI agents too):
 
-- Use the local PR template shape with `Customer Summary`, `TL;DR`, `Additional Details`, `For the Reviewer`, `For QA`, and `Tickets`
-- For `feat`, `fix`, and `perf` PRs, make `Customer Summary` customer-facing because it is used in release notes
+- Start from the root Pull Request template and follow the Pull Requests section of the root `AGENTS.md`
 - In `For QA`, list the exact checks or commands you ran and state whether QA is needed
-- Reference the relevant ticket when one exists; use `NO-REF` only when that is acceptable for the change
+- Link a public issue in `## Issues` as the root `AGENTS.md` requires
 
 Commit format (Conventional Commits v1.0.0 required):
 
@@ -233,13 +199,15 @@ Commit format (Conventional Commits v1.0.0 required):
 
 [optional body]
 
-Closes NVCFCLUST-XXXX  # or use NO-REF if no ticket
+Closes #123  # public issue reference, when the change needs one
 ```
 
 Types:
 
 - Customer (in release notes): `feat`, `fix`, `perf` - scope required
 - Foundational (not in release notes): `docs`, `build`, `test`, `refactor`, `ci`, `chore`, `style`, `revert`
+
+Sign off every commit with `git commit -s`. The DCO check rejects unsigned commits (see the root `AGENTS.md`).
 
 Examples:
 
@@ -256,50 +224,55 @@ feat(api): change MiniService status structure
 
 BREAKING CHANGE: The status.conditions field has been restructured.
 
-Closes NVCFCLUST-1234
+Closes #123
 ```
 
-Before committing (CRITICAL - prevents CI failures):
+Before committing (CRITICAL - prevents CI failures). Run these from this
+directory unless a step says otherwise:
 
 ```bash
-# 1. Format YOUR Go code only (NOT vendor/)
-gofmt -w $(find . -name '*.go' -not -path './vendor/*')
+# 1. Format the Go files you changed (NOT vendor/)
+gofmt -w <files you changed>
 
-# 2. Run tests
-make test           # All unit tests must pass
+# 2. Run tests; all must pass. From the repository root, the CI scope:
+#      bazel test //src/compute-plane-services/nvca/... --test_tag_filters=-requires-docker
+#    Or from this directory, the packages you changed, for example:
+#    Envtest-backed packages also need KUBEBUILDER_ASSETS (see Envtest setup).
+go test ./pkg/dra \
+    -ldflags '-X github.com/NVIDIA/k8s-dra-driver-gpu/internal/info.version=v25.8.0'
 
-# 3. Run linters
-make lint           # All linters must pass
+# 3. Lint (tool prerequisites are under Build & Test Commands).
+#    make lint-helm must pass. make lint-go must show no new findings in the
+#    files you changed.
+make lint-helm
+make lint-go
 
-# 4. Run codegen if needed
-make codegen-update # If you changed CRDs in pkg/apis/
+# 4. Run codegen if you changed CRDs in pkg/apis/ (see Code Generation Triggers)
+make codegen-update
+make openapigen-update
 
-# 5. Verify no uncommitted changes (vendor check)
+# 5. After staging, verify nothing is left unstaged or untracked. Generated
+#    and vendored files are committed.
 git diff --exit-code
-
-# Quick one-liner to run all checks:
-gofmt -w $(find . -name '*.go' -not -path './vendor/*') && make test && make lint && git diff --exit-code
+git status --short   # no "??" lines for files that belong in the commit
 ```
 
 IMPORTANT: Never modify vendor files
 
 - All fixes and changes must be made in non-vendor files only
-- Vendor files are managed by `go mod vendor` and should not be edited directly
+- Vendored Go sources are managed by `go mod vendor` and should not be edited directly
 - If you encounter issues in vendor code, update dependencies in `go.mod` and run `go mod vendor`
 
 PR checklist:
 
 1. Fork repo, create feature branch
 2. Add tests for your changes (aim for >73% coverage)
-3. Format YOUR code only: `gofmt -w $(find . -name '*.go' -not -path './vendor/*')`
-4. Run all checks: `make test && make lint`
-5. Run `make codegen-update` if you touched `pkg/apis/`
-6. Verify clean working directory: `git diff --exit-code`
-7. Commit with conventional format
-8. Create PR to `main` branch
-9. Fill in PR template (Customer Summary for feat/fix/perf, TL;DR, ticket number)
-10. Wait for CI to pass
-11. Address review feedback
+3. Run the pre-commit steps above: format, tests, lint, codegen, clean diff
+4. Commit with conventional format
+5. Create PR to `main` branch
+6. Fill in the root PR template and link a public issue in `## Issues`
+7. Wait for CI to pass
+8. Address review feedback
 
 Branch strategy:
 
@@ -325,71 +298,55 @@ Reporting vulnerabilities - DO NOT use public issue trackers:
 ## Common Gotchas
 
 1. Use standard Go tooling for GitHub-facing work - only use internal dev shells when explicitly available
-2. CRD changes = run codegen - after touching `pkg/apis/`, MUST run `make codegen-update` and `make openapigen-update`
-3. Dependency changes = update vendor + LICENSE - run `go mod tidy` and `go mod vendor` after changing `go.mod`, then update the THIRD-PARTY LICENSES section in `LICENSE` file
-4. Envtest required - some tests need `KUBEBUILDER_ASSETS` set (handled by `make test`)
-5. Local vs CI - local tests may pass but CI may have additional checks
-6. Queue message idempotency - handlers may receive duplicate messages
-7. Storage controller timing - PVC operations are async, handle races carefully
-8. MiniService chartcache key must include namespace - The `chartcache.ChartCacheInput` struct (in `internal/miniservice/chartcache/`) is used to generate cache keys for rendered Helm charts. Any field that affects the Helm template output (e.g., `.Release.Namespace`) MUST be included in this struct. If namespace is missing from the cache key, cached output from namespace A can be incorrectly returned for namespace B. When adding new fields to `HelmReValRenderInput` that affect rendering, also add them to `ChartCacheInput` and update `getCacheKey()` in `reconcile.go`.
+2. Local vs CI - local tests may pass but CI may have additional checks
+3. Queue message idempotency - handlers may receive duplicate messages
+4. Storage controller timing - PVC operations are async, handle races carefully
+5. MiniService chartcache key must include namespace - The `chartcache.ChartCacheInput` struct (in `internal/miniservice/chartcache/`) is used to generate cache keys for rendered Helm charts. Any field that affects the Helm template output (e.g., `.Release.Namespace`) MUST be included in this struct. If namespace is missing from the cache key, cached output from namespace A can be incorrectly returned for namespace B. When adding new fields to `HelmReValRenderInput` that affect rendering, also add them to `ChartCacheInput` and update `getCacheKey()` in `reconcile.go`.
 
 ## Code Generation Triggers
 
-Modified CRD types in `pkg/apis/`? Run:
+Run these from this directory.
+
+Modified CRD types in `pkg/apis/`? Run (each script installs its generator
+with `go install`, so it needs Go and network access):
 
 ```bash
 make codegen-update     # Generates clientsets, informers, listers, DeepCopy
 make openapigen-update  # Updates OpenAPI schema
 ```
 
-Modified test data templates? Run:
+Modified test data templates? Run (needs `helm` on PATH):
 
 ```bash
 make testdata-update
 ```
+
+The script overwrites `pkg/nvca/testdata/rendered-inference-test/manifests.yaml`
+without its SPDX header. Restore the two header lines before committing.
 
 Changed dependencies (go.mod)? Run:
 
 ```bash
 go mod tidy
 go mod vendor
-
-# Then update LICENSE file with new third-party licenses:
-find vendor -name "LICENSE*" -type f | sort
-# Copy the output to the THIRD-PARTY LICENSES section in LICENSE
 ```
 
-Update all generated code:
+`go mod vendor` rebuilds `vendor/` and removes the tracked
+`vendor/**/BUILD.bazel` files that the Bazel build needs. Regenerate them with
+Gazelle before committing (`scripts/go_update` lists the sequence; `BAZEL.md`
+covers Gazelle). Keep the hand-maintained `x_defs` version stamp in
+`vendor/github.com/NVIDIA/k8s-dra-driver-gpu/internal/info/BUILD.bazel`, and
+confirm with the Bazel command under Build & Test Commands.
 
-```bash
-make codegen-update
-make openapigen-update
-make testdata-update
-make docs-update
-```
+Then follow Third-Party Dependencies in the root `AGENTS.md`. From the
+repository root, run `./tools/ci/check-dependency-licenses` and regenerate the
+root `NOTICE` with `./tools/scripts/update-license` (see
+`license-compliance.md`). CI runs both checks. Legal compliance requires
+accurate attribution of third-party code. This subtree has no `LICENSE` file
+of its own.
 
-## LICENSE File Maintenance
-
-The `LICENSE` file contains the NVIDIA Apache 2.0 license and a complete list of third-party licenses from vendored dependencies.
-
-When to update:
-
-- After running `go mod vendor`
-- After adding/removing/updating dependencies in `go.mod`
-
-How to update:
-
-```bash
-# Generate the list of third-party licenses
-find vendor -name "LICENSE*" -type f | sort
-
-# Copy the output to the THIRD-PARTY LICENSES section in LICENSE file
-```
-
-Why this matters:
-
-- Legal compliance requires accurate attribution of third-party code
-- The LICENSE file must reflect current vendored dependencies
+Do not use `make docs-update` or `make gen`. `scripts/docs_update` copies a
+template that is absent from this tree, and `make gen` depends on it.
 
 ## Metrics Initialization
 
@@ -455,13 +412,6 @@ same `/metrics` endpoint. It is gated by the `ClientMetrics` feature flag.
 See `internal/metrics/METRICS.md` for the metric list, the label vocabulary, and
 the recipe for adding a new dependency or a new transport type.
 
-## Key Environment Variables
-
-Useful local test variables:
-
-- `NVCF_GOMAXPROCS` - max parallel test execution (default: 4)
-- `KUBEBUILDER_ASSETS` - envtest binaries location
-
 ## Versioning & Tag Formats
 
 NVCA uses [Semantic Versioning](https://semver.org/). Tags are path-scoped,
@@ -505,62 +455,24 @@ CI behavior:
 - Metrics: Prometheus metrics in `internal/metrics/` - see [METRICS.md](internal/metrics/METRICS.md) for full documentation
 - Tracing: OpenTelemetry via `internal/otel/`
 - Logging: Structured logging with logrus
-- Profiling: pprof endpoints available - use `./scripts/users/nvca-pprof.sh heap`
-
-## Debugging NVCA
-
-```bash
-# Profile NVCA heap
-./scripts/users/nvca-pprof.sh heap
-
-# Profile CPU
-./scripts/users/nvca-pprof.sh profile
-
-# View goroutines
-./scripts/users/nvca-pprof.sh goroutine
-```
-
-## Feature Flags & Attributes
-
-For cluster-wide attributes and feature flags documentation, see:
-
-- [Feature Flags Doc](./docs/users/byoc/featureflags.md)
+- Profiling: pprof endpoints available
 
 ## Quick Links
 
-- [CONTRIBUTING.md](./CONTRIBUTING.md)
-- [Metrics Documentation](./internal/metrics/METRICS.md)
-- [Feature Flags](./docs/users/byoc/featureflags.md)
+- [CONTRIBUTING.md](../../../CONTRIBUTING.md)
+- [Feature flags](../../../docs/compute-plane/cluster-management/configuration.md#managing-feature-flags)
 - [NVIDIA Cloud Functions Docs](https://docs.nvidia.com/cloud-functions/user-guide/latest/cloud-function/cluster-management.html)
 - [Conventional Commits](https://www.conventionalcommits.org/)
-- Maintainers: nvidia/nvca-dev
+- Owners: see `.github/CODEOWNERS` at the repository root
 
-## NVCF Workspace Routing
+## Subtree Routing Guidance
 
-- Team: `@dsx-ai-factory/nvcf-dev`.
-- This repo is part of the `self-hosted-nvcf` workspace in `nvcf-agentic-dev`.
-- Manifest tier: `image-source`.
-- Default owner: `@dsx-ai-factory/nvcf-dev`.
-- Manifest description: NVCA worker agent application source (owned by EGX intelligent-infra team).
-- Before making cross-repo assumptions, consult `nvcf-agentic-dev` first.
-- Preferred local sibling path: `../nvcf-agentic-dev` if it exists.
-- Resolve `nvcf-agentic-dev` in this order:
-  1. local sibling checkout `../nvcf-agentic-dev`
-  2. workspace checkout named `nvcf-agentic-dev`
-  3. the current `origin` URL of a local `nvcf-agentic-dev` clone
-- Do not assume a specific forge host.
-- Start with `workspaces/self-hosted-nvcf/repos.yaml` to confirm repo ownership and nearby repos.
-- When topology or rollout ordering matters, also read `workspaces/self-hosted-nvcf/docs/deployment-sequence.md` and `workspaces/self-hosted-nvcf/docs/deployment-dependencies-with-links.yaml`.
-- Treat `nvcf-agentic-dev` as the routing layer: use it to identify the owning repo and dependencies, then do the implementation in the correct repo.
+- This subtree owns the NVCA agent and operator source. Operator chart packaging lives in this repository under `deploy/helm/nvca-operator/` (path from the repository root).
+- The release catalog `tools/ci/github-release-subprojects.json` registers that chart as `nvca-operator` with `app_version_source` set to `nvca`, so the chart takes its app version from NVCA releases.
 
-## Repo-Specific Routing Guidance
+## Agent Expectations for Routing
 
-- This repo owns NVCA worker/agent logic. Deployment packaging usually lives in `nvca-operator-deploy`; SBOM consumers may involve `sbom-templates` and `manifests`.
-- Closely related repos: `nvca-operator`, `nvca-operator-deploy`, `sbom-templates`, `manifests`.
-
-## Agent Expectations for Workspace Routing
-
-- Summarize the route you chose before substantial edits: why this repo is the owner, what sibling repos are relevant, and whether `nvcf-agentic-dev` docs influenced the plan.
-- Keep changes scoped to this repo unless the task explicitly requires coordinated edits elsewhere.
-- If the work really belongs in another repo, say so clearly and move there instead of forcing the change here.
+- Before substantial edits, state why this subtree owns the change and which other subtrees are affected.
+- Keep changes scoped to this subtree unless the task explicitly requires coordinated edits elsewhere.
+- If the work really belongs in another subtree, say so clearly and make the change there instead of forcing it here.
 - Check for existing local changes before editing, and do not overwrite user work or generated artifacts without confirming the need.

@@ -5,8 +5,8 @@ Quick reference for NVCF (NVIDIA Cloud Functions) in this repository.
 ## Repo Layout
 
 This repo is an umbrella layout: upstream services appear as ordinary
-directories arranged under `src/`, `deploy/`, `infra/`, and `migrations/`
-according to `imports.yaml`. Goal: over time, land and maintain code here
+directories arranged under `src/`, `deploy/`, `infra/`, and `migrations/`.
+Goal: over time, land and maintain code here
 natively while upstream-owned sources are still tracked by commit pin. Tooling
 lives under `tools/` and `tests/`.
 
@@ -21,7 +21,8 @@ Useful pointers:
   suite rules
 - `src/libraries/rust/stargate/AGENTS.md` for mandatory Stargate mock and performance
   validation, including related chart, deployment, benchmark, and CI changes
-- `imports.yaml` for subtree ownership and commit pins
+- `imports.yaml` for subtree ownership and commit pins, where present. It is
+  intentionally absent from the public GitHub tree.
 - `.cursor/skills/documentation-style/SKILL.md` for docs style
 - `.cursor/skills/` for root dev-skill symlink fanout
 - `ai-tooling/user/skills/` and `ai-tooling/dev/skills/` for public skills
@@ -36,10 +37,10 @@ documentation changes through an external documentation repository or an
 external workspace index. Start with `docs/AGENTS.md` and the nearest nested
 guidance.
 
-Use `imports.yaml` to decide whether a subtree is monorepo-native or still
-owned by an upstream repo. Native subprojects are edited here. Upstream-owned
-subtrees usually need the change in the upstream repo and a later commit-pin
-update.
+Where `imports.yaml` is present, use it to decide whether a subtree is
+monorepo-native or still owned by an upstream repo. Native subprojects are
+edited here. Upstream-owned subtrees usually need the change in the upstream
+repo and a later commit-pin update.
 
 For self-managed stack ownership, deployment order, chart/image-source mapping,
 or "which subtree owns this" questions, use:
@@ -152,21 +153,9 @@ skill-name/
 
 ### SKILL.md frontmatter
 
-```yaml
----
-name: skill-name
-description: >-
-  What the skill does and when to use it.
-  Include trigger keywords for discoverability.
-version: "1.0.0"
-tags:
-  - nvcf
-  - relevant-tag
-tools:
-  - Shell
-  - Read
----
-```
+Start from the "Complete Frontmatter Template" in `ai-tooling/AGENTS.md`. It
+includes `compatibility`, a top-level `author`, and the nested `metadata`
+block.
 
 The `description` must say both what the skill does (actions it enables) and when to use it (trigger phrases, keywords). This is how agents decide whether to invoke the skill.
 
@@ -190,9 +179,10 @@ fanout directories (`.cursor/skills/`, `.codex/skills/`, `.claude/skills/`)
 must contain symlinks only, never source skill directories or regular skill
 files.
 
-The project hook `.cursor/hooks/validate-skill-fanout.py` audits this before an
-agent finishes. If it reports a fanout error, fix the symlinks or source
-placement before responding.
+`python3 ai-tooling/dev/hooks/validate-skill-fanout.py --check` audits this and
+the `CLAUDE.md` companions. The Markdown Lint workflow runs it. No tracked tool
+config registers it as a stop hook, so run it yourself after changing skills,
+hooks, `AGENTS.md`, or `CLAUDE.md`, and fix what it reports before responding.
 
 When adding a skill:
 
@@ -277,7 +267,7 @@ When a commit adds or updates a third-party dependency, call out the dependency 
 
 Use Conventional Commit format for Pull Request titles, as described in the
 Commit Messages section. Release automation depends on this format. Examples:
-`feat:`, `fix:`, `chore:`, `docs:`.
+`feat(nvca):`, `fix(nvcf-cli):`, `chore:`, `docs:`.
 
 For GitHub PRs, agents must create or link a public `dsx-ai-factory/nvcf` issue in
 `## Issues` using `Closes #123`, `Fixes #123`, `Resolves dsx-ai-factory/nvcf#123`, or
@@ -358,7 +348,7 @@ NVCF clients in this repo (notably `src/clis/nvcf-cli`) are hand-written against
 control-plane and invocation-plane APIs. When changing public API surfaces
 (request/response shapes, auth flow, new endpoints, removed fields), evaluate
 whether `src/clis/nvcf-cli` needs a matching change, and list affected clients
-in the Pull Request "Related Pull Requests" section. If the CLI needs an
+in the Pull Request description. If the CLI needs an
 update, file a follow-up issue.
 
 ## LLM stack compatibility
@@ -435,8 +425,8 @@ If the surrounding wiring (override precedence, cross-chart consistency) is
 worth testing, read the expected value from its source of truth at test
 time. Use `Chart.yaml` `appVersion`, the `.gotmpl`'s `default "..."`, or the
 release's `version:` instead of copying it into the test (see
-`deploy/stacks/self-managed/tests/observability-autoscaler.sh` and
-`llm-pki-release.sh`). Otherwise, delete the assertion.
+`deploy/stacks/self-managed/tests/observability-autoscaler.sh`). Otherwise,
+delete the assertion.
 
 ### Verification commands
 
@@ -448,7 +438,7 @@ nearest nested `AGENTS.md` for subtree-scoped commands.
 bazel test //src/clis/nvcf-cli/... --test_output=streamed    # scoped: the package(s) you changed, streamed output
 bazel test //...                                              # full suite: broad or cross-cutting changes
 git diff --check HEAD                                         # docs-only: whitespace errors, conflict markers
-fern check                                                     # docs-only: validate Fern nav, links, and config
+./tools/ci/check-docs                                         # docs-only: validate Fern nav, links, and config
 ```
 
 ### Java Bazel test target contract
@@ -490,7 +480,7 @@ Priority order for contributions: logs, then tracing, then metrics. This is the 
 
 ### Logs (required)
 
-Every service must produce structured logs. Use the logging library established in the subtree (`logrus` for Go, `zap` for invocation-plan services, `tracing` for Rust). Do not introduce a new logging library without a strong reason.
+Every service must produce structured logs. Use the logging library established in the subtree (for example `zap` or `logrus` in Go services, `tracing` in Rust). Do not introduce a new logging library without a strong reason.
 
 Required context fields on every log line where available:
 

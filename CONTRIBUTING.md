@@ -89,7 +89,8 @@ bazel test //src/clis/nvcf-cli/...
 bazel test //...
 ```
 
-For documentation-only changes, run `git diff --check` and `fern check` (see
+For documentation-only changes, run `git diff --check` and
+`./tools/ci/check-docs` (see
 [Documentation Contributions](#documentation-contributions)).
 
 ### Step 5: Commit Your Changes

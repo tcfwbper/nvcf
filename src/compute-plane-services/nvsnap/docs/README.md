@@ -116,6 +116,7 @@ the column below is that status, corrected where the code disagrees.
 
 The rules for adding to these documents are in [AGENTS.md](AGENTS.md).
 A new document goes into this index in the same commit that adds it.
+`CLAUDE.md` is exempt: it only imports AGENTS.md for Claude Code.
 `make check-docs` (and the `nvsnap docs` workflow) fails on a broken link,
 heading anchor or doc path, on a stale table of contents, on a
 REFERENCE.md that no longer matches the code, and on a figure that no longer

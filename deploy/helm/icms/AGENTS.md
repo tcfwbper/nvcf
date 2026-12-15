@@ -1,60 +1,35 @@
 # AGENTS.md
 
-## Repo Role
+## Scope
 
-- Repo: `sis-colocated-deploy`
-- Workspace(s): `self-hosted-nvcf`
-- Tier: `chart`
-- Team: `@dsx-ai-factory/nvcf-dev`
-- Default owner: `@dsx-ai-factory/nvcf-dev`.
-- Manifest description: Helm chart for the ICMS API (published as `helm-nvcf-sis`)
-
-## Use `nvcf-agentic-dev` As The Routing Layer
-
-Before making changes, use the `nvcf-agentic-dev` workspace repo to confirm whether this repo is actually the right place for the task. Treat that repo as the source of truth for workspace membership, repo ownership, deployment dependencies, and available agent skills.
-
-Check these files first when they exist in your local workspace:
-
-- `nvcf-agentic-dev/workspaces/self-hosted-nvcf/repos.yaml`: repo ownership and workspace membership
-- `nvcf-agentic-dev/workspaces/self-hosted-nvcf/skills.yaml`: related agent skills and sourced commands
-- `nvcf-agentic-dev/workspaces/self-hosted-nvcf/docs/deployment-sequence.md`: deployment order and stage gates
-- `nvcf-agentic-dev/workspaces/self-hosted-nvcf/docs/deployment-dependencies-with-links.yaml`: release dependencies and upstream/downstream links
+Helm chart for the ICMS API (published as `helm-nvcf-sis`). The chart source is `icms-api/`.
 
 ## Routing Rules
 
-- Stay in this repo for Helm templates, values, hooks, chart metadata, and Kubernetes deployment behavior.
-- If the request is about application logic, APIs, jobs, or binaries running inside the container, route to the paired image source at `src/control-plane-services/instance-cluster-management`.
-- If the request is about cross-chart ordering, stage selection, or environment-wide configuration, route to `nvcf-self-managed-stack`.
-
-## Working In This Repo
-
-- Read this repo's top-level `README*`, build files, and CI config before making assumptions about language or tooling.
-- Search for existing patterns with `rg` before adding new structure.
-- Keep changes scoped to the owning repo once routing is confirmed; only fan out when the workspace docs show an explicit dependency.
+- Stay in this subtree for Helm templates, values, hooks, chart metadata, and Kubernetes deployment behavior.
+- If the request is about application logic, APIs, or binaries running inside the API container, route to the paired image source at `src/control-plane-services/instance-cluster-management`.
+- The LLS migration hook Job and the TURN HMAC rotation CronJob run the `nvcf-openbao-migrations` image from `migrations/openbao` (see `migrations/openbao/addons/lls/`). OpenBao paths and JWT roles for this service are provisioned in `migrations/openbao/migrations/05_setup_sis.sh`.
+- If the request is about cross-chart ordering, stage selection, or environment-wide configuration, route to `deploy/stacks/self-managed`. This chart is the `sis` release in `deploy/stacks/self-managed/helmfile.d/02-core.yaml.gotmpl`.
 
 ## Completion Expectations
 
-- Validate with the repo-native command set if one exists (`make`, Maven, Helm, npm, etc.).
-- If you change cross-repo behavior, mention the adjacent repo(s) that may also need follow-up.
-- In your final summary, state that routing was confirmed through `nvcf-agentic-dev` and name the workspace context used.
+- Run `make lint` and `make test` from this directory after chart changes. `make test` runs `tests/migration-client.sh`.
+- CI lints and renders this chart with `tools/ci/helm-validate-values/icms.yaml` through `./tools/ci/check-helm-charts`. Update that values file when a required value changes.
+- If a change needs follow-up in one of the subtrees above, name that subtree in the Pull Request description.
 
 ## Commit Types for Version Bumps
 
-Match the conventional commit type to the version bump type:
+This chart releases from `main` through path-scoped semantic-release. Its entry
+in `tools/ci/github-release-subprojects.json` is `icms-helm`, and its tags are
+`deploy/helm/icms/v<X.Y.Z>`.
 
-- `fix(<scope>):` for patch version bumps (e.g., 1.2.0 -> 1.2.1)
-- `feat(<scope>):` for minor version bumps (e.g., 1.2.0 -> 1.3.0)
-- `BREAKING CHANGE:` footer in the commit body for major version bumps (e.g., 1.2.0 -> 2.0.0),
-  on a regular `feat` commit:
+The Conventional Commit type sets the release level. The rules are
+`RELEASE_RULES` in `tools/ci/github-release`, described under "Service
+auto-tags" in `docs/dev/github-release-process.md`. Do not copy the type list
+here.
 
-  ```text
-  feat(<scope>): <description>
-
-  BREAKING CHANGE: <what changed and how to migrate>
-  ```
-
-The CI tag generation pipeline uses the commit type to determine the release level.
-Using `chore` or other non-`fix`/`feat` types will skip tag creation entirely.
-Do not use the `feat(<scope>)!:` shorthand: the pipeline's commit analyzer
-(angular preset) does not parse `!`, so such a commit triggers no release at all.
-On squash-merge, make sure the footer is in the squash commit message body.
+A breaking change releases a major version for any commit type. Mark it with
+`!` before the colon, as in `feat(<scope>)!:`, or with a `BREAKING CHANGE:`
+footer. Release automation reads the commit that lands on
+`main`, so after a squash merge the marker must be in the squash commit subject
+or body.

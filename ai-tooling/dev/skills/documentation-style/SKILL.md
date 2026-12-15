@@ -118,8 +118,9 @@ Long agent guidance, replaced with commands and durable criteria:
 ```text
 Before: Ensure agents comprehensively verify symlink fanout where applicable.
 
-After:  Run `python3 ai-tooling/dev/hooks/validate-skill-fanout.py` after
-        changing root skills. Fix every reported path before finishing.
+After:  Run `python3 ai-tooling/dev/hooks/validate-skill-fanout.py --check`
+        after changing skills, hooks, `AGENTS.md`, or `CLAUDE.md`. Fix every
+        reported path before finishing.
 ```
 
 ## Editing existing files
