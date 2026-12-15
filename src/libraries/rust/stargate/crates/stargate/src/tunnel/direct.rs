@@ -48,6 +48,8 @@ pub struct QuicHttpProxy {
     pub(super) endpoint_v4: Arc<Endpoint>,
     pub(super) endpoint_v6: Arc<Endpoint>,
     pub(super) authenticator: Arc<dyn WorkerAuthenticator>,
+    #[cfg(test)]
+    pub(super) incoming_checkpoint: std::sync::OnceLock<super::reverse::IncomingCheckpoint>,
 }
 
 impl QuicHttpProxy {
@@ -74,6 +76,8 @@ impl QuicHttpProxy {
             endpoint_v4: Arc::new(endpoint_v4),
             endpoint_v6: Arc::new(endpoint_v6),
             authenticator,
+            #[cfg(test)]
+            incoming_checkpoint: std::sync::OnceLock::new(),
         })
     }
 

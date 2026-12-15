@@ -18,6 +18,7 @@ use std::net::TcpListener;
 use anyhow::{Context, Result};
 use axum::Router;
 use tokio_stream::wrappers::TcpListenerStream;
+use tokio_util::sync::DropGuard;
 use tonic::transport::Server;
 use tower::util::MapRequestLayer;
 
@@ -81,8 +82,10 @@ pub(super) fn spawn_http_proxy_server(
     tasks: &CriticalTaskGroup,
     listener: tokio::net::TcpListener,
     proxy_router: Router,
+    on_drained: DropGuard,
 ) {
     tasks.spawn_critical("HTTP proxy server", move |stop| async move {
+        let _on_drained = on_drained;
         // Handlers do not read ConnectInfo; axum provides it only for its own listeners.
         axum::serve(
             LingeringListener::new(listener),

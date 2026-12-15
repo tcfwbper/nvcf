@@ -1991,3 +1991,116 @@ async fn reverse_backend_drain_during_hung_health_probe_fails_no_requests() {
     reg_a.stop();
     Arc::into_inner(stargate).unwrap().shutdown().await;
 }
+
+/// Regression (#4184): a draining Stargate router closed its reverse tunnel
+/// endpoint immediately when `begin_shutdown` fired, cutting in-flight
+/// streaming requests instead of keeping reverse tunnels open until the
+/// HTTP proxy finishes draining or the drain timeout expires.
+#[tokio::test]
+async fn reverse_router_shutdown_drains_in_flight_stream_until_drain_timeout() {
+    const MODEL: &str = "rt-router-drain-model";
+    for (drain_timeout, should_finish) in [
+        (Duration::from_secs(15), true),
+        (Duration::from_secs(1), false),
+    ] {
+        let stargate = ReverseStargate::start("test-sg-rt-router-drain").await;
+        let backend = start_mid_stream_held_backend(MODEL).await;
+        let mut reg = stargate.register_backend("rt-router-drain-inst", backend.addr, MODEL);
+        stargate.wait_for_routing(MODEL).await;
+        let live = HeldStream::open(&stargate, MODEL, "req-rt-router-drain").await;
+
+        let reverse_addr = stargate.reverse_addr;
+        let handle = stargate.handle;
+        handle.begin_shutdown();
+        let shutdown = tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            let completed = handle.wait_for_shutdown(drain_timeout).await;
+            (started.elapsed(), completed, handle)
+        });
+
+        // New connections must be refused even while the existing tunnel drains.
+        let mut new_tunnel_cfg = ReverseQuicTunnelConfig::new(
+            format!("localhost:{}", reverse_addr.port()),
+            "rt-router-drain-new".to_string(),
+            format!("http://{}", backend.addr),
+        );
+        new_tunnel_cfg.quic_insecure = true;
+        let connect_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            start_reverse_quic_tunnel(new_tunnel_cfg),
+        )
+        .await
+        .expect("draining router should refuse new reverse tunnel connections promptly");
+        assert!(
+            connect_res.is_err(),
+            "draining router must refuse new reverse tunnel connections"
+        );
+
+        if should_finish {
+            // Keep the stream open past Pylon's task shutdown timeout.
+            tokio::time::sleep(TASK_SHUTDOWN_TIMEOUT + Duration::from_secs(1)).await;
+            assert!(
+                !shutdown.is_finished(),
+                "router should wait for the live stream"
+            );
+            live.finish(&backend).await;
+            let (_, completed, _) = shutdown.await.unwrap();
+            assert!(
+                completed,
+                "router should finish once the stream has drained"
+            );
+        } else {
+            // Keep the handle alive so only wait_for_shutdown can cut the stream.
+            let (elapsed, completed, _handle) = shutdown.await.unwrap();
+            assert!(!completed, "the stream should outlive the drain timeout");
+            assert!(
+                elapsed < drain_timeout + Duration::from_secs(1),
+                "router waited too long for the held stream: {elapsed:?}"
+            );
+            let rest = tokio::time::timeout(Duration::from_secs(2), live.response.text())
+                .await
+                .expect("drain timeout should cut the stream before the backend releases it");
+            if let Ok(rest) = rest {
+                let body = live.body + &rest;
+                assert!(
+                    !body.contains("[DONE]"),
+                    "a stream cut off at the drain timeout must not complete"
+                );
+            }
+        }
+
+        reg.stop();
+    }
+}
+
+/// Regression (#4184): keeping reverse tunnels open while draining in-flight
+/// HTTP proxy requests must not delay router shutdown when connected reverse
+/// tunnels are idle.
+#[tokio::test]
+async fn reverse_router_shutdown_with_idle_tunnel_completes_promptly() {
+    let stargate = ReverseStargate::start("test-sg-rt-idle-shutdown").await;
+    let backend_addr = start_dummy_backend("rt-idle-shutdown-model").await;
+    let mut reg = stargate.register_backend(
+        "rt-idle-shutdown-inst",
+        backend_addr,
+        "rt-idle-shutdown-model",
+    );
+    stargate.wait_for_routing("rt-idle-shutdown-model").await;
+
+    let started = tokio::time::Instant::now();
+    stargate.handle.begin_shutdown();
+    assert!(
+        stargate
+            .handle
+            .wait_for_shutdown(Duration::from_secs(5))
+            .await,
+        "router with an idle reverse tunnel should finish shutting down cleanly"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "idle router shutdown should complete promptly, took {:?}",
+        started.elapsed()
+    );
+
+    reg.stop();
+}

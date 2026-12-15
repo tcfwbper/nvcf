@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use quinn::{Connection, ConnectionError, Endpoint, EndpointConfig};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{Instrument, info, info_span, warn};
 
@@ -141,6 +142,7 @@ impl QuicHttpProxy {
         self: &Arc<Self>,
         state: Arc<StargateState>,
         tasks: CriticalTaskGroup,
+        close_tunnels: CancellationToken,
         forwarding: Option<Arc<dyn ForwardingResolver>>,
         socket: std::net::UdpSocket,
         metrics: Arc<StargateMetrics>,
@@ -222,16 +224,18 @@ impl QuicHttpProxy {
             listen_port: bound_addr.port(),
             task_tracker: tasks.task_tracker(),
             metrics: dispatch_metrics,
+            stop: tasks.shutdown_signal(),
         };
         let listener_tasks = dispatch.task_tracker.clone();
         let listener_span = info_span!("reverse_tunnel_listener", addr = %bound_addr);
         tasks.spawn_critical("reverse tunnel listener", move |stop| {
             async move {
-                loop {
+                let stopped_by_shutdown = loop {
                     tokio::select! {
-                        _ = stop.cancelled() => break,
+                        biased;
+                        _ = stop.cancelled() => break true,
                         incoming = endpoint.accept() => {
-                            let Some(incoming) = incoming else { break };
+                            let Some(incoming) = incoming else { break false };
                             let dispatch = dispatch.clone();
                             let connection_span = info_span!("reverse_tunnel_connection", port = dispatch.listen_port);
                             listener_tasks.spawn(async move {
@@ -239,6 +243,30 @@ impl QuicHttpProxy {
                                     warn!(error = %e, "reverse tunnel connection failed");
                                 }
                             }.instrument(connection_span));
+                        }
+                    }
+                };
+                if stopped_by_shutdown && !close_tunnels.is_cancelled() {
+                    // Keep the endpoint's server config installed while draining:
+                    // quinn-proto 0.11.15 panics if a previously spawned dispatch task
+                    // accepts a pending Incoming after set_server_config(None). Refuse
+                    // every new Incoming explicitly until tunnels can close.
+                    info!(
+                        active_connections = endpoint.open_connections(),
+                        "reverse tunnel listener stopped accepting new connections; draining active tunnels"
+                    );
+                    #[cfg(test)]
+                    if let Some(checkpoint) = dispatch.proxy.incoming_checkpoint.get() {
+                        checkpoint.draining.notify_one();
+                    }
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = close_tunnels.cancelled() => break,
+                            incoming = endpoint.accept() => {
+                                let Some(incoming) = incoming else { break };
+                                incoming.refuse();
+                            }
                         }
                     }
                 }
@@ -262,12 +290,31 @@ struct ReverseDispatchContext {
     listen_port: u16,
     task_tracker: TaskTracker,
     metrics: Arc<StargateMetrics>,
+    stop: CancellationToken,
+}
+
+#[cfg(test)]
+pub(super) struct IncomingCheckpoint {
+    pub(super) peer: SocketAddr,
+    pub(super) paused: tokio::sync::Notify,
+    pub(super) draining: tokio::sync::Notify,
 }
 
 async fn dispatch_incoming(
     incoming: quinn::Incoming,
     dispatch: ReverseDispatchContext,
 ) -> Result<()> {
+    if dispatch.stop.is_cancelled() {
+        incoming.refuse();
+        return Ok(());
+    }
+    #[cfg(test)]
+    if let Some(checkpoint) = dispatch.proxy.incoming_checkpoint.get()
+        && incoming.remote_address() == checkpoint.peer
+    {
+        checkpoint.paused.notify_one();
+        checkpoint.draining.notified().await;
+    }
     let connection = incoming.await.context("accept reverse connection")?;
 
     if let Some(fwd) = dispatch.forwarding.as_deref()
