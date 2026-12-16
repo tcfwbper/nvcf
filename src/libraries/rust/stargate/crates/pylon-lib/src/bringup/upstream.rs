@@ -230,13 +230,9 @@ pub(super) async fn send_canary_request(
         DEFAULT_MAX_SSE_BUFFER_BYTES,
         false,
     );
-    let threshold = u64::from(canary_max_generation_threshold);
     let mut output_tokens = OutputTokenParser::new();
     let mut estimated_tokens = 0_u64;
     let mut exact_tokens = None;
-    let runaway = |tokens: u64| BringupError::RunawayGeneration {
-        tokens: u32::try_from(tokens).unwrap_or(u32::MAX),
-    };
     let mut completed = false;
     while let Some(message) = messages.next().await {
         let message = message.map_err(canary_stream_error)?;
@@ -261,22 +257,12 @@ pub(super) async fn send_canary_request(
             Some(RelayOutcome::Failed) => break,
             Some(RelayOutcome::Complete) | None => {}
         }
-        if let Some(tokens) = exact_tokens
-            && tokens > threshold
-        {
-            return Err(runaway(tokens));
-        }
     }
-    // A character estimate can overshoot a response that stopped at the cap,
-    // so it is judged only when a completed stream reports no exact usage.
     let observed_tokens = exact_tokens.unwrap_or(estimated_tokens);
     if !completed || observed_tokens == 0 {
         return Err(BringupError::InvalidResponse(
             "canary stream must contain output and end with [DONE]".to_string(),
         ));
-    }
-    if observed_tokens > threshold {
-        return Err(runaway(observed_tokens));
     }
     Ok(())
 }
@@ -428,6 +414,8 @@ pub enum BringupError {
     Api { status: StatusCode, message: String },
     #[error("calibration prompt too long")]
     PromptTooLong,
+    /// Kept so that existing matches still compile.
+    #[deprecated(note = "never returned: the canary no longer judges reply length")]
     #[error("runaway generation detected at completion_tokens={tokens}")]
     RunawayGeneration { tokens: u32 },
     #[error("invalid completion response: {0}")]

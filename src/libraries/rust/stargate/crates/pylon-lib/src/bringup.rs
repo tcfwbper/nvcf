@@ -612,30 +612,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn canary_request_detects_runaway_generation() {
+    async fn canary_request_accepts_generation_above_max_tokens() {
         let base_url = spawn_test_server(TestServerState {
             completion_tokens: 8,
             ..TestServerState::default()
         })
         .await;
-        let client = reqwest::Client::new();
-        let error = send_canary_request(
-            &client,
+
+        send_canary_request(
+            &reqwest::Client::new(),
             &base_url,
             &test_generation(),
             Duration::from_secs(1),
             7,
         )
         .await
-        .expect_err("expected runaway generation");
-        assert!(matches!(
-            error,
-            BringupError::RunawayGeneration { tokens: 8 }
-        ));
+        .expect("a backend that ignores max_tokens still serves");
     }
 
     #[tokio::test]
-    async fn canary_request_accepts_generation_at_threshold() {
+    async fn canary_request_accepts_generation_at_max_tokens() {
         let base_url = spawn_test_server(TestServerState {
             completion_tokens: 7,
             ..TestServerState::default()
@@ -650,7 +646,7 @@ mod tests {
             7,
         )
         .await
-        .expect("generation at the configured threshold should be accepted");
+        .expect("generation at max_tokens should be accepted");
     }
 
     #[tokio::test]
@@ -2464,50 +2460,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn canary_exact_usage_at_threshold_settles_a_split_estimate_overshoot() {
-        send_test_canary(
-            vec![reasoning_event(&estimated_tokens(15)), usage_event("", 7)],
-            CanaryEnd::Done,
-        )
-        .await
-        .expect("exact usage at the cap should override a higher estimate");
-    }
-
-    #[tokio::test]
-    async fn canary_exact_usage_at_threshold_settles_an_overshoot_in_the_same_event() {
-        send_test_canary(vec![usage_event(&estimated_tokens(15), 7)], CanaryEnd::Done)
-            .await
-            .expect("exact usage at the cap should override a higher estimate");
-    }
-
-    #[tokio::test]
-    async fn canary_mid_stream_usage_then_final_usage_at_threshold_passes() {
-        send_test_canary(
-            vec![
-                usage_event(&estimated_tokens(5), 5),
-                reasoning_event(&estimated_tokens(4)),
-                usage_event("", 7),
-            ],
-            CanaryEnd::Done,
-        )
-        .await
-        .expect("final exact usage at the cap should settle the estimated tail");
-    }
-
-    #[tokio::test]
-    async fn canary_judges_a_completed_stream_by_exact_usage_despite_a_later_estimated_tail() {
-        send_test_canary(
-            vec![
-                usage_event(&estimated_tokens(7), 7),
-                reasoning_event(&estimated_tokens(9)),
-            ],
-            CanaryEnd::Done,
-        )
-        .await
-        .expect("accepted exact usage should decide the verdict");
-    }
-
-    #[tokio::test]
     async fn canary_ignores_regressed_exact_usage() {
         send_test_canary(
             vec![usage_event(&estimated_tokens(5), 5), usage_event("", 0)],
@@ -2518,7 +2470,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn canary_failure_event_with_usage_above_threshold_is_not_runaway() {
+    async fn canary_failure_event_with_usage_is_an_invalid_response() {
         let error = send_test_canary(
             vec![serde_json::json!({
                 "type": "error",
@@ -2536,46 +2488,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn canary_exact_usage_above_threshold_is_runaway() {
-        let error = send_test_canary(
+    async fn canary_exact_usage_above_max_tokens_passes() {
+        send_test_canary(
             vec![reasoning_event(&estimated_tokens(3)), usage_event("", 8)],
             CanaryEnd::Done,
         )
         .await
-        .expect_err("exact usage above the cap should fail");
-
-        assert!(
-            matches!(error, BringupError::RunawayGeneration { tokens: 8 }),
-            "unexpected canary error: {error}"
-        );
+        .expect("a completed reply above max_tokens should pass");
     }
 
     #[tokio::test]
-    async fn canary_exact_usage_above_threshold_fails_before_the_stream_ends() {
+    async fn canary_stall_after_exact_usage_above_max_tokens_is_a_timeout() {
         let error = send_test_canary(vec![usage_event("", 8)], CanaryEnd::Stall)
             .await
-            .expect_err("exact usage above the cap should fail immediately");
+            .expect_err("a stalled canary should fail");
 
-        assert!(
-            matches!(error, BringupError::RunawayGeneration { tokens: 8 }),
-            "unexpected canary error: {error}"
-        );
+        assert!(error.is_timeout(), "unexpected canary error: {error}");
     }
 
     #[tokio::test]
-    async fn canary_without_usage_uses_the_estimate_at_completion() {
+    async fn canary_without_usage_passes_with_an_estimate_above_max_tokens() {
         send_test_canary(vec![reasoning_event(&estimated_tokens(7))], CanaryEnd::Done)
             .await
-            .expect("an estimate at the cap should pass");
+            .expect("an estimate at max_tokens should pass");
 
-        let error = send_test_canary(vec![reasoning_event(&estimated_tokens(8))], CanaryEnd::Done)
+        send_test_canary(vec![reasoning_event(&estimated_tokens(8))], CanaryEnd::Done)
             .await
-            .expect_err("an unsettled estimate above the cap should fail");
-
-        assert!(
-            matches!(error, BringupError::RunawayGeneration { tokens: 8 }),
-            "unexpected canary error: {error}"
-        );
+            .expect("an estimate above max_tokens should pass");
     }
 
     #[tokio::test]
@@ -2588,6 +2527,68 @@ mod tests {
         .expect_err("a stalled canary should fail");
 
         assert!(error.is_timeout(), "unexpected canary error: {error}");
+    }
+
+    #[tokio::test]
+    async fn canary_endless_stream_above_max_tokens_ends_at_the_total_timeout() {
+        // Chunks arrive faster than the idle timeout, so only the total
+        // request timeout can end this stream.
+        let server = TestHttpServer::spawn(Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let chunks = futures::stream::unfold(8_u32, |tokens| async move {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let event = format!("data: {}\n\n", usage_event("x", tokens));
+                    Some((
+                        Ok::<_, std::io::Error>(bytes::Bytes::from(event)),
+                        tokens + 1,
+                    ))
+                });
+                (
+                    [("content-type", "text/event-stream")],
+                    axum::body::Body::from_stream(chunks),
+                )
+            }),
+        ))
+        .await;
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_canary_request(
+                &reqwest::Client::new(),
+                server.as_str(),
+                &test_generation(),
+                Duration::from_millis(200),
+                7,
+            ),
+        )
+        .await
+        .expect("the total canary timeout should end an endless stream")
+        .expect_err("an endless canary stream should fail");
+        server.shutdown().await;
+
+        assert!(error.is_timeout(), "unexpected canary error: {error}");
+    }
+
+    #[tokio::test]
+    async fn canary_completed_stream_without_output_is_an_invalid_response() {
+        let error = send_test_canary(vec![], CanaryEnd::Done)
+            .await
+            .expect_err("a canary stream must contain output");
+
+        assert!(
+            matches!(error, BringupError::InvalidResponse(_)),
+            "unexpected canary error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn canary_usage_without_a_generated_delta_passes() {
+        // The canary accepts the backend's usage count as output, as it did
+        // before for usage at or below max_tokens.
+        send_test_canary(vec![usage_event("", 8)], CanaryEnd::Done)
+            .await
+            .expect("positive usage without a generated delta should pass");
     }
 
     #[tokio::test]
@@ -2621,7 +2622,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn canary_read_error_after_estimate_overshoot_is_not_runaway() {
+    async fn canary_read_error_after_output_is_an_invalid_response() {
         use futures::StreamExt as _;
 
         let server = TestHttpServer::spawn(Router::new().route(
@@ -3353,7 +3354,10 @@ mod tests {
                     started.notify_one();
                     release.notified().await;
                 }
-                completion_tokens = if request == 0 { 8 } else { 1 };
+                if request == 0 {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                completion_tokens = 1;
             } else if state
                 .canary_failures_remaining
                 .as_ref()

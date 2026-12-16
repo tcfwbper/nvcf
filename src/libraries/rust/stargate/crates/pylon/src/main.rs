@@ -128,7 +128,7 @@ struct Args {
     /// Interval between active canary requests in milliseconds. Models with request progress within the interval skip the canary. `0` disables active canaries
     #[arg(long, default_value_t = 5000, value_name = "MS")]
     active_canary_interval_ms: u64,
-    /// Canary `max_tokens`. Generating more tokens than this is runaway generation; exact usage overrides the output estimate
+    /// Canary `max_tokens`. A reply over it still passes
     #[arg(long, default_value_t = 16, value_name = "TOKENS")]
     canary_max_generation_threshold: u32,
     /// Initial calibration request count; doubles after each completed load step

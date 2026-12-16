@@ -701,7 +701,7 @@ impl CanaryPhase {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CanaryResult {
-    /// The canary completed within its limits.
+    /// The canary completed with output and `[DONE]`.
     Passed,
     /// Recent request progress on the model made the canary unnecessary.
     SkippedRecentProgress,

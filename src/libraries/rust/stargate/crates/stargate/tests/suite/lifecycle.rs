@@ -52,7 +52,7 @@ use tonic::transport::Channel;
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 const BRINGUP_TIMEOUT: Duration = Duration::from_secs(15);
-const CANARY_FAILURE_TOKEN_THRESHOLD: u32 = 7;
+const CANARY_MAX_TOKENS: u32 = 7;
 const DIRECT: TunnelTestCase = TunnelTestCase::direct(TunnelTransportProtocol::RawQuic);
 const REVERSE: TunnelTestCase = TunnelTestCase::reverse(TunnelTransportProtocol::RawQuic);
 const ACTIVE: InferenceServerStatus = InferenceServerStatus::Active;
@@ -461,6 +461,7 @@ lifecycle_tests! {
     active_canary_failure_gates_reverse_and_fanout_topologies: exercise_active_canary_failure(DIRECT, StargateTopology::Pair),
         exercise_active_canary_failure(REVERSE, StargateTopology::Single),
         exercise_active_canary_failure(REVERSE, StargateTopology::Pair);
+    active_canary_reply_over_max_tokens_keeps_backend_routable: exercise_active_canary_over_max_tokens(DIRECT, StargateTopology::Single);
 }
 
 #[tokio::test]
@@ -695,18 +696,42 @@ async fn exercise_active_canary_failure(case: TunnelTestCase, stargates: Stargat
 
     let successful_canaries = backend.canary_requests();
     let next_canary = successful_canaries + 1;
-    backend.set_completion_tokens(CANARY_FAILURE_TOKEN_THRESHOLD + 1);
+    backend.set_completions_ok(false);
     wait_requests!(backend.canary_requests(); reaches next_canary, "failing active canary requests");
     case.wait_for_unroutable(STATUS_TIMEOUT).await;
 
     let failed_canaries = backend.canary_requests();
-    backend.set_completion_tokens(1);
+    backend.set_completions_ok(true);
     case.wait_for_routing(BRINGUP_TIMEOUT).await;
     case.assert_serves("canary-recovered").await;
     assert!(
         backend.canary_requests() > failed_canaries,
         "recovery should require a later successful canary"
     );
+    case.shutdown().await;
+}
+
+async fn exercise_active_canary_over_max_tokens(case: TunnelTestCase, stargates: StargateTopology) {
+    let case = LifecycleCase::start(
+        case,
+        stargates,
+        Some("canary-over-max-tokens"),
+        active_canary_bringup(),
+        |backend| backend.set_completion_tokens(1),
+    )
+    .await;
+    let backend = &case.registration.backend;
+
+    case.wait_for_routing(BRINGUP_TIMEOUT).await;
+    case.assert_serves("over-max-tokens-active").await;
+
+    // A backend that ignores the canary max_tokens still serves, so its
+    // canaries must not take it out of routing. Send no traffic while the
+    // canaries run, because request progress would skip them.
+    let later_canaries = backend.canary_requests() + 3;
+    backend.set_completion_tokens(CANARY_MAX_TOKENS + 1);
+    wait_requests!(backend.canary_requests(); reaches later_canaries, "over-max-tokens active canary requests");
+    case.assert_serves("over-max-tokens-still-routable").await;
     case.shutdown().await;
 }
 
@@ -1421,7 +1446,7 @@ fn active_canary_bringup() -> BringupConfig {
         enabled: true,
         active_canary_interval: Duration::from_millis(50),
         canary_timeout: Duration::from_millis(250),
-        canary_max_generation_threshold: CANARY_FAILURE_TOKEN_THRESHOLD,
+        canary_max_generation_threshold: CANARY_MAX_TOKENS,
     }
 }
 
