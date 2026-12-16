@@ -25,16 +25,24 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
+import com.github.tomakehurst.wiremock.http.Fault;
 import com.nvidia.boot.exceptions.ForbiddenException;
+import com.nvidia.boot.exceptions.UpstreamException;
 import com.nvidia.nvcf.configuration.staticclientauth.StaticClientAuthConfiguration.StaticClientApiKeysProperties;
 import com.nvidia.nvcf.service.apikeys.ApiKeyValidationResult.RateLimitAttributes;
+import java.io.IOException;
 import java.util.Optional;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 import tools.jackson.databind.json.JsonMapper;
 
 class ApiKeysClientTest {
@@ -109,6 +117,80 @@ class ApiKeysClientTest {
 
         assertThatThrownBy(() -> client.fetchApiKeyValidationResult("key-1"))
                 .isInstanceOf(ForbiddenException.class);
+    }
+
+    // A JSON null is an answer without a result, so the key is denied.
+    @Test
+    void fetchApiKeyValidationResult_forbiddenWhenBodyIsJsonNull() {
+        stubRawResponse(MediaType.APPLICATION_JSON_VALUE, "null");
+
+        assertThatThrownBy(() -> client.fetchApiKeyValidationResult("key-1"))
+                .isInstanceOf(ForbiddenException.class);
+    }
+
+    // A zero-length body is no answer, so it is an outage and ApiKeysService may use its backup.
+    @Test
+    void fetchApiKeyValidationResult_upstreamWhenBodyIsEmpty() {
+        stubRawResponse(MediaType.APPLICATION_JSON_VALUE, "");
+
+        assertThatThrownBy(() -> client.fetchApiKeyValidationResult("key-1"))
+                .isInstanceOf(UpstreamException.class);
+    }
+
+    // A body over the in-memory limit cannot be read, so the key is denied.
+    @Test
+    void fetchApiKeyValidationResult_forbiddenWhenBodyTooLarge() {
+        stubRawResponse(MediaType.APPLICATION_JSON_VALUE,
+                        "{\"pad\":\"" + "x".repeat(300_000) + "\"}");
+
+        assertThatThrownBy(() -> client.fetchApiKeyValidationResult("key-1"))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessageContaining(ApiKeysClient.MESG_UNREADABLE_RESULT);
+    }
+
+    // A network failure while the body is read is not a denial.
+    @Test
+    void fetchApiKeyValidationResult_notDeniedWhenConnectionFailsDuringBody() {
+        server.stubFor(post(urlPathEqualTo(EVALUATION_URI))
+                               .willReturn(aResponse().withFault(Fault.MALFORMED_RESPONSE_CHUNK)));
+
+        assertThatThrownBy(() -> client.fetchApiKeyValidationResult("key-1"))
+                .isNotInstanceOf(ForbiddenException.class)
+                .isInstanceOf(WebClientResponseException.class)
+                .hasCauseInstanceOf(IOException.class)
+                .satisfies(ex -> assertThat(((WebClientResponseException) ex).getStatusCode()
+                                                    .is2xxSuccessful()).isTrue());
+    }
+
+    private void stubRawResponse(String contentType, String body) {
+        server.stubFor(post(urlPathEqualTo(EVALUATION_URI))
+                               .willReturn(aResponse().withStatus(200)
+                                                   .withHeader(HttpHeaders.CONTENT_TYPE,
+                                                               contentType)
+                                                   .withBody(body)));
+    }
+
+    static Stream<Arguments> unreadableResults() {
+        return Stream.of(
+                Arguments.of("invalid JSON", MediaType.APPLICATION_JSON_VALUE, "not json"),
+                Arguments.of("result of the wrong shape", MediaType.APPLICATION_JSON_VALUE, """
+                        {"namespace":"nvcf","rule_name":"apikey.allow","result":{"allowed":"maybe"}}
+                        """),
+                Arguments.of("not JSON", MediaType.TEXT_HTML_VALUE,
+                             "<html><body>hello</body></html>"));
+    }
+
+    // API Keys answered, but the result cannot be read. That is a denial, not an outage, so
+    // ApiKeysService drops any cached grant for the key.
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("unreadableResults")
+    void fetchApiKeyValidationResult_forbiddenWhenResultUnreadable(
+            String name, String contentType, String body) {
+        stubRawResponse(contentType, body);
+
+        assertThatThrownBy(() -> client.fetchApiKeyValidationResult("key-1"))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessageContaining(ApiKeysClient.MESG_UNREADABLE_RESULT);
     }
 
     @Test

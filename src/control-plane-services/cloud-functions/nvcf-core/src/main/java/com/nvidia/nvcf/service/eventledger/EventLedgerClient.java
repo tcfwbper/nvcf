@@ -65,7 +65,7 @@ public class EventLedgerClient {
                     + "skipping Event Ledger publication";
     private static final String MESG_FAILED_TO_PUBLISH_FUNCTION_STATUS =
             "Function id '{}', version '{}', deployment '{}': Failed to publish status '{}' "
-                    + "to Event Ledger for account '{}'";
+                    + "to Event Ledger for account '{}' - {}";
     private static final Map<FunctionStatus, String> EVENT_NAMES = Map.of(
             FunctionStatus.DEPLOYING, "Function.Deploying",
             FunctionStatus.ACTIVE, "Function.Ready",
@@ -187,7 +187,7 @@ public class EventLedgerClient {
             String ncaId, FunctionStatusTransition transition, Exception ex) {
         log.warn(MESG_FAILED_TO_PUBLISH_FUNCTION_STATUS,
                  transition.functionId(), transition.functionVersionId(),
-                 transition.deploymentId(), transition.currentStatus(), ncaId, ex);
+                 transition.deploymentId(), transition.currentStatus(), ncaId, ex.getMessage());
     }
 
     @PreDestroy

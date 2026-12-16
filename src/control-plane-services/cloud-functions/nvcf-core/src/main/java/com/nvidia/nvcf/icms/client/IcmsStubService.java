@@ -290,6 +290,9 @@ public interface IcmsStubService {
 
             String instanceId;
             List<String> instanceIps;
+            // Absent when the instance's request was created without a deployment ID.
+            @Nullable
+            UUID deploymentId;
         }
     }
 

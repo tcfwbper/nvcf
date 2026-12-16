@@ -44,9 +44,10 @@ import org.springframework.web.reactive.function.client.WebClientResponseExcepti
 public class ApiKeysService {
     static final Duration DEFAULT_OUTAGE_FALLBACK_TTL = Duration.ofMinutes(60);
 
-    // 401 and 403 reject NVCT's own credentials, and 408 and 429 are transient. None of them is a
-    // decision about the key.
-    private static final Set<Integer> STATUSES_NOT_ABOUT_THE_KEY = Set.of(401, 403, 408, 429);
+    // 4xx statuses from API Keys that are not about the API key in the request: 401 and 403 mean
+    // API Keys rejected our own access token, and 408 and 429 mean it wants us to try again later.
+    private static final Set<Integer> API_KEYS_STATUSES_NOT_ABOUT_THE_KEY =
+            Set.of(401, 403, 408, 429);
 
     private static final String MESG_POLICY_RESULT_FROM_BACKUP_CACHE =
             "Returning ApiKeyValidationResult from backup cache as ApiKeys is not reachable - '{}'";
@@ -109,14 +110,14 @@ public class ApiKeysService {
         return apiKeysCache.get(apiKey);
     }
 
-    // Whether Api Keys answered and did not grant the key: valid=false, or a 4xx about the key.
-    // A cached grant for such a key is dropped so a later Api Keys outage cannot revive it. Any
-    // other failure, such as an OAuth token error, keeps the cached grant.
+    // Returns true when API Keys has rejected the API key, so its cached grant must be dropped. It
+    // rejects a key with valid=false, a result we cannot read, or a 4xx status not in
+    // API_KEYS_STATUSES_NOT_ABOUT_THE_KEY.
     static boolean deniesKey(RuntimeException ex) {
         if (ex instanceof WebClientResponseException response) {
             var status = response.getStatusCode();
             return status.is4xxClientError()
-                    && !STATUSES_NOT_ABOUT_THE_KEY.contains(status.value());
+                    && !API_KEYS_STATUSES_NOT_ABOUT_THE_KEY.contains(status.value());
         }
         return ex instanceof ForbiddenException;
     }

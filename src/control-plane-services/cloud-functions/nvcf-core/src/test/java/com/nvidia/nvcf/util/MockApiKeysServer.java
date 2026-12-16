@@ -144,6 +144,15 @@ public class MockApiKeysServer {
                                            .withBody(OBJECT_MAPPER.writeValueAsBytes(response))));
     }
 
+    // Returns the body exactly as given, for answers NVCF cannot read.
+    public static void setRawApiKeyValidationResponse(String contentType, String body) {
+        mockApiKeysServer.stubFor(
+                post(urlPathEqualTo(API_KEY_PATH))
+                        .willReturn(aResponse().withStatus(200)
+                                            .withHeader(HttpHeaders.CONTENT_TYPE, contentType)
+                                            .withBody(body)));
+    }
+
     @SneakyThrows
     public static void setResponse(
             String ncaId,

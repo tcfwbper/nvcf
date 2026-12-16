@@ -19,8 +19,12 @@ package com.nvidia.nvcf.grpc;
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo;
+import static com.nvidia.nvcf.service.worker.WorkerNotaryService.MESG_INSTANCE_NOT_BOUND;
+import static com.nvidia.nvcf.service.worker.WorkerNotaryService.MESG_IPS_REQUIRED;
+import static com.nvidia.nvcf.service.worker.WorkerNotaryService.MESG_UNKNOWN_IPS;
 import static com.nvidia.nvcf.util.ProtoMappingUtils.fromTimestamp;
 import static com.nvidia.nvcf.util.TestConstants.MD_KEY_AUTHORIZATION;
+import static com.nvidia.nvcf.util.TestConstants.TEST_DEPLOYMENT_ID;
 import static com.nvidia.nvcf.util.TestConstants.TEST_FUNCTION_ID;
 import static com.nvidia.nvcf.util.TestConstants.TEST_VERSION_ID_1;
 import static io.grpc.Status.Code.NOT_FOUND;
@@ -116,7 +120,8 @@ class GrpcWorkerInstanceCredentialsIntegrationTest extends BaseFunctionInvocatio
                              () -> makeRequest(functionId, versionId,
                                                request));
         assertThat(e.getStatus().getCode()).isEqualTo(PERMISSION_DENIED);
-        assertThat(e.getStatus().getDescription()).isEqualTo("unknown IPs in request");
+        assertThat(e.getStatus().getDescription())
+                .isEqualTo(MESG_UNKNOWN_IPS.formatted(functionId, versionId));
     }
 
     @Test
@@ -137,6 +142,42 @@ class GrpcWorkerInstanceCredentialsIntegrationTest extends BaseFunctionInvocatio
         assertThat(e.getStatus().getCode()).isEqualTo(NOT_FOUND);
         assertThat(e.getStatus().getDescription()).isEqualTo(
                 "Instance id 'local-instance-2' not found");
+    }
+
+    @Test
+    void askedForInstanceOfAnotherDeployment() {
+        var functionId = TEST_FUNCTION_ID;
+        var versionId = TEST_VERSION_ID_1;
+
+        var request = InstanceCredentialsRequest.newBuilder()
+                .setFunctionId(functionId.toString())
+                .setFunctionVersionId(versionId.toString())
+                .setInstanceId("other-deployment-instance")
+                .addIps("127.0.0.1")
+                .build();
+        var e = assertThrows(StatusRuntimeException.class,
+                             () -> makeRequest(functionId, versionId, request));
+        assertThat(e.getStatus().getCode()).isEqualTo(PERMISSION_DENIED);
+        assertThat(e.getStatus().getDescription())
+                .isEqualTo(MESG_INSTANCE_NOT_BOUND.formatted(
+                        functionId, versionId, "other-deployment-instance"));
+    }
+
+    @Test
+    void askedWithoutIps() {
+        var functionId = TEST_FUNCTION_ID;
+        var versionId = TEST_VERSION_ID_1;
+
+        var request = InstanceCredentialsRequest.newBuilder()
+                .setFunctionId(functionId.toString())
+                .setFunctionVersionId(versionId.toString())
+                .setInstanceId("local-instance")
+                .build();
+        var e = assertThrows(StatusRuntimeException.class,
+                             () -> makeRequest(functionId, versionId, request));
+        assertThat(e.getStatus().getCode()).isEqualTo(PERMISSION_DENIED);
+        assertThat(e.getStatus().getDescription())
+                .isEqualTo(MESG_IPS_REQUIRED.formatted(functionId, versionId));
     }
 
     private InstanceCredentialsResponse makeRequest(
@@ -186,10 +227,16 @@ class GrpcWorkerInstanceCredentialsIntegrationTest extends BaseFunctionInvocatio
                                                                                   "HealthInfo": {
                                                                                     "ErrorLog": "<string last 20 lines of logs from the pod that is failed>"
                                                                                   },
-                                                                                  "LaunchRequestId": "<launch request id>"
+                                                                                  "LaunchRequestId": "<launch request id>",
+                                                                                  "DeploymentId": "%s"
+                                                                                },
+                                                                                {
+                                                                                  "InstanceId": "other-deployment-instance",
+                                                                                  "InstanceIps": ["127.0.0.1", "127.0.0.2"],
+                                                                                  "DeploymentId": "%s"
                                                                                 }
                                                                               ]
-                                                                            }""")));
+                                                                            }""".formatted(TEST_DEPLOYMENT_ID, UUID.randomUUID()))));
         mockIcmsServer.start();
         return mockIcmsServer;
     }
