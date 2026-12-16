@@ -168,6 +168,9 @@ func NewNVCFGateway(logger *logs.ZapLogger, config Config) (*NVCFGateway, error)
 	if err := setupReloadMetrics(); err != nil {
 		return nil, fmt.Errorf("failed to setup config reload metrics: %w", err)
 	}
+	if err := setupHeldWriteMetrics(); err != nil {
+		return nil, fmt.Errorf("failed to setup held upstream write metrics: %w", err)
+	}
 
 	mappings, err := gatewayConfig.SetupConfigWithConfigPathAndTimeout(config.MappingPath, config.MappingLoadTimeout,
 		reloadableconfig.WithReloadErrorFunc[gatewayConfig.GatewayConfig](recordConfigLoadFailure))

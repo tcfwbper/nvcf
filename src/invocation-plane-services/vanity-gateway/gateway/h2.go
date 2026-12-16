@@ -23,7 +23,6 @@ import (
 	"ai-api-gateway-service/router"
 	"fmt"
 	"math"
-	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -75,11 +74,7 @@ func buildChiMux(mappings *config.GatewayConfig, serverConfig Config) (*chi.Mux,
 		zap.L().Error("Error compiling regex")
 		return nil, err
 	}
-	transport := middleware.TracedRoundTripper(&http.Transport{
-		IdleConnTimeout:     30 * time.Second,
-		MaxIdleConnsPerHost: 64,
-		DialContext:         (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-	})
+	transport := middleware.TracedRoundTripper(newUpstreamTransport())
 	llmGatewayEndpoint := ""
 	var llmGatewayDirector *LLMGatewayDirector
 	if mappings.HasLLMGatewayRoute() {

@@ -1243,6 +1243,18 @@ buffered limit, counted once per request. The `size` label is the declared
 40 MiB body counts only as `le_64MiB`. All label combinations are emitted at
 zero on startup. Shadow replays are not counted.
 
+`nvcf_vanity_gateway_upstream_held_writes_total` counts writes to an upstream
+connection whose reset error the gateway held, so that it could still read an
+answer the upstream sent before the reset
+([golang/go#11745](https://github.com/golang/go/issues/11745)). The `reason`
+label says what came first: `read_end` when the gateway read to the end of what
+the upstream sent, or `close` when it closed the connection before that, as it
+does once the answer's body has been read or closed, or when the request ends.
+`nvcf_vanity_gateway_upstream_held_writes_active` is the number of writes held
+now. Every hold is released when its request ends, if not before, so the gauge
+returns to zero once traffic has drained. A value that stays above zero then
+points to a write that was never released. All series start at zero.
+
 `nvcf_ai_api_gateway_private_model_lookups_total` counts private model access
 lookups. The `result` label is `authorized`, `unauthenticated`, `forbidden`,
 `unavailable`, or `limited`. The `cached` label is `true` for cache hits. A
