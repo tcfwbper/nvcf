@@ -2349,7 +2349,34 @@ func TestAgent_SyncPeriodicInstanceStatuses(t *testing.T) {
 			},
 			mockHandleFailureError: fmt.Errorf("failed to handle precondition failure"),
 			expectedError:          false, // Function logs error but continues
-			description:            "Should continue processing despite HandleInstanceStatusPreconditionFailure error",
+			description:            "Should not report terminated when HandleInstanceStatusPreconditionFailure fails",
+		},
+		{
+			name: "Deletion pending in HandleInstanceStatusPreconditionFailure",
+			mockGetInstanceStatusesResponse: types.ICMSInstanceStatusResponse{
+				Instances: []types.ICMSServerInstanceState{
+					{InstanceID: "instance-1", RequestID: "request-1", InstanceState: types.ICMSInstanceShuttingDown},
+					{InstanceID: "instance-2", RequestID: "request-2", InstanceState: types.ICMSInstanceRunning},
+				},
+			},
+			mockGetInstanceStatusesError: nil,
+			mockReconcileResults: []mockReconcileResult{
+				{
+					instanceID: "instance-1",
+					action:     ICMSInstanceReconcileTerminateAndUpdate,
+					request:    &nvcav2beta1.ICMSRequest{Spec: nvcav2beta1.ICMSRequestSpec{RequestID: "request-1"}},
+					status:     nvcav2beta1.InstanceStatus{ID: "instance-1", Status: string(types.ICMSInstanceRunning)},
+				},
+				{
+					instanceID: "instance-2",
+					action:     ICMSInstanceReconcileUpdateOnly,
+					request:    &nvcav2beta1.ICMSRequest{Spec: nvcav2beta1.ICMSRequestSpec{RequestID: "request-2"}},
+					status:     nvcav2beta1.InstanceStatus{ID: "instance-2", Status: string(types.ICMSInstanceStarted)},
+				},
+			},
+			mockHandleFailureError: fmt.Errorf("%w: instance-1", ErrInstanceDeletionPending),
+			expectedError:          false,
+			description:            "Should skip the terminated report while the object is still present and still process other instances",
 		},
 		{
 			name: "Error in handleInstanceStatusSyncAction",
@@ -2450,7 +2477,10 @@ func TestAgent_SyncPeriodicInstanceStatuses(t *testing.T) {
 			for _, result := range tt.mockReconcileResults {
 				if result.action == ICMSInstanceReconcileTerminateAndUpdate {
 					expectedTerminateAndUpdateCalls++
-					expectedSyncActionCalls++
+					// The terminated report is skipped when termination has not finished.
+					if tt.mockHandleFailureError == nil {
+						expectedSyncActionCalls++
+					}
 				} else if result.action == ICMSInstanceReconcileUpdateOnly {
 					expectedSyncActionCalls++
 				}
@@ -2590,7 +2620,10 @@ func (a *testableAgent) SyncPeriodicInstanceStatuses(ctx context.Context) error 
 				if a.mockHelper != nil {
 					err := a.mockHelper.HandleInstanceStatusPreconditionFailure(childCtx, req, reqIS.ID)
 					if err != nil {
+						// Mirrors Agent.SyncPeriodicInstanceStatuses: no terminated report until
+						// termination has finished.
 						childLog.WithError(err).Error("failed to terminate instance due to sync action")
+						continue
 					}
 				}
 			}

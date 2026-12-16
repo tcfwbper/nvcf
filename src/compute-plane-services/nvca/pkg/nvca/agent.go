@@ -1784,7 +1784,16 @@ func (a *Agent) SyncPeriodicInstanceStatuses(ctx context.Context) error {
 				// following call only terminates the instance
 				err := a.backendk8scache.icmsRequestHelper.HandleInstanceStatusPreconditionFailure(childCtx, req, reqIS.ID)
 				if err != nil {
-					childLog.WithError(err).Error("failed to terminate instance due to sync action")
+					// handleInstanceStatusSyncAction below reports the instance as terminated, so
+					// skip it until termination has actually finished: either the backing object
+					// is still present (ErrInstanceDeletionPending, e.g. held by a finalizer) or
+					// cleanup failed. The next periodic sync retries this instance.
+					if errors.Is(err, ErrInstanceDeletionPending) {
+						childLog.WithError(err).Info("Instance deletion pending, deferring terminated report to a later sync")
+					} else {
+						childLog.WithError(err).Error("failed to terminate instance due to sync action")
+					}
+					continue
 				}
 			}
 			if err := a.handleInstanceStatusSyncAction(childCtx, req, reqIS, ra); err != nil {
@@ -2084,6 +2093,9 @@ func (a *Agent) handleStatusPreconditionFailed(ctx context.Context, req *nvcav2b
 func (a *Agent) handleInstanceStatusPreconditionFailure(ctx context.Context, req *nvcav2beta1.ICMSRequest, instID string) error {
 	err := a.backendk8scache.icmsRequestHelper.HandleInstanceStatusPreconditionFailure(ctx, req, instID)
 	if err != nil {
+		// Do not report terminated while termination is unfinished. This includes
+		// ErrInstanceDeletionPending, returned while the backing object still exists. The next
+		// status heartbeat for this instance gets HTTP 412 again and retries from here.
 		return err
 	}
 	log := core.GetLogger(ctx)
@@ -2278,7 +2290,13 @@ func (a *Agent) PostICMSInstanceRequestStatusUpdates(ctx context.Context) error 
 					log.WithError(err).Errorf("failed to PostInstanceStatusUpdate for req %+v", ru)
 					if nvcaerrors.GetHTTPStatusCode(err) == http.StatusPreconditionFailed {
 						if err := a.handleInstanceStatusPreconditionFailure(ctx, req, ru.InstanceID); err != nil {
-							log.WithError(err).Error("Failed to update req Status on StatusPreconditionFailed")
+							// Deletion pending is expected while a finalizer holds the object and
+							// repeats on every heartbeat until it is gone, so do not log it as an error.
+							if errors.Is(err, ErrInstanceDeletionPending) {
+								log.WithError(err).Info("Instance deletion pending, deferring terminated report")
+							} else {
+								log.WithError(err).Error("Failed to update req Status on StatusPreconditionFailed")
+							}
 						}
 					}
 					continue

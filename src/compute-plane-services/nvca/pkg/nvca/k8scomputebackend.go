@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -2606,6 +2607,13 @@ func (c K8sComputeBackend) ensureHelmResourceConstraints(ctx context.Context, na
 	)
 }
 
+// ErrInstanceDeletionPending is returned by HandleInstanceStatusPreconditionFailure when the
+// delete for an instance was issued (or already in progress) but its backing Pod or MiniService
+// still exists, for example because a finalizer is holding it. Callers must not report the
+// instance as terminated to ICMS when they get this error. The instance is retried on a later
+// pass: the next status heartbeat that gets HTTP 412 again, or the next periodic status sync.
+var ErrInstanceDeletionPending = errors.New("instance deletion pending: backing object still present")
+
 func (c K8sComputeBackend) HandleInstanceStatusPreconditionFailure(ctx context.Context, req *nvcav2beta1.ICMSRequest, instID string) error {
 	log := core.GetLogger(ctx)
 	instances := req.Status.Instances
@@ -2617,6 +2625,26 @@ func (c K8sComputeBackend) HandleInstanceStatusPreconditionFailure(ctx context.C
 		if !c.bk8s.applyICMSRequestStatusChange(ctx, req, modify) {
 			return fmt.Errorf("failed to update status for Request %v/%v", req.Namespace, req.Name)
 		}
+	}
+
+	// Callers report the instance as terminated when this returns nil, so only return nil once
+	// the backing object is actually gone. A successful Delete only starts removal, and a
+	// finalizer can keep the object around for an arbitrary time.
+	//
+	// This check is deliberately independent of purgeInstanceID's return value. Here the
+	// terminated-instances map passed to purgeInstanceID is req.Status.Instances, which already
+	// has an entry for instID, so purgeInstanceID returns false for a Pod even after the Pod is
+	// gone. Checking for the object directly gives the same answer for both instance types and
+	// also covers a failed Delete, since the object is then still present. Lookup errors count
+	// as "still present" (see podInstanceExists and miniServiceInstanceExists).
+	var stillPresent bool
+	if isMiniServiceInstance(instID) {
+		stillPresent = c.miniServiceInstanceExists(ctx, instID)
+	} else {
+		stillPresent = c.podInstanceExists(ctx, instID)
+	}
+	if stillPresent {
+		return fmt.Errorf("%w: %s", ErrInstanceDeletionPending, instID)
 	}
 	return nil
 }

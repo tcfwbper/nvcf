@@ -2027,6 +2027,116 @@ func TestPodPhaseToInstanceState_ConcurrentReadersOfOnePod(t *testing.T) {
 	wg.Wait()
 }
 
+// TestHandleInstanceStatusPreconditionFailure_WaitsForDeletion checks that
+// HandleInstanceStatusPreconditionFailure returns ErrInstanceDeletionPending while the backing
+// Pod or MiniService is still present (here, a Delete accepted without removing the object, as
+// with a finalizer), and nil only once the object is gone. Callers post "terminated" to ICMS on
+// nil, so this is what keeps the HTTP 412 and periodic sync paths from reporting early.
+//
+// The request carries a status entry for the instance, as real requests do, so the test also
+// covers the case where purgeInstanceID returns false for a Pod that is already gone.
+func TestHandleInstanceStatusPreconditionFailure_WaitsForDeletion(t *testing.T) {
+	ctx := newTestContext()
+
+	newRequest := func(t *testing.T, kb K8sComputeBackend, instanceID string, instType nvcav2beta1.InstanceType) *nvcav2beta1.ICMSRequest {
+		t.Helper()
+		req := &nvcav2beta1.ICMSRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-request", Namespace: kb.bk8s.requestsNamespace},
+			Spec:       nvcav2beta1.ICMSRequestSpec{RequestID: "test-request-id"},
+			Status: nvcav2beta1.ICMSRequestStatus{
+				Instances: map[string]nvcav2beta1.InstanceStatus{
+					instanceID: {ID: instanceID, Type: instType, Status: string(types.ICMSInstanceRunning)},
+				},
+			},
+		}
+		created, err := kb.clients.BART.NvcaV2beta1().ICMSRequests(req.Namespace).Create(ctx, req, metav1.CreateOptions{})
+		require.NoError(t, err)
+		created.Status = req.Status
+		return created
+	}
+
+	t.Run("Pod", func(t *testing.T) {
+		clients := mockKubeClients()
+		b, _, err := NewBackendk8sCacheBuilder().
+			WithNamespaceLabels(labels.Set{"bartnamespace": "true"}).
+			WithClients(clients).
+			Start(ctx)
+		require.NoError(t, err)
+		kbInterface, _ := NewK8sComputeBackend(clients, b)
+		kb := kbInterface.(K8sComputeBackend)
+
+		instanceID := "held-pod"
+		pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: instanceID, Namespace: kb.bk8s.podInstanceNamespace}}
+		_, err = clients.K8s.CoreV1().Pods(kb.bk8s.podInstanceNamespace).Create(ctx, pod, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			_, err := kb.bk8s.podSpecLister.Get(instanceID)
+			return err == nil
+		}, 5*time.Second, 50*time.Millisecond, "informer should observe the created pod")
+
+		// Accept Delete without removing the pod, as a finalizer would.
+		fakeK8s, ok := clients.K8s.(*fakek8sclient.Clientset)
+		require.True(t, ok)
+		deleteBlocked := true
+		fakeK8s.Fake.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			if deleteBlocked {
+				return true, nil, nil
+			}
+			return false, nil, nil
+		})
+
+		req := newRequest(t, kb, instanceID, nvcav2beta1.InstanceTypePod)
+
+		err = kb.HandleInstanceStatusPreconditionFailure(ctx, req, instanceID)
+		assert.ErrorIs(t, err, ErrInstanceDeletionPending, "must not report terminated while the pod is present")
+
+		// Release the hold and let the pod go away.
+		deleteBlocked = false
+		require.NoError(t, clients.K8s.CoreV1().Pods(kb.bk8s.podInstanceNamespace).Delete(ctx, instanceID, metav1.DeleteOptions{}))
+		require.Eventually(t, func() bool {
+			return kb.HandleInstanceStatusPreconditionFailure(ctx, req, instanceID) == nil
+		}, 5*time.Second, 50*time.Millisecond, "should return nil once the pod is gone")
+	})
+
+	t.Run("MiniService", func(t *testing.T) {
+		deleteBlocked := true
+		fakeHelmClient := ctrlfake.NewClientBuilder().
+			WithScheme(newMiniServiceScheme()).
+			WithStatusSubresource(&v1alpha1.MiniService{}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					// Accept Delete without removing the MiniService, as a finalizer would.
+					if deleteBlocked {
+						return nil
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			}).
+			Build()
+		clients := mockKubeClients()
+		clients.HelmV2 = fakeHelmClient
+		b, _, err := NewBackendk8sCacheBuilder().
+			WithNamespaceLabels(labels.Set{"bartnamespace": "true"}).
+			WithClients(clients).
+			Start(ctx)
+		require.NoError(t, err)
+		kbInterface, _ := NewK8sComputeBackend(clients, b)
+		kb := kbInterface.(K8sComputeBackend)
+
+		instanceID := "held-instance-miniservice"
+		require.NoError(t, clients.HelmV2.Create(ctx, &v1alpha1.MiniService{ObjectMeta: metav1.ObjectMeta{Name: instanceID}}))
+
+		req := newRequest(t, kb, instanceID, nvcav2beta1.InstanceTypeMiniService)
+
+		err = kb.HandleInstanceStatusPreconditionFailure(ctx, req, instanceID)
+		assert.ErrorIs(t, err, ErrInstanceDeletionPending, "must not report terminated while the miniservice is present")
+
+		// Release the hold; the next call deletes the MiniService for real.
+		deleteBlocked = false
+		assert.NoError(t, kb.HandleInstanceStatusPreconditionFailure(ctx, req, instanceID))
+	})
+}
+
 func TestGetICMSRequestUpdatesForCreatePodRequest_CreateContainerError_EventLogInHealthInfo(t *testing.T) {
 	ctx := newTestContext()
 	clients := mockKubeClients()
