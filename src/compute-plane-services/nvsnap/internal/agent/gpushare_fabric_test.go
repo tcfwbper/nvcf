@@ -736,7 +736,7 @@ func TestRestoreSession_UnlockOverHTTP(t *testing.T) {
 	}
 	verdict := make(chan string, 1)
 	go func() {
-		v, err := sess.awaitUnlock(context.Background(), quietFabricLog())
+		v, err := sess.awaitUnlock(context.Background(), nil, quietFabricLog())
 		if err != nil {
 			v = "error: " + err.Error()
 		}
@@ -1306,6 +1306,58 @@ func TestWriteFabricMembers(t *testing.T) {
 		if err != nil || string(got) != fmt.Sprintf("%d\n", n) {
 			t.Errorf("members = %q (%v), want %q", got, err, fmt.Sprintf("%d\n", n))
 		}
+	}
+}
+
+// A restored tree that exits during the hold ends the wait then, with the
+// exit; a verdict already there wins, for openRestoredOnUnlock to report
+// the exit beside it.
+func TestRestoreSession_WatchDuringTheHold(t *testing.T) {
+	for _, c := range []struct {
+		name, verdict, want string
+		wantErr             bool
+	}{
+		{"exit, no verdict", "", "", true},
+		{"exit after an abort", "abort", "abort", false},
+		{"exit after the unlock", "unlock", "unlock", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a, _ := fabricTestAgent(t)
+			work, err := openConfinedDir(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = work.Close() }()
+			sess, err := a.openRestoreSession(restoreV2Group{Session: "s1", Namespace: "ns", Pod: "p0"}, work, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.close()
+			calls := 0
+			watch := func() error {
+				calls++
+				if calls < 3 {
+					return nil
+				}
+				if c.verdict != "" {
+					if err := sess.dir.write("u", []byte(c.verdict+"\n")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return errors.New("criu-v2: the restored tree exited after resume")
+			}
+			t0 := time.Now()
+			v, err := sess.awaitUnlock(t.Context(), watch, quietFabricLog())
+			if (err != nil) != c.wantErr || v != c.want {
+				t.Fatalf("verdict %q err %v, want %q err %v", v, err, c.want, c.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), "exited after resume") {
+				t.Errorf("err %v, want the exit", err)
+			}
+			if d := time.Since(t0); d > 5*time.Second {
+				t.Errorf("the wait took %s after the exit", d)
+			}
+		})
 	}
 }
 

@@ -138,7 +138,36 @@ type Manifest struct {
 	Entries []Entry `json:"entries"`
 	// Bytes is the sum of the file sizes.
 	Bytes int64 `json:"bytes"`
+	// Complete and Unjudged are the completeness rule's verdict
+	// (complete.go), recorded when the generation was built: every shard
+	// the tree's indexes name is there, or the tree has no safetensors
+	// file the rule could judge (kept only for a download that does not
+	// vary by pod). A generation with neither, one built before the rule,
+	// is never served.
+	Complete bool `json:"complete,omitempty"`
+	Unjudged bool `json:"unjudged,omitempty"`
+	// Linked: the generation's files are a sibling key's (Store.Link),
+	// and its owners are those the sibling's download gave them, not
+	// necessarily those this key's download writes. A seed of it changes
+	// no owner (Seed): it is served only to a helper whose own writes get
+	// the recorded owners.
+	Linked bool `json:"linked,omitempty"`
+	// Rule is the version of the completeness rule that gave the verdict
+	// (RuleVersion when it was given by this build).
+	Rule int `json:"rule,omitempty"`
 }
+
+// RuleVersion is the completeness rule's version. A verdict an earlier
+// version gave is not served: the agent judges the generation again
+// (Store.Restamp) before any pod seeds from it. Version 2: for a
+// download that varies by pod, a tree is shared only when an index names
+// every shard, in the key's model directory.
+const RuleVersion = 2
+
+// Servable reports whether a generation with this manifest may be seeded
+// from or served: the completeness rule, in its current version, passed
+// when it was built.
+func (m Manifest) Servable() bool { return m.Complete != m.Unjudged && m.Rule >= RuleVersion }
 
 // Limits bounds what a harvest or fetch writes. Zero means no limit.
 type Limits struct {
@@ -154,6 +183,20 @@ type Limits struct {
 	// Fingerprint, for a harvest, is the tree's Fingerprint as the
 	// download left it; the copy is published only if it matches.
 	Fingerprint string
+	// Sharing is what the completeness rule knows of the key's download:
+	// a tree it does not let be shared is not kept.
+	Sharing
+	// Family, when set, is the key's family (Family), recorded before the
+	// new generation is in view: a key whose copy is listed is always
+	// a sibling to the rest of its family, never for a moment a key of
+	// none (model_cache_sibling.go counts every sibling).
+	Family string
+	// CompleteOnly, for a Link, keeps only a tree the completeness rule
+	// proves complete, whatever VariesByPod says: a sibling's tree was
+	// written by another recipe, so a tree the rule cannot judge (a
+	// tokenizer-only download) says nothing of what this key's download
+	// writes.
+	CompleteOnly bool
 }
 
 // ErrWrittenAfter: the tree changed after the download finished.
@@ -216,15 +259,11 @@ func newID() string {
 	return fmt.Sprintf("%020d-%s", time.Now().UnixNano(), hex.EncodeToString(b[:]))
 }
 
-// Latest returns key's newest complete generation and its manifest.
+// Latest returns key's newest servable generation and its manifest: one
+// complete on disk whose manifest records that the completeness rule
+// passed.
 func (s *Store) Latest(key string) (string, Manifest, bool) {
-	gens := s.Generations(key)
-	for i := len(gens) - 1; i >= 0; i-- {
-		if m, err := ReadManifest(gens[i]); err == nil {
-			return gens[i], m, true
-		}
-	}
-	return "", Manifest{}, false
+	return LatestIn(s.KeyDir(key))
 }
 
 // Generations lists key's complete generations, oldest first.
@@ -253,11 +292,13 @@ func Generations(keyDir string) []string {
 	return out
 }
 
-// LatestIn is Latest for a key directory given by path.
+// LatestIn is Latest for a key directory given by path. The helper calls
+// it on the key directory mounted into the pod, so a pod never seeds from
+// a generation the completeness rule did not pass.
 func LatestIn(keyDir string) (string, Manifest, bool) {
 	gens := Generations(keyDir)
 	for i := len(gens) - 1; i >= 0; i-- {
-		if m, err := ReadManifest(gens[i]); err == nil {
+		if m, err := ReadManifest(gens[i]); err == nil && m.Servable() {
 			return gens[i], m, true
 		}
 	}
@@ -286,6 +327,9 @@ func (m Manifest) Check(lim Limits) error {
 	}
 	if lim.MaxEntries > 0 && len(m.Entries) > lim.MaxEntries {
 		return fmt.Errorf("%w: %d entries", ErrTooLarge, len(m.Entries))
+	}
+	if m.Complete && m.Unjudged {
+		return fmt.Errorf("%w: a manifest both complete and unjudged", ErrUnsupported)
 	}
 	if m.Root != nil && (m.Root.Path != "." || m.Root.Type != TypeDir || m.Root.Mode > 0o7777) {
 		return fmt.Errorf("%w: manifest root", ErrUnsupported)
@@ -339,6 +383,9 @@ func (m Manifest) Check(lim Limits) error {
 // attempt is a directory a harvest or fetch builds a generation in.
 type attempt struct {
 	keyDir, dir string
+	// family, when set, is written to the key directory before the
+	// generation is renamed into view (Limits.Family).
+	family string
 }
 
 func (s *Store) newAttempt(key string) (*attempt, error) {
@@ -393,6 +440,20 @@ func (a *attempt) publish(m Manifest) (string, error) {
 	if err := syncDir(a.dir); err != nil {
 		return "", err
 	}
+	if a.family != "" {
+		// Before the generation is in view (Limits.Family).
+		if err := writeFamily(a.keyDir, a.family); err != nil {
+			return "", err
+		}
+	}
+	if !m.Linked {
+		// The key's own tree (a harvest of its download, or a fetch of
+		// its generation from a peer): what its recipe makes, for a later
+		// sibling link before its download runs (RecipeTreeOf).
+		if err := writeKeyFile(a.keyDir, recipeTreeFile, []byte(ContentDigest(m))); err != nil {
+			return "", err
+		}
+	}
 	// The key directory may be new (newAttempt made it): its own entry
 	// lives in the root.
 	if err := syncDir(filepath.Dir(a.keyDir)); err != nil {
@@ -410,18 +471,28 @@ func (a *attempt) publish(m Manifest) (string, error) {
 		}
 		return "", err
 	}
+	if afterPublish != nil {
+		afterPublish(gen)
+	}
 	return gen, nil
 }
 
 // Harvest copies the tree at src (a pod's download volume, read from the
 // host) into a new generation of key. It hashes as it copies, and checks
-// each file did not change during its copy. Any error leaves nothing.
+// each file did not change during its copy. The copy is published only if
+// the completeness rule lets it be shared (ErrIncomplete, ErrVariesByPod
+// otherwise). Any error leaves nothing.
 func (s *Store) Harvest(key, src string, lim Limits) (string, error) {
 	a, err := s.newAttempt(key)
 	if err != nil {
 		return "", err
 	}
-	m, err := copyIn(src, filepath.Join(a.dir, TreeDir), lim)
+	a.family = lim.Family
+	tree := filepath.Join(a.dir, TreeDir)
+	m, err := copyIn(src, tree, lim)
+	if err == nil {
+		err = stamp(&m, tree, lim.Sharing)
+	}
 	if err != nil {
 		a.abort()
 		return "", err
@@ -563,6 +634,10 @@ const maxOpenFiles = 65536
 // afterOpen, in tests, runs once every file is open and before any copy.
 var afterOpen func()
 
+// afterPublish, in tests, runs once a generation is in view, before
+// publish returns.
+var afterPublish func(gen string)
+
 // copyFrom copies the open regular file in, whose status at the walk was
 // st, to dst: never more than its size, hashing it, and checking its size
 // and mtime did not change.
@@ -597,7 +672,8 @@ func copyFrom(in *os.File, st unix.Stat_t, dst string) (string, error) {
 }
 
 // Fetch builds a new generation of key from a peer's manifest, reading
-// each file through open and checking it against the manifest. The
+// each file through open and checking it against the manifest. Like a
+// harvest, it publishes only a tree the completeness rule lets be shared. The
 // manifest is checked first: a path or link leaving the tree, or a tree
 // over the limits, is refused before anything is written. The cache's
 // own copy is readable by any user (a seeding init may not run as root);
@@ -610,8 +686,16 @@ func (s *Store) Fetch(key string, m Manifest, open func(rel string) (ReadCloser,
 	if err != nil {
 		return "", err
 	}
+	a.family = lim.Family
 	tree := filepath.Join(a.dir, TreeDir)
 	if err := materializeAll(tree, m.Entries, func(e Entry) (ReadCloser, error) { return open(e.Path) }); err != nil {
+		a.abort()
+		return "", err
+	}
+	// The peer's verdict is not taken on its word: the tree as fetched is
+	// judged again.
+	m.Complete, m.Unjudged = false, false
+	if err := stamp(&m, tree, lim.Sharing); err != nil {
 		a.abort()
 		return "", err
 	}
@@ -628,11 +712,17 @@ func (s *Store) Fetch(key string, m Manifest, open func(rel string) (ReadCloser,
 // Every entry then gets its recorded owner, mode and mtime, children
 // before their directory. Running as root it sets any owner; otherwise
 // every entry must be the helper's own user, as when the download ran as
-// that user, or it refuses before writing. On error dst may hold part of
-// the tree; the caller empties it before falling back to the download.
+// that user, or it refuses before writing. A linked generation (another
+// recipe's download, perhaps as another user) is seeded only when the
+// seed changes no owner (LinkedOwnersMatch), root or not. On error dst
+// may hold part of the tree; the caller empties it before falling back to
+// the download.
 func Seed(gen string, m Manifest, dst string) error {
 	if err := m.Check(Limits{}); err != nil {
 		return err
+	}
+	if !m.Servable() {
+		return fmt.Errorf("%w: the generation does not record that the completeness rule passed", ErrIncomplete)
 	}
 	ents, err := os.ReadDir(dst)
 	if err != nil {
@@ -640,6 +730,11 @@ func Seed(gen string, m Manifest, dst string) error {
 	}
 	if len(ents) > 0 {
 		return ErrTargetNotEmpty
+	}
+	if m.Linked {
+		if err := LinkedOwnersMatch(dst, m); err != nil {
+			return err
+		}
 	}
 	root := os.Geteuid() == 0
 	if !root {
@@ -656,6 +751,36 @@ func Seed(gen string, m Manifest, dst string) error {
 		return err
 	}
 	return ApplyMeta(dst, m)
+}
+
+// LinkedOwnersMatch reports, as an ErrOwner error, an owner a seed of
+// linked manifest m into the volume dst would have to change. The owners a
+// linked generation records are its sibling's download's; this key's
+// download, run by this helper, writes every entry as the helper's
+// effective user, in the volume's group when the volume is set-group-ID
+// (a pod's fsGroup) and in the helper's effective group otherwise, and
+// leaves the volume's own owner as it is. Only a tree with exactly those
+// owners is what this key's download would have left; any other is not
+// seeded, and the pod downloads (and the agent keeps that download for the
+// key: node_model_cache.go, harvest).
+func LinkedOwnersMatch(dst string, m Manifest) error {
+	var st unix.Stat_t
+	if err := unix.Stat(dst, &st); err != nil {
+		return err
+	}
+	uid, gid := os.Geteuid(), os.Getegid()
+	if st.Mode&unix.S_ISGID != 0 {
+		gid = int(st.Gid)
+	}
+	if r := m.Root; r != nil && (r.UID != int(st.Uid) || r.GID != int(st.Gid)) {
+		return fmt.Errorf("%w: a sibling's copy records the volume as %d:%d, this volume is %d:%d", ErrOwner, r.UID, r.GID, st.Uid, st.Gid)
+	}
+	for _, e := range m.Entries {
+		if e.UID != uid || e.GID != gid {
+			return fmt.Errorf("%w: a sibling's copy records %s as %d:%d, this download writes %d:%d", ErrOwner, e.Path, e.UID, e.GID, uid, gid)
+		}
+	}
+	return nil
 }
 
 // ApplyMeta gives every entry of m under dst, and dst itself, its recorded
@@ -794,6 +919,11 @@ func materialize(root string, e Entry, open func() (ReadCloser, error)) error {
 			return err
 		}
 		defer in.Close()
+		if src, ok := in.(*os.File); ok {
+			// A local generation (a seed): cloned where the filesystem
+			// can, then checked.
+			return cloneChecked(src, out, e)
+		}
 		f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 		if err != nil {
 			return err
@@ -829,7 +959,8 @@ func (s *Store) EvictKey(key string) error {
 	return os.RemoveAll(s.KeyDir(key))
 }
 
-// CleanAttempts removes every attempt directory. Called when the agent
+// CleanAttempts removes every attempt directory, and every temporary
+// file a key file's writer left (writeKeyFile). Called when the agent
 // starts, before it begins any attempt: no attempt then has a live owner.
 func (s *Store) CleanAttempts() error {
 	keys, err := os.ReadDir(s.Root)
@@ -845,7 +976,7 @@ func (s *Store) CleanAttempts() error {
 		}
 		ents, _ := os.ReadDir(filepath.Join(s.Root, k.Name()))
 		for _, e := range ents {
-			if strings.HasPrefix(e.Name(), AttemptPrefix) {
+			if strings.HasPrefix(e.Name(), AttemptPrefix) || strings.HasPrefix(e.Name(), keyTmpPrefix) {
 				if err := os.RemoveAll(filepath.Join(s.Root, k.Name(), e.Name())); err != nil {
 					return err
 				}
@@ -872,9 +1003,12 @@ func (s *Store) Keys() []string {
 
 // Usage is the disk the cache's complete generations take: allocated
 // blocks, directories included. Attempts in flight are left out: their
-// owners account for them by reservation.
+// owners account for them by reservation. A file linked into several
+// generations (a sibling's, Link) is counted once.
 func (s *Store) Usage() (int64, error) {
 	var total int64
+	type fileID struct{ dev, ino uint64 }
+	seen := map[fileID]bool{}
 	err := filepath.WalkDir(s.Root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -892,6 +1026,13 @@ func (s *Store) Usage() (int64, error) {
 		}
 		if fi, err := d.Info(); err == nil {
 			if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+				if st.Nlink > 1 && !d.IsDir() {
+					id := fileID{uint64(st.Dev), st.Ino}
+					if seen[id] {
+						return nil
+					}
+					seen[id] = true
+				}
 				total += st.Blocks * 512
 			}
 		}

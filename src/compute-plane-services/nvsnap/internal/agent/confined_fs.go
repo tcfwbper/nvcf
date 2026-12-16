@@ -47,8 +47,16 @@ func (d *confinedDir) Close() error { return d.root.Close() }
 // (its mount namespace's root): no component, dir's included, resolves
 // outside that root.
 func openWorkloadDir(procBase string, pid int, dir string) (*confinedDir, error) {
-	rootPath := path.Join(procBase, strconv.Itoa(pid), "root")
-	top, err := os.OpenRoot(rootPath)
+	procDir := path.Join(procBase, strconv.Itoa(pid))
+	rootPath := path.Join(procDir, "root")
+	pd, err := os.Open(procDir)
+	if err != nil {
+		return nil, procLookupErr(procDir, err)
+	}
+	// The process's root, through a live thread when its leader has
+	// exited: the same lookup as the restore's (openProcessRoot).
+	top, err := openProcessRoot(int(pd.Fd()), procDir, pid, 0)
+	_ = pd.Close()
 	if err != nil {
 		return nil, err
 	}

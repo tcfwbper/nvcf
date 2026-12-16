@@ -17,13 +17,13 @@ package agent
 // another name, UID and IP. So a capture keeps each rank's registration
 // objects and the rank's address (registrationsOf); the restore writes
 // them again for the placeholder pod it restores into, named after it,
-// owned by it, with the captured address replaced by the placeholder's
-// where a peer connects (writeRegistrations, endpointHost): the host of
-// the endpoints' transports, and of the URLs of the model card's files on
-// the worker's system port, from which a frontend that has not loaded the
-// model yet fetches its tokenizer. Their paths keep the captured text. The worker's instance
-// IDs in the objects stay those it was captured with: the restored
-// process answers to them.
+// owned by it, each leaf moved by its kind in registrationSchema
+// (moveRegistration, registration_schema.go): an addr leaf (an endpoint's
+// transport, a model card file's path) has its host, one of the captured
+// pod's addresses or names, replaced by the placeholder's; every other
+// leaf is the restored process's own and keeps the captured value. The
+// worker's instance IDs in the objects stay those it was captured with:
+// the restored process answers to them.
 //
 // They are written only once the restore succeeded, whatever holds the
 // rank's readiness: a placeholder can look ready before its engine is
@@ -35,9 +35,11 @@ package agent
 // has done already.
 //
 // Both ends fail closed. A rank whose registration cannot be read, or
-// whose transports or model card files name an address other than its
-// pod's, is not captured. A restore whose registrations cannot be written does not run:
-// its pods start cold, rather than run ready with no route to them.
+// has an addr leaf that is not its pod's own, is not captured; one with
+// a leaf the schema does not list is captured and recorded as not
+// restorable (rankRegistrations.Unrestorable). A restore that the schema
+// refuses, or whose registrations cannot be written, does not run: its
+// pods start cold, rather than run ready with no route to them.
 
 import (
 	"bytes"
@@ -46,8 +48,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"net/netip"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -59,6 +59,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -133,13 +134,71 @@ type rankRegistrations struct {
 	PodIP string `json:"podIP"`
 	// PodIPs are every address of the pod, one per family (dual stack),
 	// that the registration may advertise.
-	PodIPs  []string             `json:"podIPs,omitempty"`
-	Objects []workerRegistration `json:"objects"`
+	PodIPs []string `json:"podIPs,omitempty"`
+	// The pod's names (podIdentity): a registration that names the pod
+	// by one of them names the restored pod by its own. Empty in a
+	// record from before they were kept: names are then neither moved
+	// nor judged by them.
+	// Name is the pod's own name (metadata.name), which a custom
+	// hostname (spec.hostname) does not change.
+	Name      string               `json:"name,omitempty"`
+	Hostname  string               `json:"hostname,omitempty"`
+	Subdomain string               `json:"subdomain,omitempty"`
+	Namespace string               `json:"namespace,omitempty"`
+	Node      string               `json:"node,omitempty"`
+	Objects   []workerRegistration `json:"objects"`
+	// Unrestorable is why no restore may publish these registrations,
+	// "" when one may: the leaf registrationSchema does not list, which
+	// the restore refuses with errRegistrationSchemaUnknown. The capture is kept; its
+	// restore refuses before it runs, and the pod starts cold.
+	Unrestorable string `json:"unrestorable,omitempty"`
+	// Group is every member of the group captured with the pod, in rank
+	// order, registered or not (groupOf): the restore's map of the group
+	// (writeRegistrations), so a registration naming any member, one with
+	// no registration of its own included, names its restored pod. Kept
+	// once per capture, in its first registered rank's record, so the
+	// record grows with the group, not with its square.
+	Group []capturedMember `json:"group,omitempty"`
+	// NamespaceIPs are the pod addresses of every pod of the captured
+	// namespace at capture (namespacePodIPs), kept with Group: a
+	// registration naming one that the group's map does not move refuses
+	// its restore (errRegistrationCapturedPod).
+	NamespaceIPs []string `json:"namespaceIPs,omitempty"`
+}
+
+// capturedMember is a captured member's podIdentity, without its group.
+type capturedMember struct {
+	PodIPs    []string `json:"podIPs,omitempty"`
+	Name      string   `json:"name,omitempty"`
+	Hostname  string   `json:"hostname,omitempty"`
+	Subdomain string   `json:"subdomain,omitempty"`
+	Namespace string   `json:"namespace,omitempty"`
+	Node      string   `json:"node,omitempty"`
+}
+
+// groupOf is pods' groupMembers, in order.
+func groupOf(pods []*corev1.Pod) []capturedMember {
+	out := make([]capturedMember, len(pods))
+	for i, p := range pods {
+		id := podIdentityOf(p)
+		out[i] = capturedMember{PodIPs: id.IPs, Name: id.Name, Hostname: id.Hostname, Subdomain: id.Subdomain, Namespace: id.Namespace, Node: id.Node}
+	}
+	return out
+}
+
+// identity is m's podIdentity.
+func (m capturedMember) identity() podIdentity {
+	return podIdentity{IPs: m.PodIPs, Name: m.Name, Hostname: m.Hostname, Subdomain: m.Subdomain, Namespace: m.Namespace, Node: m.Node}
+}
+
+// identity is the captured pod's podIdentity.
+func (r rankRegistrations) identity() podIdentity {
+	return podIdentity{IPs: append([]string{r.PodIP}, r.PodIPs...), Name: r.Name, Hostname: r.Hostname, Subdomain: r.Subdomain, Namespace: r.Namespace, Node: r.Node}
 }
 
 // registrationsOf reads the DynamoWorkerMetadata objects pod owns, to
 // keep with its capture.
-func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegistrations, error) {
+func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod, group []*corev1.Pod) (rankRegistrations, error) {
 	var out rankRegistrations
 	if a.dynClient == nil {
 		return out, fmt.Errorf("no client for custom resources")
@@ -152,9 +211,70 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 	if err != nil {
 		return out, fmt.Errorf("list DynamoWorkerMetadata in %s: %w", pod.Namespace, err)
 	}
+	out, err = registrationsInGroup(pod, list.Items, group)
+	if err == nil && out.Group != nil {
+		out.NamespaceIPs, err = a.namespacePodIPs(ctx, pod.Namespace)
+	}
+	return out, err
+}
+
+// namespacePodIPs are the addresses of every pod of namespace ns now
+// (rankRegistrations.NamespaceIPs). Not listed, the capture fails: its
+// restore could not tell a captured pod's address from another.
+func (a *Agent) namespacePodIPs(ctx context.Context, ns string) ([]string, error) {
+	if a.kubeClient == nil {
+		return nil, fmt.Errorf("no Kubernetes client to list the pods of %s", ns)
+	}
+	l, err := a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list the pods of %s: %w", ns, err)
+	}
+	var out []string
+	for i := range l.Items {
+		for _, ip := range podIPsOf(&l.Items[i]) {
+			if !slices.Contains(out, ip) {
+				out = append(out, ip)
+			}
+		}
+	}
+	return out, nil
+}
+
+// registrationsIn is registrationsInGroup of pod alone.
+func registrationsIn(pod *corev1.Pod, items []unstructured.Unstructured) (rankRegistrations, error) {
+	return registrationsInGroup(pod, items, nil)
+}
+
+// registrationsInGroup is registrationsOf over the DynamoWorkerMetadata
+// objects items of pod's namespace, as listed. group is the pods captured
+// with pod whose registrations are kept (pod among them, or nil for pod
+// alone): its registration may name any of their addresses, which a
+// restore moves to theirs (groupMoves); an address of no member refuses.
+func registrationsInGroup(pod *corev1.Pod, items []unstructured.Unstructured, group []*corev1.Pod) (rankRegistrations, error) {
+	var out rankRegistrations
+	ip := pod.Status.PodIP
+	if net.ParseIP(ip).To4() == nil {
+		return out, fmt.Errorf("pod %s has no IPv4 address (%q)", pod.Name, ip)
+	}
 	out.PodIP, out.PodIPs = ip, podIPsOf(pod)
-	for i := range list.Items {
-		o := &list.Items[i]
+	id := podIdentityOf(pod)
+	out.Name, out.Hostname, out.Subdomain, out.Namespace, out.Node = id.Name, id.Hostname, id.Subdomain, id.Namespace, id.Node
+	// Checked as a restore in place would move it: each member to itself.
+	// Pod alone is a group of one, whose map its record keeps (Group);
+	// a group's is kept by its caller, once.
+	check := id
+	if group == nil {
+		out.Group = groupOf([]*corev1.Pod{pod})
+	}
+	if len(group) > 0 {
+		ids := make([]podIdentity, len(group))
+		for i, g := range group {
+			ids[i] = podIdentityOf(g)
+		}
+		check.Members = groupMoves(ids, ids)[0].Members
+	}
+	for i := range items {
+		o := &items[i]
 		owner, controller := false, false
 		for _, r := range o.GetOwnerReferences() {
 			if r.UID == pod.UID {
@@ -175,9 +295,15 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 		if err != nil {
 			return out, fmt.Errorf("DynamoWorkerMetadata %s: %w", o.GetName(), err)
 		}
-		if other := foreignAddress(raw, out.PodIPs); other != "" {
-			// An address the restore would not know to replace.
-			return out, fmt.Errorf("DynamoWorkerMetadata %s serves at %s, not at its pod's addresses %v", o.GetName(), other, out.PodIPs)
+		if leaf := unknownLeaf(raw); leaf != "" {
+			// Kept, and no restore publishes it (writeRegistrations).
+			if out.Unrestorable == "" {
+				out.Unrestorable = fmt.Sprintf("DynamoWorkerMetadata %s: %s is not a registration field the restore knows", o.GetName(), leaf)
+			}
+		} else if _, err := moveRegistration(raw, check, id); err != nil {
+			// What no restore could move: an addr that is not the
+			// pod's own, a Dynamo namespace that names its namespace.
+			return out, fmt.Errorf("DynamoWorkerMetadata %s: %w", o.GetName(), err)
 		}
 		out.Objects = append(out.Objects, workerRegistration{Suffix: strings.TrimPrefix(o.GetName(), pod.Name), Controller: controller, Spec: raw})
 	}
@@ -188,17 +314,30 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 }
 
 // recordRegistrations reads every Kubernetes-discovery rank's
-// registrations into data, a group record's capture outcome.
+// registrations into data, a group record's capture outcome. They must
+// fit kubeRegistrationBudget.
 func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (map[string]string, error) {
 	data := map[string]string{}
 	total := 0
+	// Every rank is a member of the group, registered or not: a
+	// registration may name any of them (#4187 review D3).
+	first := true
 	for i, r := range ranks {
 		if !kubeDiscoveryRank(r) {
 			continue
 		}
-		regs, err := a.registrationsOf(ctx, r)
+		regs, err := a.registrationsOf(ctx, r, ranks)
 		if err != nil {
 			return nil, err
+		}
+		if first {
+			regs.Group, first = groupOf(ranks), false
+			if regs.NamespaceIPs, err = a.namespacePodIPs(ctx, r.Namespace); err != nil {
+				return nil, err
+			}
+		}
+		if regs.Unrestorable != "" && a.log != nil {
+			a.log.WithField("pod", r.Namespace+"/"+r.Name).WithField("reason", regs.Unrestorable).Warn("Kubernetes discovery: the registration has a field the restore does not know; its restore will start cold")
 		}
 		b, err := json.Marshal(regs)
 		if err != nil {
@@ -219,6 +358,16 @@ type pendingRegistration struct {
 	name       string
 	controller bool
 	spec       map[string]any
+	// headless lists the pods this registration connects to under
+	// a headless Service. A rank can connect to another member.
+	headless []*corev1.Pod
+	// claims are the instance IDs the restore claimed for pod
+	// (claimRank), released if the restore is not published
+	// (releaseClaimsOf).
+	claims []string
+	// attempt is the restore attempt that holds claims: a claim is
+	// released only while it is still that attempt's (releaseInstanceID).
+	attempt string
 }
 
 // writeRegistrations prepares, for every rank of a group restore, the
@@ -227,8 +376,22 @@ type pendingRegistration struct {
 // addresses and claims their instance IDs, and returns them for
 // writeRestoredRegistrations once the restore succeeded. None is written
 // before: a placeholder can look ready while its engine is not restored.
-func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
-	var later []pendingRegistration
+// The claims are attempt's (claimInstanceID): another attempt on the same
+// pods takes them over, and this one's undo then leaves them.
+func (a *Agent) writeRegistrations(ctx context.Context, attempt string, record map[string]string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
+	return a.writeRegistrationsMoving(ctx, attempt, record, ranks, nil)
+}
+
+// writeRegistrationsMoving is writeRegistrations, a captured Service's
+// cluster address in a registration named as its counterpart's
+// (serviceIPs, podIdentity.ServiceIPs): a namespace restore into another
+// namespace (writeNamespaceRegistrations).
+func (a *Agent) writeRegistrationsMoving(ctx context.Context, attempt string, record map[string]string, ranks []*corev1.Pod, serviceIPs map[string]string) ([]pendingRegistration, error) {
+	kept := make([]*rankRegistrations, len(ranks))
+	tos := make([]podIdentity, len(ranks))
+	var group []capturedMember
+	var captured []string // the captured namespace's pod addresses, with group
+	var at []int
 	for i, p := range ranks {
 		v := record[fmt.Sprintf(kubeRegistrationKey, i)]
 		if w := record[fmt.Sprintf(kubeRegistrationAfterRestoreKey, i)]; w != "" {
@@ -250,40 +413,211 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 		if err := json.Unmarshal([]byte(v), &regs); err != nil {
 			return nil, fmt.Errorf("rank %d: registrations: %w", i, err)
 		}
+		if regs.Unrestorable != "" {
+			return nil, fmt.Errorf("rank %d: %w: %s", i, errRegistrationSchemaUnknown, regs.Unrestorable)
+		}
+		if regs.Namespace == "" {
+			// The Dynamo namespace rule needs the captured namespace.
+			return nil, fmt.Errorf("rank %d: the capture kept no namespace of its pod", i)
+		}
 		ip := p.Status.PodIP
 		if net.ParseIP(ip).To4() == nil {
 			return nil, fmt.Errorf("placeholder %s has no IPv4 address (%q)", p.Name, ip)
 		}
-		var rank []pendingRegistration
+		kept[i] = &regs
+		if group == nil {
+			group, captured = regs.Group, regs.NamespaceIPs
+		}
+		at = append(at, i)
+	}
+	if len(at) == 0 {
+		return nil, nil
+	}
+	// One map of the group, captured to restored, for every rank's move,
+	// built from every rank, registered or not: a rank's registration may
+	// name another rank (an SGLang non-leader names its leader's address,
+	// a ZMQ endpoint a member's FQDN).
+	if len(group) != len(ranks) {
+		return nil, fmt.Errorf("the capture kept a group of %d members for %d ranks", len(group), len(ranks))
+	}
+	froms := make([]podIdentity, len(ranks))
+	needsHeadless := make([]bool, len(ranks))
+	for i, p := range ranks {
+		froms[i], tos[i] = group[i].identity(), podIdentityOf(p)
+		tos[i].Placement = podLabelsOf(p)
+		tos[i].needsHeadless = &needsHeadless[i]
+		if kept[i] != nil && !sameMember(froms[i], kept[i].identity()) {
+			return nil, fmt.Errorf("rank %d: the capture's group names %v, its registration %v", i, froms[i].IPs, kept[i].identity().IPs)
+		}
+	}
+	olds := groupMoves(froms, tos)
+	for i := range olds {
+		olds[i].CapturedIPs, olds[i].ServiceIPs = captured, serviceIPs
+	}
+	// Every rank's checks before any claim: a rank that refuses leaves
+	// no other rank's claim behind (#4187 review D2). First the moves,
+	// then the checks against the cluster, then the claims, all or none.
+	ranksRegs := make([][]pendingRegistration, len(at))
+	for j, i := range at {
+		p, regs := ranks[i], kept[i]
 		for _, o := range regs.Objects {
-			spec, err := movePodAddresses(o.Spec, append([]string{regs.PodIP}, regs.PodIPs...), podIPsOf(p))
+			spec, err := moveRegistration(o.Spec, olds[i], tos[i])
 			if err != nil {
 				return nil, fmt.Errorf("rank %d: %w", i, err)
 			}
-			rank = append(rank, pendingRegistration{pod: p, name: p.Name + o.Suffix, controller: o.Controller, spec: spec})
+			r := pendingRegistration{pod: p, name: p.Name + o.Suffix, controller: o.Controller, spec: spec, attempt: attempt}
+			for k, used := range needsHeadless {
+				if used {
+					r.headless = append(r.headless, ranks[k])
+					needsHeadless[k] = false
+				}
+			}
+			ranksRegs[j] = append(ranksRegs[j], r)
 		}
-		if err := a.registrationsFree(ctx, p, regs, rank); err != nil {
+	}
+	for j, i := range at {
+		if err := a.registrationsFree(ctx, ranks[i], *kept[i], ranksRegs[j]); err != nil {
 			return nil, fmt.Errorf("rank %d: %w", i, err)
 		}
-		later = append(later, rank...)
+	}
+	var later []pendingRegistration
+	for j, i := range at {
+		ids, err := a.claimRank(ctx, attempt, ranks[i], *kept[i])
+		for k := range ranksRegs[j] {
+			ranksRegs[j][k].claims = ids
+		}
+		later = append(later, ranksRegs[j]...)
+		if err != nil {
+			// Each claim's undo: every claim taken so far goes.
+			a.releaseClaimsOf(context.WithoutCancel(ctx), later)
+			return nil, fmt.Errorf("rank %d: %w", i, err)
+		}
 	}
 	return later, nil
 }
 
-// registrationsFree claims a rank's instance IDs and checks the names its
-// registrations take, within registrationAttemptTimeout: the caller's
-// context has no deadline, and a call to an API server that does not
-// answer must fail the restore before it runs, not hold it.
+// registrationsFree checks, without changing anything, that no other
+// live pod holds a rank's instance IDs (by its claim or its own
+// registration) and that the names its registrations take are free,
+// within registrationAttemptTimeout: the caller's context has no
+// deadline, and a call to an API server that does not answer must fail
+// the restore before it runs, not hold it.
 func (a *Agent) registrationsFree(ctx context.Context, p *corev1.Pod, regs rankRegistrations, rank []pendingRegistration) error {
 	ctx, cancel := context.WithTimeout(ctx, registrationAttemptTimeout)
 	defer cancel()
-	if err := a.instanceIDsFree(ctx, p, regs); err != nil {
+	ids, err := rankInstanceIDs(regs)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := a.instanceIDUnclaimed(ctx, p, id); err != nil {
+			return err
+		}
+	}
+	if err := a.instanceIDsUnregistered(ctx, p, ids); err != nil {
 		return err
 	}
 	for _, r := range rank {
+		if err := a.checkHeadlessPods(ctx, r.headless); err != nil {
+			return err
+		}
 		if err := a.registrationNameFree(ctx, p, r.name); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// checkHeadlessPods checks only network names that use a pod's
+// subdomain. Check before taking claims and again at publication:
+// Services and pod labels can change while the engine restores.
+func (a *Agent) checkHeadlessPods(ctx context.Context, pods []*corev1.Pod) error {
+	if len(pods) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, registrationAttemptTimeout)
+	defer cancel()
+	for _, p := range pods {
+		if a.kubeClient == nil {
+			return fmt.Errorf("no client to check the headless Service for pod %s/%s", p.Namespace, p.Name)
+		}
+		api := a.kubeClient.CoreV1()
+		svc, err := api.Services(p.Namespace).Get(ctx, p.Spec.Subdomain, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("headless Service for pod %s/%s: %w", p.Namespace, p.Name, err)
+		}
+		cur, err := api.Pods(p.Namespace).Get(ctx, p.Name, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("check pod %s/%s for its headless Service: %w", p.Namespace, p.Name, err)
+		}
+		if cur.UID != p.UID || cur.DeletionTimestamp != nil || svc.DeletionTimestamp != nil ||
+			svc.Spec.ClusterIP != corev1.ClusterIPNone || len(svc.Spec.Selector) == 0 ||
+			!labels.SelectorFromSet(svc.Spec.Selector).Matches(labels.Set(cur.Labels)) {
+			return fmt.Errorf("no live headless Service %s/%s selects restored pod %s", p.Namespace, svc.Name, p.Name)
+		}
+	}
+	return nil
+}
+
+// claimRank claims a rank's instance IDs (instanceIDsFree), within
+// registrationAttemptTimeout, and returns the IDs it claimed, those
+// before a failure included, for the caller to release
+// (releaseClaimsOf).
+func (a *Agent) claimRank(ctx context.Context, attempt string, p *corev1.Pod, regs rankRegistrations) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, registrationAttemptTimeout)
+	defer cancel()
+	return a.instanceIDsFree(ctx, attempt, p, regs)
+}
+
+// releaseClaimsOf takes back the instance claims of regs (claimRank),
+// each only while its attempt still holds it: the undo of a restore that
+// is not published. A claim that cannot be removed is logged; it goes
+// with its pod.
+func (a *Agent) releaseClaimsOf(ctx context.Context, regs []pendingRegistration) {
+	done := map[string]bool{}
+	for _, r := range regs {
+		for _, id := range r.claims {
+			if k := string(r.pod.UID) + "/" + id; !done[k] {
+				done[k] = true
+				if err := a.releaseInstanceID(ctx, r.attempt, r.pod, id); err != nil && a.log != nil {
+					a.log.WithError(err).WithField("pod", r.pod.Namespace+"/"+r.pod.Name).Warn("Kubernetes discovery: cannot release an instance claim of a restore that was not published; it goes with its pod")
+				}
+			}
+		}
+	}
+}
+
+// releaseInstanceID removes attempt's claim of instance id for p, if
+// that attempt still holds it: a claim is the attempt's, not the pod's,
+// so one another attempt on the same pod took over (claimInstanceID) is
+// kept, as is one another pod took. It is deleted with the UID and
+// version read, so a takeover between the read and the delete keeps it.
+func (a *Agent) releaseInstanceID(ctx context.Context, attempt string, p *corev1.Pod, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, registrationAttemptTimeout)
+	defer cancel()
+	api := a.kubeClient.CoreV1().ConfigMaps(p.Namespace)
+	cur, err := api.Get(ctx, instanceClaimPrefix+id, metav1.GetOptions{})
+	// A lost claim reply can be followed by a failed read, even
+	// NotFound. Confirm it once within the original timeout.
+	if err != nil && ctx.Err() == nil {
+		cur, err = api.Get(ctx, instanceClaimPrefix+id, metav1.GetOptions{})
+	}
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("release instance %s: %w", id, err)
+	}
+	if !claimHeldBy(cur, p, attempt) {
+		return nil
+	}
+	if claimReleaseReadHook != nil {
+		claimReleaseReadHook()
+	}
+	uid, rv := cur.UID, cur.ResourceVersion
+	err = api.Delete(ctx, cur.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}})
+	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+		return fmt.Errorf("release instance %s: %w", id, err)
 	}
 	return nil
 }
@@ -296,6 +630,19 @@ func (a *Agent) registrationsFree(ctx context.Context, p *corev1.Pod, regs rankR
 // registrationRetry.total, every attempt included; the removal has its own
 // (deleteRegistrationsOf).
 func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRegistration) error {
+	return a.writeRestoredRegistrationsWhile(ctx, regs, nil)
+}
+
+// writeRestoredRegistrationsWhile is writeRestoredRegistrations with
+// still, when set, checked right before each attempt of each
+// registration's write, retries included: once it fails, nothing more is
+// written or retried; its error is returned, and nothing is removed (as
+// below). With still
+// set, a failure never removes registrations: they may be another
+// driver's, of a completed, serving restore (a namespace restore's
+// Complete). Undoing them is the namespace restore's rollback: its
+// session ends cold first, then its pods, which own them, are deleted.
+func (a *Agent) writeRestoredRegistrationsWhile(ctx context.Context, regs []pendingRegistration, still func() error) error {
 	if len(regs) == 0 {
 		return nil
 	}
@@ -303,12 +650,24 @@ func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRe
 	defer ocancel()
 	var last error
 	for _, r := range regs {
+		var lost error
 		err := retryUntil(octx, registrationRetry.first, registrationRetry.most, registrationRetry.total, func() (bool, error) {
+			if err := a.checkHeadlessPods(octx, r.headless); err != nil {
+				return false, err
+			}
+			if still != nil {
+				if lost = still(); lost != nil {
+					return true, nil // no attempt, and no retry
+				}
+			}
 			actx, cancel := context.WithTimeout(octx, registrationAttemptTimeout)
 			defer cancel()
 			err := a.applyRegistration(actx, r.pod, r.name, r.controller, r.spec)
 			return err == nil, err
 		})
+		if lost != nil {
+			return lost
+		}
 		if err != nil {
 			last = err
 			break
@@ -316,6 +675,9 @@ func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRe
 	}
 	if last == nil {
 		return nil
+	}
+	if still != nil {
+		return fmt.Errorf("write the restored ranks' registrations: %w", last)
 	}
 	pods := make([]*corev1.Pod, 0, len(regs))
 	for _, r := range regs {
@@ -402,303 +764,8 @@ func podIPsOf(pod *corev1.Pod) []string {
 	return out
 }
 
-// movePodAddresses returns spec (JSON) with the captured pod's addresses
-// (old) replaced by the placeholder's address of the same family (new)
-// where a peer connects, and only there: the host of a URL, or the host
-// of a transport (endpointHost). A path, a query string or other text
-// keeps the captured text, even where it names the old address.
-// Addresses are compared parsed and unmapped, so every form matches; an
-// IPv4-mapped IPv6 host keeps its form. It fails when the result would
-// still name a host that is not the placeholder's address
-// (foreignAddress): one of a family the placeholder has no address of,
-// one the capture did not know to move, or a name. Such a registration is
-// not written: it would route to the captured pod's address.
-func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, error) {
-	// Numbers decoded exactly: instance IDs are integers of up to 53 bits.
-	d := json.NewDecoder(bytes.NewReader(spec))
-	d.UseNumber()
-	var v map[string]any
-	if err := d.Decode(&v); err != nil {
-		return nil, fmt.Errorf("registration spec: %w", err)
-	}
-	var v4, v6 netip.Addr
-	for _, a := range parseAddrs(new) {
-		switch {
-		case a.Is4() && !v4.IsValid():
-			v4 = a
-		case a.Is6() && !v6.IsValid():
-			v6 = a
-		}
-	}
-	from := parseAddrs(old)
-	walkStrings(v, false, "", func(s string, transport, path bool) string {
-		if !transport && !path {
-			return s
-		}
-		h, ok := endpointHost(s, transport)
-		if !ok || h.kind != hostAddr || !slices.Contains(from, h.addr) {
-			return s
-		}
-		to := v6
-		if h.addr.Is4() {
-			to = v4
-		}
-		if !to.IsValid() {
-			return s // left as it is: foreignAddress refuses it
-		}
-		text := to.String()
-		if h.mapped {
-			text = netip.AddrFrom16(to.As16()).String()
-		}
-		return s[:h.start] + text + s[h.end:]
-	})
-	moved, err := json.Marshal(v)
-	if err != nil {
-		return nil, fmt.Errorf("registration spec: %w", err)
-	}
-	if other := foreignAddress(moved, new); other != "" {
-		return nil, fmt.Errorf("the registration would serve at %s, not at the placeholder's addresses %v", other, new)
-	}
-	return v, nil
-}
-
-// parseAddrs returns the addresses of ips that parse, unmapped (an
-// IPv4-mapped IPv6 address as its IPv4 address).
-func parseAddrs(ips []string) []netip.Addr {
-	var out []netip.Addr
-	for _, s := range ips {
-		if a, err := netip.ParseAddr(s); err == nil {
-			out = append(out, a.Unmap())
-		}
-	}
-	return out
-}
-
-// foreignAddress returns the host, other than an address of ips, that
-// spec names where a peer connects (endpointHost): another address, a
-// name, or a host it cannot tell, such as an IPv6 address with its port
-// and no brackets. "" when there is none.
-func foreignAddress(spec json.RawMessage, ips []string) string {
-	var v any
-	if err := json.Unmarshal(spec, &v); err != nil {
-		return "unparseable spec"
-	}
-	own := parseAddrs(ips)
-	other := ""
-	walkStrings(v, false, "", func(s string, transport, path bool) string {
-		if other != "" || !transport && !path {
-			return s
-		}
-		h, ok := endpointHost(s, transport)
-		switch {
-		case !ok:
-		case h.kind != hostAddr:
-			other = s
-		case !slices.Contains(own, h.addr):
-			other = s[h.start:h.end]
-		}
-		return s
-	})
-	return other
-}
-
-// hostKind is what endpointHost found where a peer connects.
-type hostKind int
-
-const (
-	hostAddr    hostKind = iota // an address
-	hostName                    // a host name, which a restore cannot move
-	hostUnclear                 // a host it cannot tell
-)
-
-// endpoint is the host endpointHost found in a string, at [start, end).
-type endpoint struct {
-	start, end int
-	kind       hostKind
-	// addr is the address, unmapped: an IPv4-mapped IPv6 address is its
-	// IPv4 address, and mapped is set.
-	addr   netip.Addr
-	mapped bool
-}
-
-// endpointHost returns the host s names where a peer connects: the host of
-// a URL (scheme://[userinfo@]host[:port]), or, for a string under a
-// "transport" key, its leading host:port before any '/' ([IPv6]:port, an
-// address with or without a port, or a host with its port). ok is false
-// when s names none: text with no port and no address, or a URL with an
-// empty host (a file). It is the one parser that decides whether a host is
-// the captured pod's address (hostAddr), a name (hostName) or a host it
-// cannot tell (hostUnclear); a host it finds is never skipped for its
-// spelling, so a caller refuses every host that is not an address of the
-// pod's (foreignAddress).
-func endpointHost(s string, transport bool) (endpoint, bool) {
-	if i := strings.Index(s, "://"); i > 0 && uriSchemeRe.MatchString(s[:i]) {
-		// The authority is read here, not by url.Parse: a URL it rejects
-		// (a bad escape in its path, say) still names its host.
-		start := i + 3
-		end := len(s)
-		if j := strings.IndexAny(s[start:], "/?#"); j >= 0 {
-			end = start + j
-		}
-		auth := s[start:end]
-		if at := strings.LastIndexByte(auth, '@'); at >= 0 {
-			start, auth = start+at+1, auth[at+1:]
-		}
-		if auth == "" {
-			return endpoint{}, false
-		}
-		if h, ok := hostIn(start, auth); ok {
-			return h, true
-		}
-		return hostNamed(start, auth), true
-	}
-	if !transport {
-		return endpoint{}, false
-	}
-	lead := s
-	if j := strings.IndexByte(s, '/'); j >= 0 {
-		lead = s[:j]
-	}
-	return hostIn(0, lead)
-}
-
-// hostIn classifies hp, a host with or without a port at offset start: an
-// address with or without its port, or any other host with its port. ok
-// is false only for text with no address and no port.
-func hostIn(start int, hp string) (endpoint, bool) {
-	if strings.HasPrefix(hp, "[") {
-		if j := strings.IndexByte(hp, ']'); j > 0 {
-			if h, ok := addrAt(start+1, hp[1:j]); ok {
-				return h, true
-			}
-		}
-		return endpoint{start: start, end: start + len(hp), kind: hostUnclear}, true
-	}
-	if h, ok := addrAt(start, hp); ok {
-		return h, true
-	}
-	if k := strings.LastIndexByte(hp, ':'); k >= 0 && isPort(hp[k+1:]) {
-		host := hp[:k]
-		if strings.Contains(host, ":") && ipv6Like(host) {
-			// An IPv6 address with its port and no brackets.
-			return endpoint{start: start, end: start + len(hp), kind: hostUnclear}, true
-		}
-		if h, ok := addrAt(start, host); ok {
-			return h, true
-		}
-		// Whatever else stands before a port is a host: a name, or one it
-		// cannot tell (empty, or not a DNS name). Neither is the pod's
-		// address.
-		return hostNamed(start, host), true
-	}
-	if strings.Contains(hp, "::") && ipv6Like(hp) {
-		return endpoint{start: start, end: start + len(hp), kind: hostUnclear}, true
-	}
-	return endpoint{}, false
-}
-
-// hostNamed is host, at offset start, that is not an address: a name when
-// it is a DNS name (dnsName), else a host it cannot tell.
-func hostNamed(start int, host string) endpoint {
-	kind := hostUnclear
-	if dnsName(host) {
-		kind = hostName
-	}
-	return endpoint{start: start, end: start + len(host), kind: kind}
-}
-
-// dnsName reports whether s is a DNS name as a resolver takes it: labels
-// of 1 to 63 letters, digits and hyphens, of either case, neither starting
-// nor ending with a hyphen, a label may start with a digit (RFC 1123), and
-// a single trailing dot. It does not tell a name from an address:
-// callers try the address first.
-func dnsName(s string) bool {
-	s = strings.TrimSuffix(s, ".")
-	if s == "" || len(s) > 253 {
-		return false
-	}
-	for _, l := range strings.Split(s, ".") {
-		if len(l) == 0 || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
-			return false
-		}
-		for i := 0; i < len(l); i++ {
-			c := l[i]
-			if c != '-' && !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// ipv6Like reports whether s is made of what an IPv6 address is: hex
-// digits, colons and dots.
-func ipv6Like(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c != ':' && c != '.' && !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F') {
-			return false
-		}
-	}
-	return true
-}
-
-// addrAt is the address h at offset start, when h is one.
-func addrAt(start int, h string) (endpoint, bool) {
-	a, err := netip.ParseAddr(h)
-	if err != nil {
-		return endpoint{}, false
-	}
-	return endpoint{start: start, end: start + len(h), kind: hostAddr, addr: a.Unmap(), mapped: a.Is4In6()}, true
-}
-
-func isPort(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-// uriSchemeRe matches a URI scheme (RFC 3986).
-var uriSchemeRe = regexp.MustCompile(`^[A-Za-z][-+.A-Za-z0-9]*$`)
-
-// walkStrings replaces, in place, every string of v with f's result; f
-// learns whether the string is under a "transport" key, and whether its
-// key is "path" (a model card file, which a frontend fetches). Other
-// strings, such as names, are not where a peer connects.
-func walkStrings(v any, in bool, key string, f func(s string, transport, path bool) string) any {
-	switch t := v.(type) {
-	case map[string]any:
-		for k, e := range t {
-			t[k] = walkStrings(e, in || k == "transport", k, f)
-		}
-		return t
-	case []any:
-		for i, e := range t {
-			t[i] = walkStrings(e, in, key, f)
-		}
-		return t
-	case string:
-		return f(t, in, key == "path")
-	case json.Number:
-		// As an unstructured object holds numbers.
-		if i, err := t.Int64(); err == nil {
-			return i
-		}
-		f, _ := t.Float64()
-		return f
-	default:
-		return v
-	}
-}
-
 // writeGroupRegistrations is writeRegistrations for group record key.
-func (c *criuAutoRestorer) writeGroupRegistrations(ctx context.Context, key string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
+func (c *criuAutoRestorer) writeGroupRegistrations(ctx context.Context, attempt, key string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
 	needed := false
 	for _, p := range ranks {
 		needed = needed || kubeDiscoveryRank(p)
@@ -710,7 +777,7 @@ func (c *criuAutoRestorer) writeGroupRegistrations(ctx context.Context, key stri
 		}
 		return nil, fmt.Errorf("group record: %w", err)
 	}
-	return c.a.writeRegistrations(ctx, cm.Data, ranks)
+	return c.a.writeRegistrations(ctx, attempt, cm.Data, ranks)
 }
 
 // instanceIDsFree fails when another live pod of p's namespace answers
@@ -725,8 +792,26 @@ func (c *criuAutoRestorer) writeGroupRegistrations(ctx context.Context, key stri
 // the ID itself (the captured pod, before its capture stopped it). A pod
 // gone or terminating holds nothing: the captured pod is deleted as its
 // replacement is admitted, and its objects outlive it until the garbage
-// collector removes them.
-func (a *Agent) instanceIDsFree(ctx context.Context, p *corev1.Pod, regs rankRegistrations) error {
+// collector removes them. Return every attempted ID for undo. A
+// failed create or takeover may have landed before its reply was lost.
+// releaseInstanceID checks both the owning pod and the attempt.
+func (a *Agent) instanceIDsFree(ctx context.Context, attempt string, p *corev1.Pod, regs rankRegistrations) ([]string, error) {
+	ids, err := rankInstanceIDs(regs)
+	if err != nil {
+		return nil, err
+	}
+	var claimed []string
+	for _, id := range ids {
+		claimed = append(claimed, id)
+		if err := a.claimInstanceID(ctx, attempt, p, id); err != nil {
+			return claimed, err
+		}
+	}
+	return claimed, a.instanceIDsUnregistered(ctx, p, ids)
+}
+
+// rankInstanceIDs is the instance IDs regs answers to, sorted, each once.
+func rankInstanceIDs(regs rankRegistrations) ([]string, error) {
 	mine := map[string]bool{}
 	var ids []string
 	for _, o := range regs.Objects {
@@ -738,13 +823,41 @@ func (a *Agent) instanceIDsFree(ctx context.Context, p *corev1.Pod, regs rankReg
 		}
 	}
 	if len(ids) == 0 {
-		return fmt.Errorf("the captured registration names no instance ID")
+		return nil, fmt.Errorf("the captured registration names no instance ID")
 	}
 	sort.Strings(ids)
+	return ids, nil
+}
+
+// instanceIDUnclaimed fails when another live pod holds the claim of
+// instance id in p's namespace (claimInstanceID); it changes nothing.
+func (a *Agent) instanceIDUnclaimed(ctx context.Context, p *corev1.Pod, id string) error {
+	if a.kubeClient == nil {
+		return fmt.Errorf("no Kubernetes client")
+	}
+	cur, err := a.kubeClient.CoreV1().ConfigMaps(p.Namespace).Get(ctx, instanceClaimPrefix+id, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the claim of instance %s: %w", id, err)
+	}
+	live, err := a.ownerLive(ctx, p, p.Namespace, cur.OwnerReferences)
+	if err != nil {
+		return err
+	}
+	if live {
+		return fmt.Errorf("instance %s of the capture is held by pod %s (another replica restored from the same capture)", id, cur.Data["pod"])
+	}
+	return nil
+}
+
+// instanceIDsUnregistered fails when a registration of a live pod other
+// than p answers to one of ids.
+func (a *Agent) instanceIDsUnregistered(ctx context.Context, p *corev1.Pod, ids []string) error {
+	mine := map[string]bool{}
 	for _, id := range ids {
-		if err := a.claimInstanceID(ctx, p, id); err != nil {
-			return err
-		}
+		mine[id] = true
 	}
 	list, err := a.dynClient.Resource(dynamoWorkerMetadata).Namespace(p.Namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -781,11 +894,30 @@ func (a *Agent) instanceIDsFree(ctx context.Context, p *corev1.Pod, regs rankReg
 // in a namespace for the pod that owns it.
 const instanceClaimPrefix = "nvsnap-dynamo-instance-"
 
-// claimInstanceID makes p the holder of instance ID id in its namespace:
-// a ConfigMap of that name, owned by p, so it goes when p goes. Creating
-// it is atomic; one a pod gone or terminating holds is taken over with a
-// compare-and-swap update. Held by another live pod, it fails.
-func (a *Agent) claimInstanceID(ctx context.Context, p *corev1.Pod, id string) error {
+// instanceClaimAttempt is the claim's data key naming the restore attempt
+// that holds it (claimInstanceID).
+const instanceClaimAttempt = "attempt"
+
+// claimReleaseReadHook, when set (tests), runs in releaseInstanceID between the
+// read of a claim and its delete.
+var claimReleaseReadHook func()
+
+// claimHeldBy reports whether cm is p's claim for attempt: owned by p and
+// naming attempt.
+func claimHeldBy(cm *corev1.ConfigMap, p *corev1.Pod, attempt string) bool {
+	return cm.Data[instanceClaimAttempt] == attempt &&
+		slices.ContainsFunc(cm.OwnerReferences, func(r metav1.OwnerReference) bool { return r.UID == p.UID })
+}
+
+// claimInstanceID makes attempt, restoring p, the holder of instance ID
+// id in p's namespace: a ConfigMap of that name, owned by p, so it goes
+// when p goes, naming attempt. Creating it is atomic. A claim is the
+// attempt's, not the pod's: one an earlier attempt on p holds is taken
+// over, so that attempt's undo (releaseInstanceID) leaves it; one this
+// attempt holds is kept. One a pod gone or terminating holds is taken
+// over too. A takeover is a compare-and-swap update: one that loses a
+// race fails. Held by another live pod, it fails.
+func (a *Agent) claimInstanceID(ctx context.Context, attempt string, p *corev1.Pod, id string) error {
 	if a.kubeClient == nil {
 		return fmt.Errorf("no Kubernetes client")
 	}
@@ -795,7 +927,7 @@ func (a *Agent) claimInstanceID(ctx context.Context, p *corev1.Pod, id string) e
 		Name: name, Namespace: p.Namespace,
 		Labels:          map[string]string{"app.kubernetes.io/managed-by": "nvsnap"},
 		OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: p.Name, UID: p.UID, BlockOwnerDeletion: &no}},
-	}, Data: map[string]string{"pod": p.Name}}
+	}, Data: map[string]string{"pod": p.Name, instanceClaimAttempt: attempt}}
 	api := a.kubeClient.CoreV1().ConfigMaps(p.Namespace)
 	_, err := api.Create(ctx, cm, metav1.CreateOptions{})
 	if err == nil {
@@ -808,21 +940,24 @@ func (a *Agent) claimInstanceID(ctx context.Context, p *corev1.Pod, id string) e
 	if err != nil {
 		return fmt.Errorf("claim instance %s: %w", id, err)
 	}
-	for _, r := range cur.OwnerReferences {
-		if r.UID == p.UID {
-			return nil // this pod's, from an earlier attempt
+	if claimHeldBy(cur, p, attempt) {
+		return nil // this attempt's already
+	}
+	from := "from a pod that is gone"
+	if slices.ContainsFunc(cur.OwnerReferences, func(r metav1.OwnerReference) bool { return r.UID == p.UID }) {
+		from = "from an earlier attempt on its pod"
+	} else {
+		live, err := a.ownerLive(ctx, p, p.Namespace, cur.OwnerReferences)
+		if err != nil {
+			return err
 		}
-	}
-	live, err := a.ownerLive(ctx, p, p.Namespace, cur.OwnerReferences)
-	if err != nil {
-		return err
-	}
-	if live {
-		return fmt.Errorf("instance %s of the capture is held by pod %s (another replica restored from the same capture)", id, cur.Data["pod"])
+		if live {
+			return fmt.Errorf("instance %s of the capture is held by pod %s (another replica restored from the same capture)", id, cur.Data["pod"])
+		}
 	}
 	cm.ResourceVersion = cur.ResourceVersion
 	if _, err := api.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
-		return fmt.Errorf("claim instance %s from a pod that is gone: %w", id, err)
+		return fmt.Errorf("claim instance %s %s: %w", id, from, err)
 	}
 	return nil
 }
@@ -867,6 +1002,14 @@ func (a *Agent) deleteRegistrations(ctx context.Context, ns string, uid types.UI
 // work that called it was cancelled, and does not hold the disposal for
 // longer however many pods it is for.
 func (a *Agent) deleteRegistrationsOf(ctx context.Context, pods []*corev1.Pod) error {
+	return a.deleteOwnedRegistrations(ctx, pods, false)
+}
+
+// A claim sweep has to remove routes before deleting the rank. Its
+// claim can change or the pod can start cold while the list is being
+// fetched. Check the claim after the list and bind the deletion to
+// the listed version so a new route is never withdrawn in its place.
+func (a *Agent) deleteOwnedRegistrations(ctx context.Context, pods []*corev1.Pod, checkClaims bool) error {
 	if a.dynClient == nil || len(pods) == 0 {
 		return nil
 	}
@@ -887,6 +1030,14 @@ func (a *Agent) deleteRegistrationsOf(ctx context.Context, pods []*corev1.Pod) e
 	for _, ns := range namespaces {
 		api := a.dynClient.Resource(dynamoWorkerMetadata).Namespace(ns)
 		list, err := api.List(ctx, metav1.ListOptions{})
+		if checkClaims && apierrors.IsNotFound(err) {
+			// The registration API can disappear after the claim.
+			// Confirm absence before proceeding without a route.
+			list, err = api.List(ctx, metav1.ListOptions{})
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+		}
 		if err != nil {
 			first = cmp.Or(first, err)
 			continue
@@ -909,7 +1060,22 @@ func (a *Agent) deleteRegistrationsOf(ctx context.Context, pods []*corev1.Pod) e
 			// Bound to the object listed: one of the same name a later
 			// restore wrote is not removed (Conflict).
 			oid := o.obj.GetUID()
-			if err := api.Delete(ctx, o.obj.GetName(), metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &oid}}); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+			pre := &metav1.Preconditions{UID: &oid}
+			if checkClaims {
+				p := pods[o.place]
+				live, err := a.kubeClient.CoreV1().Pods(ns).Get(ctx, p.Name, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				if live.UID != p.UID || coldStarted(live) || live.Annotations[restoreClaimAnnotation] != p.Annotations[restoreClaimAnnotation] {
+					return fmt.Errorf("pod %s/%s no longer holds the restoring claim", ns, p.Name)
+				}
+				if rv := o.obj.GetResourceVersion(); rv != "" {
+					pre.ResourceVersion = &rv
+				}
+			}
+			err := api.Delete(ctx, o.obj.GetName(), metav1.DeleteOptions{Preconditions: pre})
+			if err != nil && !apierrors.IsNotFound(err) && (checkClaims || !apierrors.IsConflict(err)) {
 				first = cmp.Or(first, err)
 				if ctx.Err() != nil {
 					return first
@@ -991,4 +1157,11 @@ func (a *Agent) coldInPlaceAllowed(ctx context.Context, ns string, uid types.UID
 		return false
 	}
 	return true
+}
+
+// sameMember reports whether a and b are one captured pod: the same
+// addresses and names.
+func sameMember(a, b podIdentity) bool {
+	set := func(ips []string) []string { return slices.Compact(slices.Sorted(slices.Values(ips))) }
+	return slices.Equal(set(a.IPs), set(b.IPs)) && a.Name == b.Name && a.Hostname == b.Hostname && a.Subdomain == b.Subdomain && a.Namespace == b.Namespace
 }

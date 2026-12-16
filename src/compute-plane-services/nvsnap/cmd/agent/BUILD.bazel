@@ -13,6 +13,7 @@ go_library(
     deps = [
         "//src/compute-plane-services/nvsnap/internal/agent",
         "//src/compute-plane-services/nvsnap/internal/checkpointstore",
+        "//src/compute-plane-services/nvsnap/internal/nscapture",
         "//src/compute-plane-services/nvsnap/internal/redact",
         "//src/compute-plane-services/nvsnap/internal/treecopy",
         "@com_github_sirupsen_logrus//:logrus",

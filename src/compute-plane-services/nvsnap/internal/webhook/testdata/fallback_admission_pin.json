@@ -1,0 +1,4051 @@
+{
+ "cachedir/driver+capture": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://9c72113ba6e4caea"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-uri",
+   "value": "cache://9c72113ba6e4caea"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-ordinal",
+   "value": "0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-group-size",
+   "value": "1"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes",
+   "value": []
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts",
+   "value": []
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env",
+   "value": []
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "emptyDir": {}
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TORCHINDUCTOR_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/torchinductor"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TRITON_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/.triton/cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_CACHE_ROOT",
+    "value": "/opt/nvsnap/cache/.cache/vllm"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_ENABLE_STARTUP_PLAN",
+    "value": "1"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "CUDA_CACHE_PATH",
+    "value": "/opt/nvsnap/cache/.nv/ComputeCache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "NIM_CACHE_PATH",
+    "value": "/opt/nvsnap/model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "HF_HOME",
+    "value": "/opt/nvsnap/model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/cache",
+    "subPath": "cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/model",
+    "subPath": "model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1capture-method",
+   "value": "cachedir"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-reason",
+   "value": "driver"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-capture",
+   "value": "cachedir-k-0"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-fallback-capture",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-checkpoints/cachedir-k-0",
+     "type": "DirectoryOrCreate"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-fallback-ready",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-checkpoints/.cachedir-ready/cachedir-k-0",
+     "type": "DirectoryOrCreate"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers",
+   "value": []
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers/-",
+   "value": {
+    "name": "nvsnap-seed-fallback",
+    "image": "vllm/vllm-openai:v0.11.0",
+    "command": [
+     "/nvsnap-helper/nvsnap-helper",
+     "seed",
+     "--from",
+     "/nvsnap-fallback-capture/tree",
+     "--to",
+     "/opt/nvsnap",
+     "--label",
+     "fallback cache cachedir-k-0",
+     "--index",
+     ".nvsnap-seeded",
+     "--marker",
+     "/nvsnap-fallback-ready/ready",
+     "--deadline",
+     "900",
+     "--links",
+     "/nvsnap-fallback-capture/nvsnap-cachedir.json",
+     "--generation",
+     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    ],
+    "resources": {
+     "limits": {
+      "cpu": "1"
+     },
+     "requests": {
+      "cpu": "50m",
+      "memory": "64Mi"
+     }
+    },
+    "volumeMounts": [
+     {
+      "name": "nvsnap-fallback-capture",
+      "readOnly": true,
+      "mountPath": "/nvsnap-fallback-capture"
+     },
+     {
+      "name": "nvsnap-cachedir",
+      "mountPath": "/opt/nvsnap"
+     },
+     {
+      "name": "nvsnap-helper",
+      "readOnly": true,
+      "mountPath": "/nvsnap-helper"
+     },
+     {
+      "name": "nvsnap-fallback-ready",
+      "readOnly": true,
+      "mountPath": "/nvsnap-fallback-ready"
+     }
+    ],
+    "securityContext": {
+     "capabilities": {
+      "add": [
+       "CHOWN",
+       "FOWNER",
+       "DAC_OVERRIDE",
+       "DAC_READ_SEARCH"
+      ],
+      "drop": [
+       "ALL"
+      ]
+     },
+     "runAsUser": 0,
+     "allowPrivilegeEscalation": false
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-helper",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+     "type": "Directory"
+    }
+   }
+  }
+ ],
+ "cachedir/failed": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://9c72113ba6e4caea"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes",
+   "value": [
+    {
+     "name": "nvsnap-gpushare-store",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-checkpoints/gpushare-pods",
+      "type": "DirectoryOrCreate"
+     }
+    },
+    {
+     "name": "nvsnap-gpushare-lib",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "emptyDir": {}
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts",
+   "value": [
+    {
+     "name": "nvsnap-gpushare-store",
+     "mountPath": "/nvsnap-gpushare",
+     "subPathExpr": "$(NVSNAP_POD_UID)"
+    },
+    {
+     "name": "nvsnap-gpushare-lib",
+     "readOnly": true,
+     "mountPath": "/nvsnap"
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "readOnly": true,
+     "mountPath": "/criu-bundle"
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "mountPath": "/nvsnap-restore-work"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env",
+   "value": [
+    {
+     "name": "NVSNAP_POD_UID",
+     "valueFrom": {
+      "fieldRef": {
+       "fieldPath": "metadata.uid"
+      }
+     }
+    },
+    {
+     "name": "LD_PRELOAD",
+     "value": "/nvsnap/libnvsnap_gpushare.so"
+    },
+    {
+     "name": "NVSNAP_IBV_LIB",
+     "value": "/nvsnap/libnvsnap_ibv.so"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-uri",
+   "value": "cache://9c72113ba6e4caea"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-ordinal",
+   "value": "0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-group-size",
+   "value": "1"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "emptyDir": {}
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TORCHINDUCTOR_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/torchinductor"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TRITON_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/.triton/cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_CACHE_ROOT",
+    "value": "/opt/nvsnap/cache/.cache/vllm"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_ENABLE_STARTUP_PLAN",
+    "value": "1"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "CUDA_CACHE_PATH",
+    "value": "/opt/nvsnap/cache/.nv/ComputeCache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "NIM_CACHE_PATH",
+    "value": "/opt/nvsnap/model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "HF_HOME",
+    "value": "/opt/nvsnap/model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/cache",
+    "subPath": "cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/model",
+    "subPath": "model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1capture-method",
+   "value": "cachedir"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-reason",
+   "value": "failed"
+  }
+ ],
+ "cachedir/gpushare-failed": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://9c72113ba6e4caea"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-uri",
+   "value": "cache://9c72113ba6e4caea"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-ordinal",
+   "value": "0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-group-size",
+   "value": "1"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes",
+   "value": []
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts",
+   "value": []
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env",
+   "value": []
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "emptyDir": {}
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TORCHINDUCTOR_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/torchinductor"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TRITON_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/.triton/cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_CACHE_ROOT",
+    "value": "/opt/nvsnap/cache/.cache/vllm"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_ENABLE_STARTUP_PLAN",
+    "value": "1"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "CUDA_CACHE_PATH",
+    "value": "/opt/nvsnap/cache/.nv/ComputeCache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "NIM_CACHE_PATH",
+    "value": "/opt/nvsnap/model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "HF_HOME",
+    "value": "/opt/nvsnap/model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/cache",
+    "subPath": "cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/model",
+    "subPath": "model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1capture-method",
+   "value": "cachedir"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-reason",
+   "value": "gpushare-failed"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-capture",
+   "value": "cachedir-k-0"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-fallback-capture",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-checkpoints/cachedir-k-0",
+     "type": "DirectoryOrCreate"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-fallback-ready",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-checkpoints/.cachedir-ready/cachedir-k-0",
+     "type": "DirectoryOrCreate"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers",
+   "value": []
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers/-",
+   "value": {
+    "name": "nvsnap-seed-fallback",
+    "image": "vllm/vllm-openai:v0.11.0",
+    "command": [
+     "/nvsnap-helper/nvsnap-helper",
+     "seed",
+     "--from",
+     "/nvsnap-fallback-capture/tree",
+     "--to",
+     "/opt/nvsnap",
+     "--label",
+     "fallback cache cachedir-k-0",
+     "--index",
+     ".nvsnap-seeded",
+     "--marker",
+     "/nvsnap-fallback-ready/ready",
+     "--deadline",
+     "900",
+     "--links",
+     "/nvsnap-fallback-capture/nvsnap-cachedir.json",
+     "--generation",
+     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    ],
+    "resources": {
+     "limits": {
+      "cpu": "1"
+     },
+     "requests": {
+      "cpu": "50m",
+      "memory": "64Mi"
+     }
+    },
+    "volumeMounts": [
+     {
+      "name": "nvsnap-fallback-capture",
+      "readOnly": true,
+      "mountPath": "/nvsnap-fallback-capture"
+     },
+     {
+      "name": "nvsnap-cachedir",
+      "mountPath": "/opt/nvsnap"
+     },
+     {
+      "name": "nvsnap-helper",
+      "readOnly": true,
+      "mountPath": "/nvsnap-helper"
+     },
+     {
+      "name": "nvsnap-fallback-ready",
+      "readOnly": true,
+      "mountPath": "/nvsnap-fallback-ready"
+     }
+    ],
+    "securityContext": {
+     "capabilities": {
+      "add": [
+       "CHOWN",
+       "FOWNER",
+       "DAC_OVERRIDE",
+       "DAC_READ_SEARCH"
+      ],
+      "drop": [
+       "ALL"
+      ]
+     },
+     "runAsUser": 0,
+     "allowPrivilegeEscalation": false
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-helper",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+     "type": "Directory"
+    }
+   }
+  }
+ ],
+ "cachedir/none": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://9c72113ba6e4caea"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes",
+   "value": [
+    {
+     "name": "nvsnap-gpushare-store",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-checkpoints/gpushare-pods",
+      "type": "DirectoryOrCreate"
+     }
+    },
+    {
+     "name": "nvsnap-gpushare-lib",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "emptyDir": {}
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts",
+   "value": [
+    {
+     "name": "nvsnap-gpushare-store",
+     "mountPath": "/nvsnap-gpushare",
+     "subPathExpr": "$(NVSNAP_POD_UID)"
+    },
+    {
+     "name": "nvsnap-gpushare-lib",
+     "readOnly": true,
+     "mountPath": "/nvsnap"
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "readOnly": true,
+     "mountPath": "/criu-bundle"
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "mountPath": "/nvsnap-restore-work"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env",
+   "value": [
+    {
+     "name": "NVSNAP_POD_UID",
+     "valueFrom": {
+      "fieldRef": {
+       "fieldPath": "metadata.uid"
+      }
+     }
+    },
+    {
+     "name": "LD_PRELOAD",
+     "value": "/nvsnap/libnvsnap_gpushare.so"
+    },
+    {
+     "name": "NVSNAP_IBV_LIB",
+     "value": "/nvsnap/libnvsnap_ibv.so"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-uri",
+   "value": "cache://9c72113ba6e4caea"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-ordinal",
+   "value": "0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-group-size",
+   "value": "1"
+  }
+ ],
+ "cachedir/restore-failed+capture": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://9c72113ba6e4caea"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes",
+   "value": [
+    {
+     "name": "nvsnap-gpushare-store",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-checkpoints/gpushare-pods",
+      "type": "DirectoryOrCreate"
+     }
+    },
+    {
+     "name": "nvsnap-gpushare-lib",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "emptyDir": {}
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts",
+   "value": [
+    {
+     "name": "nvsnap-gpushare-store",
+     "mountPath": "/nvsnap-gpushare",
+     "subPathExpr": "$(NVSNAP_POD_UID)"
+    },
+    {
+     "name": "nvsnap-gpushare-lib",
+     "readOnly": true,
+     "mountPath": "/nvsnap"
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "readOnly": true,
+     "mountPath": "/criu-bundle"
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "mountPath": "/nvsnap-restore-work"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env",
+   "value": [
+    {
+     "name": "NVSNAP_POD_UID",
+     "valueFrom": {
+      "fieldRef": {
+       "fieldPath": "metadata.uid"
+      }
+     }
+    },
+    {
+     "name": "LD_PRELOAD",
+     "value": "/nvsnap/libnvsnap_gpushare.so"
+    },
+    {
+     "name": "NVSNAP_IBV_LIB",
+     "value": "/nvsnap/libnvsnap_ibv.so"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-uri",
+   "value": "cache://9c72113ba6e4caea"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-ordinal",
+   "value": "0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-group-size",
+   "value": "1"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "emptyDir": {}
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TORCHINDUCTOR_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/torchinductor"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TRITON_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/.triton/cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_CACHE_ROOT",
+    "value": "/opt/nvsnap/cache/.cache/vllm"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_ENABLE_STARTUP_PLAN",
+    "value": "1"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "CUDA_CACHE_PATH",
+    "value": "/opt/nvsnap/cache/.nv/ComputeCache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "NIM_CACHE_PATH",
+    "value": "/opt/nvsnap/model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "HF_HOME",
+    "value": "/opt/nvsnap/model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/cache",
+    "subPath": "cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/model",
+    "subPath": "model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1capture-method",
+   "value": "cachedir"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-reason",
+   "value": "restore-failed"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-capture",
+   "value": "cachedir-k-0"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-fallback-capture",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-checkpoints/cachedir-k-0",
+     "type": "DirectoryOrCreate"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-fallback-ready",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-checkpoints/.cachedir-ready/cachedir-k-0",
+     "type": "DirectoryOrCreate"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers",
+   "value": []
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers/-",
+   "value": {
+    "name": "nvsnap-seed-fallback",
+    "image": "vllm/vllm-openai:v0.11.0",
+    "command": [
+     "/nvsnap-helper/nvsnap-helper",
+     "seed",
+     "--from",
+     "/nvsnap-fallback-capture/tree",
+     "--to",
+     "/opt/nvsnap",
+     "--label",
+     "fallback cache cachedir-k-0",
+     "--index",
+     ".nvsnap-seeded",
+     "--marker",
+     "/nvsnap-fallback-ready/ready",
+     "--deadline",
+     "900",
+     "--links",
+     "/nvsnap-fallback-capture/nvsnap-cachedir.json",
+     "--generation",
+     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    ],
+    "resources": {
+     "limits": {
+      "cpu": "1"
+     },
+     "requests": {
+      "cpu": "50m",
+      "memory": "64Mi"
+     }
+    },
+    "volumeMounts": [
+     {
+      "name": "nvsnap-fallback-capture",
+      "readOnly": true,
+      "mountPath": "/nvsnap-fallback-capture"
+     },
+     {
+      "name": "nvsnap-cachedir",
+      "mountPath": "/opt/nvsnap"
+     },
+     {
+      "name": "nvsnap-helper",
+      "readOnly": true,
+      "mountPath": "/nvsnap-helper"
+     },
+     {
+      "name": "nvsnap-fallback-ready",
+      "readOnly": true,
+      "mountPath": "/nvsnap-fallback-ready"
+     }
+    ],
+    "securityContext": {
+     "capabilities": {
+      "add": [
+       "CHOWN",
+       "FOWNER",
+       "DAC_OVERRIDE",
+       "DAC_READ_SEARCH"
+      ],
+      "drop": [
+       "ALL"
+      ]
+     },
+     "runAsUser": 0,
+     "allowPrivilegeEscalation": false
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-helper",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+     "type": "Directory"
+    }
+   }
+  }
+ ],
+ "cachedir/sidecar-first/failed+capture": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://6c7425b2838aa4be"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc proxy/args=74234e98afe7 proxy/command=74234e98afe7 proxy/image=573d80411b87 proxy/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes",
+   "value": [
+    {
+     "name": "nvsnap-gpushare-store",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-checkpoints/gpushare-pods",
+      "type": "DirectoryOrCreate"
+     }
+    },
+    {
+     "name": "nvsnap-gpushare-lib",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "emptyDir": {}
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/1/volumeMounts",
+   "value": [
+    {
+     "name": "nvsnap-gpushare-store",
+     "mountPath": "/nvsnap-gpushare",
+     "subPathExpr": "$(NVSNAP_POD_UID)"
+    },
+    {
+     "name": "nvsnap-gpushare-lib",
+     "readOnly": true,
+     "mountPath": "/nvsnap"
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "readOnly": true,
+     "mountPath": "/criu-bundle"
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "mountPath": "/nvsnap-restore-work"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/1/env",
+   "value": [
+    {
+     "name": "NVSNAP_POD_UID",
+     "valueFrom": {
+      "fieldRef": {
+       "fieldPath": "metadata.uid"
+      }
+     }
+    },
+    {
+     "name": "LD_PRELOAD",
+     "value": "/nvsnap/libnvsnap_gpushare.so"
+    },
+    {
+     "name": "NVSNAP_IBV_LIB",
+     "value": "/nvsnap/libnvsnap_ibv.so"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-uri",
+   "value": "cache://6c7425b2838aa4be"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-ordinal",
+   "value": "0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-group-size",
+   "value": "1"
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts",
+   "value": []
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env",
+   "value": []
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "emptyDir": {}
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TORCHINDUCTOR_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/torchinductor"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TRITON_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/.triton/cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_CACHE_ROOT",
+    "value": "/opt/nvsnap/cache/.cache/vllm"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_ENABLE_STARTUP_PLAN",
+    "value": "1"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "CUDA_CACHE_PATH",
+    "value": "/opt/nvsnap/cache/.nv/ComputeCache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "NIM_CACHE_PATH",
+    "value": "/opt/nvsnap/model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "HF_HOME",
+    "value": "/opt/nvsnap/model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/cache",
+    "subPath": "cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/model",
+    "subPath": "model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1capture-method",
+   "value": "cachedir"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-reason",
+   "value": "failed"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-capture",
+   "value": "cachedir-k-0"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-fallback-capture",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-checkpoints/cachedir-k-0",
+     "type": "DirectoryOrCreate"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-fallback-ready",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-checkpoints/.cachedir-ready/cachedir-k-0",
+     "type": "DirectoryOrCreate"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers",
+   "value": []
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers/-",
+   "value": {
+    "name": "nvsnap-seed-fallback",
+    "image": "registry.example/proxy:1",
+    "command": [
+     "/nvsnap-helper/nvsnap-helper",
+     "seed",
+     "--from",
+     "/nvsnap-fallback-capture/tree",
+     "--to",
+     "/opt/nvsnap",
+     "--label",
+     "fallback cache cachedir-k-0",
+     "--index",
+     ".nvsnap-seeded",
+     "--marker",
+     "/nvsnap-fallback-ready/ready",
+     "--deadline",
+     "900",
+     "--links",
+     "/nvsnap-fallback-capture/nvsnap-cachedir.json",
+     "--generation",
+     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    ],
+    "resources": {
+     "limits": {
+      "cpu": "1"
+     },
+     "requests": {
+      "cpu": "50m",
+      "memory": "64Mi"
+     }
+    },
+    "volumeMounts": [
+     {
+      "name": "nvsnap-fallback-capture",
+      "readOnly": true,
+      "mountPath": "/nvsnap-fallback-capture"
+     },
+     {
+      "name": "nvsnap-cachedir",
+      "mountPath": "/opt/nvsnap"
+     },
+     {
+      "name": "nvsnap-helper",
+      "readOnly": true,
+      "mountPath": "/nvsnap-helper"
+     },
+     {
+      "name": "nvsnap-fallback-ready",
+      "readOnly": true,
+      "mountPath": "/nvsnap-fallback-ready"
+     }
+    ],
+    "securityContext": {
+     "capabilities": {
+      "add": [
+       "CHOWN",
+       "FOWNER",
+       "DAC_OVERRIDE",
+       "DAC_READ_SEARCH"
+      ],
+      "drop": [
+       "ALL"
+      ]
+     },
+     "runAsUser": 0,
+     "allowPrivilegeEscalation": false
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-helper",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+     "type": "Directory"
+    }
+   }
+  }
+ ],
+ "model-volume/driver": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://74d0b1bdf4a3fad0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 kimi-k3/args=74234e98afe7 kimi-k3/command=dec9ca4a9549 kimi-k3/env/HF_HUB_OFFLINE=6b86b273ff34 kimi-k3/env/MODEL_PATH=d9428b8f9f02 kimi-k3/image=d37e00b2d9ed kimi-k3/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-uri",
+   "value": "cache://74d0b1bdf4a3fad0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-ordinal",
+   "value": "0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-group-size",
+   "value": "1"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1model-uri",
+   "value": "namespace:sr-fn/ngc://org/team/nemotron3-ultra-genrm:bf16-fixed#init-ngc:."
+  },
+  {
+   "op": "add",
+   "path": "/metadata/labels",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/labels/nvsnap.io~1model",
+   "value": "ca2c589c3eb3d6b4"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/labels/nvsnap.io~1model-role",
+   "value": "reader"
+  },
+  {
+   "op": "replace",
+   "path": "/spec/volumes/1",
+   "value": {
+    "name": "ngc-models",
+    "persistentVolumeClaim": {
+     "claimName": "nvsnap-model-ca2c589c3eb3d6b4-ro"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/1/readOnly",
+   "value": true
+  },
+  {
+   "op": "replace",
+   "path": "/spec/initContainers/0/command",
+   "value": [
+    "/nvsnap-helper/nvsnap-helper",
+    "wait",
+    "--marker",
+    "/config/models/.nvsnap-complete",
+    "--failed",
+    "/config/models/.nvsnap-failed",
+    "--deadline",
+    "3600",
+    "--",
+    "/bin/bash",
+    "-c",
+    "set -euo pipefail\nngc registry model download-version --dest \"${NGC_MODEL_MOUNT}\" \"${NGC_MODEL_NAME}\"\n"
+   ]
+  },
+  {
+   "op": "remove",
+   "path": "/spec/initContainers/0/args"
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-helper",
+    "readOnly": true,
+    "mountPath": "/nvsnap-helper"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-helper",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+     "type": "Directory"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers/-",
+   "value": {
+    "name": "nvsnap-model-prewarm",
+    "image": "nvcr.io/org/ultra:vllm",
+    "command": [
+     "/nvsnap-helper/nvsnap-helper",
+     "prewarm",
+     "--root",
+     "/config/models",
+     "--workers",
+     "6",
+     "--chunk",
+     "268435456"
+    ],
+    "resources": {
+     "limits": {
+      "cpu": "4"
+     },
+     "requests": {
+      "cpu": "500m",
+      "memory": "128Mi"
+     }
+    },
+    "volumeMounts": [
+     {
+      "name": "ngc-models",
+      "readOnly": true,
+      "mountPath": "/config/models"
+     },
+     {
+      "name": "nvsnap-helper",
+      "readOnly": true,
+      "mountPath": "/nvsnap-helper"
+     }
+    ],
+    "securityContext": {
+     "capabilities": {
+      "drop": [
+       "ALL",
+       "NET_RAW"
+      ]
+     },
+     "allowPrivilegeEscalation": false
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TORCHINDUCTOR_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/torchinductor"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TRITON_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/.triton/cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_CACHE_ROOT",
+    "value": "/opt/nvsnap/cache/.cache/vllm"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_ENABLE_STARTUP_PLAN",
+    "value": "1"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "CUDA_CACHE_PATH",
+    "value": "/opt/nvsnap/cache/.nv/ComputeCache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "emptyDir": {}
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/cache",
+    "subPath": "cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/model",
+    "subPath": "model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1capture-method",
+   "value": "cachedir"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-reason",
+   "value": "driver"
+  }
+ ],
+ "model-volume/failed": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://74d0b1bdf4a3fad0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 kimi-k3/args=74234e98afe7 kimi-k3/command=dec9ca4a9549 kimi-k3/env/HF_HUB_OFFLINE=6b86b273ff34 kimi-k3/env/MODEL_PATH=d9428b8f9f02 kimi-k3/image=d37e00b2d9ed kimi-k3/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-gpushare-store",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-checkpoints/gpushare-pods",
+     "type": "DirectoryOrCreate"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-gpushare-lib",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+     "type": "Directory"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-restore-work",
+    "emptyDir": {}
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-criu-bundle",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+     "type": "Directory"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-gpushare-store",
+    "mountPath": "/nvsnap-gpushare",
+    "subPathExpr": "$(NVSNAP_POD_UID)"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-gpushare-lib",
+    "readOnly": true,
+    "mountPath": "/nvsnap"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-criu-bundle",
+    "readOnly": true,
+    "mountPath": "/criu-bundle"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-restore-work",
+    "mountPath": "/nvsnap-restore-work"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "NVSNAP_POD_UID",
+    "valueFrom": {
+     "fieldRef": {
+      "fieldPath": "metadata.uid"
+     }
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "LD_PRELOAD",
+    "value": "/nvsnap/libnvsnap_gpushare.so"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "NVSNAP_IBV_LIB",
+    "value": "/nvsnap/libnvsnap_ibv.so"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-uri",
+   "value": "cache://74d0b1bdf4a3fad0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-ordinal",
+   "value": "0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-group-size",
+   "value": "1"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1model-uri",
+   "value": "namespace:sr-fn/ngc://org/team/nemotron3-ultra-genrm:bf16-fixed#init-ngc:."
+  },
+  {
+   "op": "add",
+   "path": "/metadata/labels",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/labels/nvsnap.io~1model",
+   "value": "ca2c589c3eb3d6b4"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/labels/nvsnap.io~1model-role",
+   "value": "reader"
+  },
+  {
+   "op": "replace",
+   "path": "/spec/volumes/1",
+   "value": {
+    "name": "ngc-models",
+    "persistentVolumeClaim": {
+     "claimName": "nvsnap-model-ca2c589c3eb3d6b4-ro"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/1/readOnly",
+   "value": true
+  },
+  {
+   "op": "replace",
+   "path": "/spec/initContainers/0/command",
+   "value": [
+    "/nvsnap-helper/nvsnap-helper",
+    "wait",
+    "--marker",
+    "/config/models/.nvsnap-complete",
+    "--failed",
+    "/config/models/.nvsnap-failed",
+    "--deadline",
+    "3600",
+    "--",
+    "/bin/bash",
+    "-c",
+    "set -euo pipefail\nngc registry model download-version --dest \"${NGC_MODEL_MOUNT}\" \"${NGC_MODEL_NAME}\"\n"
+   ]
+  },
+  {
+   "op": "remove",
+   "path": "/spec/initContainers/0/args"
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-helper",
+    "readOnly": true,
+    "mountPath": "/nvsnap-helper"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-helper",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+     "type": "Directory"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers/-",
+   "value": {
+    "name": "nvsnap-model-prewarm",
+    "image": "nvcr.io/org/ultra:vllm",
+    "command": [
+     "/nvsnap-helper/nvsnap-helper",
+     "prewarm",
+     "--root",
+     "/config/models",
+     "--workers",
+     "6",
+     "--chunk",
+     "268435456"
+    ],
+    "resources": {
+     "limits": {
+      "cpu": "4"
+     },
+     "requests": {
+      "cpu": "500m",
+      "memory": "128Mi"
+     }
+    },
+    "volumeMounts": [
+     {
+      "name": "ngc-models",
+      "readOnly": true,
+      "mountPath": "/config/models"
+     },
+     {
+      "name": "nvsnap-helper",
+      "readOnly": true,
+      "mountPath": "/nvsnap-helper"
+     }
+    ],
+    "securityContext": {
+     "capabilities": {
+      "drop": [
+       "ALL",
+       "NET_RAW"
+      ]
+     },
+     "allowPrivilegeEscalation": false
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TORCHINDUCTOR_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/torchinductor"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TRITON_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/.triton/cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_CACHE_ROOT",
+    "value": "/opt/nvsnap/cache/.cache/vllm"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_ENABLE_STARTUP_PLAN",
+    "value": "1"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "CUDA_CACHE_PATH",
+    "value": "/opt/nvsnap/cache/.nv/ComputeCache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "emptyDir": {}
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/cache",
+    "subPath": "cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/model",
+    "subPath": "model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1capture-method",
+   "value": "cachedir"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-reason",
+   "value": "failed"
+  }
+ ],
+ "model-volume/gpushare-failed+capture": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://74d0b1bdf4a3fad0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 kimi-k3/args=74234e98afe7 kimi-k3/command=dec9ca4a9549 kimi-k3/env/HF_HUB_OFFLINE=6b86b273ff34 kimi-k3/env/MODEL_PATH=d9428b8f9f02 kimi-k3/image=d37e00b2d9ed kimi-k3/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-uri",
+   "value": "cache://74d0b1bdf4a3fad0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-ordinal",
+   "value": "0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-group-size",
+   "value": "1"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1model-uri",
+   "value": "namespace:sr-fn/ngc://org/team/nemotron3-ultra-genrm:bf16-fixed#init-ngc:."
+  },
+  {
+   "op": "add",
+   "path": "/metadata/labels",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/labels/nvsnap.io~1model",
+   "value": "ca2c589c3eb3d6b4"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/labels/nvsnap.io~1model-role",
+   "value": "reader"
+  },
+  {
+   "op": "replace",
+   "path": "/spec/volumes/1",
+   "value": {
+    "name": "ngc-models",
+    "persistentVolumeClaim": {
+     "claimName": "nvsnap-model-ca2c589c3eb3d6b4-ro"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/1/readOnly",
+   "value": true
+  },
+  {
+   "op": "replace",
+   "path": "/spec/initContainers/0/command",
+   "value": [
+    "/nvsnap-helper/nvsnap-helper",
+    "wait",
+    "--marker",
+    "/config/models/.nvsnap-complete",
+    "--failed",
+    "/config/models/.nvsnap-failed",
+    "--deadline",
+    "3600",
+    "--",
+    "/bin/bash",
+    "-c",
+    "set -euo pipefail\nngc registry model download-version --dest \"${NGC_MODEL_MOUNT}\" \"${NGC_MODEL_NAME}\"\n"
+   ]
+  },
+  {
+   "op": "remove",
+   "path": "/spec/initContainers/0/args"
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-helper",
+    "readOnly": true,
+    "mountPath": "/nvsnap-helper"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-helper",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+     "type": "Directory"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers/-",
+   "value": {
+    "name": "nvsnap-model-prewarm",
+    "image": "nvcr.io/org/ultra:vllm",
+    "command": [
+     "/nvsnap-helper/nvsnap-helper",
+     "prewarm",
+     "--root",
+     "/config/models",
+     "--workers",
+     "6",
+     "--chunk",
+     "268435456"
+    ],
+    "resources": {
+     "limits": {
+      "cpu": "4"
+     },
+     "requests": {
+      "cpu": "500m",
+      "memory": "128Mi"
+     }
+    },
+    "volumeMounts": [
+     {
+      "name": "ngc-models",
+      "readOnly": true,
+      "mountPath": "/config/models"
+     },
+     {
+      "name": "nvsnap-helper",
+      "readOnly": true,
+      "mountPath": "/nvsnap-helper"
+     }
+    ],
+    "securityContext": {
+     "capabilities": {
+      "drop": [
+       "ALL",
+       "NET_RAW"
+      ]
+     },
+     "allowPrivilegeEscalation": false
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TORCHINDUCTOR_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/torchinductor"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TRITON_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/.triton/cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_CACHE_ROOT",
+    "value": "/opt/nvsnap/cache/.cache/vllm"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_ENABLE_STARTUP_PLAN",
+    "value": "1"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "CUDA_CACHE_PATH",
+    "value": "/opt/nvsnap/cache/.nv/ComputeCache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "emptyDir": {}
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/cache",
+    "subPath": "cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/model",
+    "subPath": "model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1capture-method",
+   "value": "cachedir"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-reason",
+   "value": "gpushare-failed"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-capture",
+   "value": "cachedir-k-0"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-fallback-capture",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-checkpoints/cachedir-k-0",
+     "type": "DirectoryOrCreate"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-fallback-ready",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-checkpoints/.cachedir-ready/cachedir-k-0",
+     "type": "DirectoryOrCreate"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers/-",
+   "value": {
+    "name": "nvsnap-seed-fallback",
+    "image": "nvcr.io/org/ultra:vllm",
+    "command": [
+     "/nvsnap-helper/nvsnap-helper",
+     "seed",
+     "--from",
+     "/nvsnap-fallback-capture/tree",
+     "--to",
+     "/opt/nvsnap",
+     "--label",
+     "fallback cache cachedir-k-0",
+     "--index",
+     ".nvsnap-seeded",
+     "--marker",
+     "/nvsnap-fallback-ready/ready",
+     "--deadline",
+     "900",
+     "--links",
+     "/nvsnap-fallback-capture/nvsnap-cachedir.json",
+     "--generation",
+     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    ],
+    "resources": {
+     "limits": {
+      "cpu": "1"
+     },
+     "requests": {
+      "cpu": "50m",
+      "memory": "64Mi"
+     }
+    },
+    "volumeMounts": [
+     {
+      "name": "nvsnap-fallback-capture",
+      "readOnly": true,
+      "mountPath": "/nvsnap-fallback-capture"
+     },
+     {
+      "name": "nvsnap-cachedir",
+      "mountPath": "/opt/nvsnap"
+     },
+     {
+      "name": "nvsnap-helper",
+      "readOnly": true,
+      "mountPath": "/nvsnap-helper"
+     },
+     {
+      "name": "nvsnap-fallback-ready",
+      "readOnly": true,
+      "mountPath": "/nvsnap-fallback-ready"
+     }
+    ],
+    "securityContext": {
+     "capabilities": {
+      "add": [
+       "CHOWN",
+       "FOWNER",
+       "DAC_OVERRIDE",
+       "DAC_READ_SEARCH"
+      ],
+      "drop": [
+       "ALL"
+      ]
+     },
+     "runAsUser": 0,
+     "allowPrivilegeEscalation": false
+    }
+   }
+  }
+ ],
+ "model-volume/restore-failed+capture": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://74d0b1bdf4a3fad0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 kimi-k3/args=74234e98afe7 kimi-k3/command=dec9ca4a9549 kimi-k3/env/HF_HUB_OFFLINE=6b86b273ff34 kimi-k3/env/MODEL_PATH=d9428b8f9f02 kimi-k3/image=d37e00b2d9ed kimi-k3/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-gpushare-store",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-checkpoints/gpushare-pods",
+     "type": "DirectoryOrCreate"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-gpushare-lib",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+     "type": "Directory"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-restore-work",
+    "emptyDir": {}
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-criu-bundle",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+     "type": "Directory"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-gpushare-store",
+    "mountPath": "/nvsnap-gpushare",
+    "subPathExpr": "$(NVSNAP_POD_UID)"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-gpushare-lib",
+    "readOnly": true,
+    "mountPath": "/nvsnap"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-criu-bundle",
+    "readOnly": true,
+    "mountPath": "/criu-bundle"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-restore-work",
+    "mountPath": "/nvsnap-restore-work"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "NVSNAP_POD_UID",
+    "valueFrom": {
+     "fieldRef": {
+      "fieldPath": "metadata.uid"
+     }
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "LD_PRELOAD",
+    "value": "/nvsnap/libnvsnap_gpushare.so"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "NVSNAP_IBV_LIB",
+    "value": "/nvsnap/libnvsnap_ibv.so"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-uri",
+   "value": "cache://74d0b1bdf4a3fad0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-ordinal",
+   "value": "0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-group-size",
+   "value": "1"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1model-uri",
+   "value": "namespace:sr-fn/ngc://org/team/nemotron3-ultra-genrm:bf16-fixed#init-ngc:."
+  },
+  {
+   "op": "add",
+   "path": "/metadata/labels",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/labels/nvsnap.io~1model",
+   "value": "ca2c589c3eb3d6b4"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/labels/nvsnap.io~1model-role",
+   "value": "reader"
+  },
+  {
+   "op": "replace",
+   "path": "/spec/volumes/1",
+   "value": {
+    "name": "ngc-models",
+    "persistentVolumeClaim": {
+     "claimName": "nvsnap-model-ca2c589c3eb3d6b4-ro"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/1/readOnly",
+   "value": true
+  },
+  {
+   "op": "replace",
+   "path": "/spec/initContainers/0/command",
+   "value": [
+    "/nvsnap-helper/nvsnap-helper",
+    "wait",
+    "--marker",
+    "/config/models/.nvsnap-complete",
+    "--failed",
+    "/config/models/.nvsnap-failed",
+    "--deadline",
+    "3600",
+    "--",
+    "/bin/bash",
+    "-c",
+    "set -euo pipefail\nngc registry model download-version --dest \"${NGC_MODEL_MOUNT}\" \"${NGC_MODEL_NAME}\"\n"
+   ]
+  },
+  {
+   "op": "remove",
+   "path": "/spec/initContainers/0/args"
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-helper",
+    "readOnly": true,
+    "mountPath": "/nvsnap-helper"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-helper",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+     "type": "Directory"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers/-",
+   "value": {
+    "name": "nvsnap-model-prewarm",
+    "image": "nvcr.io/org/ultra:vllm",
+    "command": [
+     "/nvsnap-helper/nvsnap-helper",
+     "prewarm",
+     "--root",
+     "/config/models",
+     "--workers",
+     "6",
+     "--chunk",
+     "268435456"
+    ],
+    "resources": {
+     "limits": {
+      "cpu": "4"
+     },
+     "requests": {
+      "cpu": "500m",
+      "memory": "128Mi"
+     }
+    },
+    "volumeMounts": [
+     {
+      "name": "ngc-models",
+      "readOnly": true,
+      "mountPath": "/config/models"
+     },
+     {
+      "name": "nvsnap-helper",
+      "readOnly": true,
+      "mountPath": "/nvsnap-helper"
+     }
+    ],
+    "securityContext": {
+     "capabilities": {
+      "drop": [
+       "ALL",
+       "NET_RAW"
+      ]
+     },
+     "allowPrivilegeEscalation": false
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TORCHINDUCTOR_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/torchinductor"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TRITON_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/.triton/cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_CACHE_ROOT",
+    "value": "/opt/nvsnap/cache/.cache/vllm"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_ENABLE_STARTUP_PLAN",
+    "value": "1"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "CUDA_CACHE_PATH",
+    "value": "/opt/nvsnap/cache/.nv/ComputeCache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "emptyDir": {}
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/cache",
+    "subPath": "cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/model",
+    "subPath": "model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1capture-method",
+   "value": "cachedir"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-reason",
+   "value": "restore-failed"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-capture",
+   "value": "cachedir-k-0"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-fallback-capture",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-checkpoints/cachedir-k-0",
+     "type": "DirectoryOrCreate"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-fallback-ready",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-checkpoints/.cachedir-ready/cachedir-k-0",
+     "type": "DirectoryOrCreate"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers/-",
+   "value": {
+    "name": "nvsnap-seed-fallback",
+    "image": "nvcr.io/org/ultra:vllm",
+    "command": [
+     "/nvsnap-helper/nvsnap-helper",
+     "seed",
+     "--from",
+     "/nvsnap-fallback-capture/tree",
+     "--to",
+     "/opt/nvsnap",
+     "--label",
+     "fallback cache cachedir-k-0",
+     "--index",
+     ".nvsnap-seeded",
+     "--marker",
+     "/nvsnap-fallback-ready/ready",
+     "--deadline",
+     "900",
+     "--links",
+     "/nvsnap-fallback-capture/nvsnap-cachedir.json",
+     "--generation",
+     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    ],
+    "resources": {
+     "limits": {
+      "cpu": "1"
+     },
+     "requests": {
+      "cpu": "50m",
+      "memory": "64Mi"
+     }
+    },
+    "volumeMounts": [
+     {
+      "name": "nvsnap-fallback-capture",
+      "readOnly": true,
+      "mountPath": "/nvsnap-fallback-capture"
+     },
+     {
+      "name": "nvsnap-cachedir",
+      "mountPath": "/opt/nvsnap"
+     },
+     {
+      "name": "nvsnap-helper",
+      "readOnly": true,
+      "mountPath": "/nvsnap-helper"
+     },
+     {
+      "name": "nvsnap-fallback-ready",
+      "readOnly": true,
+      "mountPath": "/nvsnap-fallback-ready"
+     }
+    ],
+    "securityContext": {
+     "capabilities": {
+      "add": [
+       "CHOWN",
+       "FOWNER",
+       "DAC_OVERRIDE",
+       "DAC_READ_SEARCH"
+      ],
+      "drop": [
+       "ALL"
+      ]
+     },
+     "runAsUser": 0,
+     "allowPrivilegeEscalation": false
+    }
+   }
+  }
+ ],
+ "v2-cold-no-callback/etcd-0": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://55f1f91b9478b17f"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1ns-fingerprint",
+   "value": "n1-67ec0ac0d437c643"
+  }
+ ],
+ "v2-cold-no-callback/worker-0": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://55f1f91b9478b17f"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes",
+   "value": [
+    {
+     "name": "nvsnap-gpushare-store",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-checkpoints/gpushare-pods",
+      "type": "DirectoryOrCreate"
+     }
+    },
+    {
+     "name": "nvsnap-gpushare-lib",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "emptyDir": {}
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts",
+   "value": [
+    {
+     "name": "nvsnap-gpushare-store",
+     "mountPath": "/nvsnap-gpushare",
+     "subPathExpr": "$(NVSNAP_POD_UID)"
+    },
+    {
+     "name": "nvsnap-gpushare-lib",
+     "readOnly": true,
+     "mountPath": "/nvsnap"
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "readOnly": true,
+     "mountPath": "/criu-bundle"
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "mountPath": "/nvsnap-restore-work"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env",
+   "value": [
+    {
+     "name": "NVSNAP_POD_UID",
+     "valueFrom": {
+      "fieldRef": {
+       "fieldPath": "metadata.uid"
+      }
+     }
+    },
+    {
+     "name": "LD_PRELOAD",
+     "value": "/nvsnap/libnvsnap_gpushare.so"
+    },
+    {
+     "name": "NVSNAP_IBV_LIB",
+     "value": "/nvsnap/libnvsnap_ibv.so"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1ns-fingerprint",
+   "value": "n1-9cae5ec027d9caea"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-uri",
+   "value": "cache://55f1f91b9478b17f"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-ordinal",
+   "value": "0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-group-size",
+   "value": "1"
+  }
+ ],
+ "v2-cold-no-callback/worker-1": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://55f1f91b9478b17f"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes",
+   "value": [
+    {
+     "name": "nvsnap-gpushare-store",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-checkpoints/gpushare-pods",
+      "type": "DirectoryOrCreate"
+     }
+    },
+    {
+     "name": "nvsnap-gpushare-lib",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "emptyDir": {}
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts",
+   "value": [
+    {
+     "name": "nvsnap-gpushare-store",
+     "mountPath": "/nvsnap-gpushare",
+     "subPathExpr": "$(NVSNAP_POD_UID)"
+    },
+    {
+     "name": "nvsnap-gpushare-lib",
+     "readOnly": true,
+     "mountPath": "/nvsnap"
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "readOnly": true,
+     "mountPath": "/criu-bundle"
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "mountPath": "/nvsnap-restore-work"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env",
+   "value": [
+    {
+     "name": "NVSNAP_POD_UID",
+     "valueFrom": {
+      "fieldRef": {
+       "fieldPath": "metadata.uid"
+      }
+     }
+    },
+    {
+     "name": "LD_PRELOAD",
+     "value": "/nvsnap/libnvsnap_gpushare.so"
+    },
+    {
+     "name": "NVSNAP_IBV_LIB",
+     "value": "/nvsnap/libnvsnap_ibv.so"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1ns-fingerprint",
+   "value": "n1-9cae5ec027d9caea"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-uri",
+   "value": "cache://55f1f91b9478b17f"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-ordinal",
+   "value": "1"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-group-size",
+   "value": "1"
+  }
+ ],
+ "v2-cold-v1-reason/worker-0": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://55f1f91b9478b17f"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1ns-fingerprint",
+   "value": "n1-9cae5ec027d9caea"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-uri",
+   "value": "cache://55f1f91b9478b17f"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-ordinal",
+   "value": "0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-group-size",
+   "value": "1"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes",
+   "value": []
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts",
+   "value": []
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env",
+   "value": []
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "emptyDir": {}
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TORCHINDUCTOR_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/torchinductor"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "TRITON_CACHE_DIR",
+    "value": "/opt/nvsnap/cache/.triton/cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_CACHE_ROOT",
+    "value": "/opt/nvsnap/cache/.cache/vllm"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "VLLM_ENABLE_STARTUP_PLAN",
+    "value": "1"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "CUDA_CACHE_PATH",
+    "value": "/opt/nvsnap/cache/.nv/ComputeCache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "NIM_CACHE_PATH",
+    "value": "/opt/nvsnap/model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "HF_HOME",
+    "value": "/opt/nvsnap/model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/cache",
+    "subPath": "cache"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/model",
+    "subPath": "model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1capture-method",
+   "value": "cachedir"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-reason",
+   "value": "gpushare-failed"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1fallback-capture",
+   "value": "cachedir-k-0"
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-fallback-capture",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-checkpoints/cachedir-k-0",
+     "type": "DirectoryOrCreate"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-fallback-ready",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-checkpoints/.cachedir-ready/cachedir-k-0",
+     "type": "DirectoryOrCreate"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers",
+   "value": []
+  },
+  {
+   "op": "add",
+   "path": "/spec/initContainers/-",
+   "value": {
+    "name": "nvsnap-seed-fallback",
+    "image": "registry.example/engine:1.0",
+    "command": [
+     "/nvsnap-helper/nvsnap-helper",
+     "seed",
+     "--from",
+     "/nvsnap-fallback-capture/tree",
+     "--to",
+     "/opt/nvsnap",
+     "--label",
+     "fallback cache cachedir-k-0",
+     "--index",
+     ".nvsnap-seeded",
+     "--marker",
+     "/nvsnap-fallback-ready/ready",
+     "--deadline",
+     "900",
+     "--links",
+     "/nvsnap-fallback-capture/nvsnap-cachedir.json",
+     "--generation",
+     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    ],
+    "resources": {
+     "limits": {
+      "cpu": "1"
+     },
+     "requests": {
+      "cpu": "50m",
+      "memory": "64Mi"
+     }
+    },
+    "volumeMounts": [
+     {
+      "name": "nvsnap-fallback-capture",
+      "readOnly": true,
+      "mountPath": "/nvsnap-fallback-capture"
+     },
+     {
+      "name": "nvsnap-cachedir",
+      "mountPath": "/opt/nvsnap"
+     },
+     {
+      "name": "nvsnap-helper",
+      "readOnly": true,
+      "mountPath": "/nvsnap-helper"
+     },
+     {
+      "name": "nvsnap-fallback-ready",
+      "readOnly": true,
+      "mountPath": "/nvsnap-fallback-ready"
+     }
+    ],
+    "securityContext": {
+     "capabilities": {
+      "add": [
+       "CHOWN",
+       "FOWNER",
+       "DAC_OVERRIDE",
+       "DAC_READ_SEARCH"
+      ],
+      "drop": [
+       "ALL"
+      ]
+     },
+     "runAsUser": 0,
+     "allowPrivilegeEscalation": false
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-helper",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+     "type": "Directory"
+    }
+   }
+  }
+ ],
+ "v2-placeholder/etcd-0": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://55f1f91b9478b17f"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "replace",
+   "path": "/spec/containers/0/command",
+   "value": [
+    "/nvsnap-helper/nvsnap-idle"
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/args",
+   "value": [
+    "--cold-start",
+    "/nvsnap-restore-work/cold-start",
+    "--",
+    "serve"
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes",
+   "value": [
+    {
+     "name": "nvsnap-criu-checkpoints",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-checkpoints/ck-0",
+      "type": "DirectoryOrCreate"
+     }
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "emptyDir": {}
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-helper",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+     "type": "Directory"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts",
+   "value": [
+    {
+     "name": "nvsnap-criu-checkpoints",
+     "readOnly": true,
+     "mountPath": "/checkpoints/ck-0"
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "mountPath": "/nvsnap-restore-work"
+    },
+    {
+     "name": "nvsnap-helper",
+     "readOnly": true,
+     "mountPath": "/nvsnap-helper"
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "readOnly": true,
+     "mountPath": "/criu-bundle"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1criu-restore",
+   "value": "ck-0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1criu-restore-container",
+   "value": "main"
+  },
+  {
+   "op": "add",
+   "path": "/spec/affinity",
+   "value": {
+    "nodeAffinity": {
+     "preferredDuringSchedulingIgnoredDuringExecution": [
+      {
+       "weight": 100,
+       "preference": {
+        "matchExpressions": [
+         {
+          "key": "kubernetes.io/hostname",
+          "operator": "In",
+          "values": [
+           "node-a"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/readinessGates",
+   "value": [
+    {
+     "conditionType": "nvsnap.io/restored"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1criu-group",
+   "value": "ns2-21abfb12f7a2c9e0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1ns-session",
+   "value": "ns2-21abfb12f7a2c9e0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1ns-slot",
+   "value": "0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1ns-session-id",
+   "value": "ns2-21abfb12f7a2c9e0/@CREATED_AT"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/labels/nvsnap.io~1criu-group",
+   "value": "ns2-21abfb12f7a2c9e0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1ns-fingerprint",
+   "value": "n1-67ec0ac0d437c643"
+  }
+ ],
+ "v2-placeholder/worker-0": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://55f1f91b9478b17f"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "replace",
+   "path": "/spec/containers/0/command",
+   "value": [
+    "/nvsnap-helper/nvsnap-idle"
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/args",
+   "value": [
+    "--cold-start",
+    "/nvsnap-restore-work/cold-start",
+    "--",
+    "serve"
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes",
+   "value": [
+    {
+     "name": "nvsnap-criu-checkpoints",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-checkpoints/ck-1",
+      "type": "DirectoryOrCreate"
+     }
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "emptyDir": {}
+    },
+    {
+     "name": "nvsnap-gpushare-store",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-checkpoints/ck-1/gpushare",
+      "type": "DirectoryOrCreate"
+     }
+    },
+    {
+     "name": "nvsnap-gpushare-lib",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-helper",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+     "type": "Directory"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts",
+   "value": [
+    {
+     "name": "nvsnap-criu-checkpoints",
+     "readOnly": true,
+     "mountPath": "/checkpoints/ck-1"
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "mountPath": "/nvsnap-restore-work"
+    },
+    {
+     "name": "nvsnap-helper",
+     "readOnly": true,
+     "mountPath": "/nvsnap-helper"
+    },
+    {
+     "name": "nvsnap-gpushare-store",
+     "readOnly": true,
+     "mountPath": "/nvsnap-gpushare"
+    },
+    {
+     "name": "nvsnap-gpushare-lib",
+     "readOnly": true,
+     "mountPath": "/nvsnap"
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "readOnly": true,
+     "mountPath": "/criu-bundle"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1criu-restore",
+   "value": "ck-1"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1criu-restore-container",
+   "value": "main"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-uri",
+   "value": "cache://55f1f91b9478b17f"
+  },
+  {
+   "op": "add",
+   "path": "/spec/affinity",
+   "value": {
+    "nodeAffinity": {
+     "preferredDuringSchedulingIgnoredDuringExecution": [
+      {
+       "weight": 100,
+       "preference": {
+        "matchExpressions": [
+         {
+          "key": "kubernetes.io/hostname",
+          "operator": "In",
+          "values": [
+           "node-a"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/readinessGates",
+   "value": [
+    {
+     "conditionType": "nvsnap.io/restored"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1criu-group",
+   "value": "ns2-21abfb12f7a2c9e0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1ns-session",
+   "value": "ns2-21abfb12f7a2c9e0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1ns-slot",
+   "value": "1"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1ns-session-id",
+   "value": "ns2-21abfb12f7a2c9e0/@CREATED_AT"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/labels/nvsnap.io~1criu-group",
+   "value": "ns2-21abfb12f7a2c9e0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1ns-fingerprint",
+   "value": "n1-9cae5ec027d9caea"
+  }
+ ],
+ "v2-placeholder/worker-1": [
+  {
+   "op": "add",
+   "path": "/metadata/annotations",
+   "value": {}
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1admitted-config",
+   "value": "cache://55f1f91b9478b17f"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1process-config",
+   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
+  },
+  {
+   "op": "replace",
+   "path": "/spec/containers/0/command",
+   "value": [
+    "/nvsnap-helper/nvsnap-idle"
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/args",
+   "value": [
+    "--cold-start",
+    "/nvsnap-restore-work/cold-start",
+    "--",
+    "serve"
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes",
+   "value": [
+    {
+     "name": "nvsnap-criu-checkpoints",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-checkpoints/ck-2",
+      "type": "DirectoryOrCreate"
+     }
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "emptyDir": {}
+    },
+    {
+     "name": "nvsnap-gpushare-store",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-checkpoints/ck-2/gpushare",
+      "type": "DirectoryOrCreate"
+     }
+    },
+    {
+     "name": "nvsnap-gpushare-lib",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "hostPath": {
+      "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+      "type": "Directory"
+     }
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/spec/volumes/-",
+   "value": {
+    "name": "nvsnap-helper",
+    "hostPath": {
+     "path": "/var/lib/containerd/nvsnap-bundle/nvsnap",
+     "type": "Directory"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts",
+   "value": [
+    {
+     "name": "nvsnap-criu-checkpoints",
+     "readOnly": true,
+     "mountPath": "/checkpoints/ck-2"
+    },
+    {
+     "name": "nvsnap-restore-work",
+     "mountPath": "/nvsnap-restore-work"
+    },
+    {
+     "name": "nvsnap-helper",
+     "readOnly": true,
+     "mountPath": "/nvsnap-helper"
+    },
+    {
+     "name": "nvsnap-gpushare-store",
+     "readOnly": true,
+     "mountPath": "/nvsnap-gpushare"
+    },
+    {
+     "name": "nvsnap-gpushare-lib",
+     "readOnly": true,
+     "mountPath": "/nvsnap"
+    },
+    {
+     "name": "nvsnap-criu-bundle",
+     "readOnly": true,
+     "mountPath": "/criu-bundle"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1criu-restore",
+   "value": "ck-2"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1criu-restore-container",
+   "value": "main"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1cache-uri",
+   "value": "cache://55f1f91b9478b17f"
+  },
+  {
+   "op": "add",
+   "path": "/spec/affinity",
+   "value": {
+    "nodeAffinity": {
+     "preferredDuringSchedulingIgnoredDuringExecution": [
+      {
+       "weight": 100,
+       "preference": {
+        "matchExpressions": [
+         {
+          "key": "kubernetes.io/hostname",
+          "operator": "In",
+          "values": [
+           "node-a"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/readinessGates",
+   "value": [
+    {
+     "conditionType": "nvsnap.io/restored"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1criu-group",
+   "value": "ns2-21abfb12f7a2c9e0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1ns-session",
+   "value": "ns2-21abfb12f7a2c9e0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1ns-slot",
+   "value": "2"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1ns-session-id",
+   "value": "ns2-21abfb12f7a2c9e0/@CREATED_AT"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/labels/nvsnap.io~1criu-group",
+   "value": "ns2-21abfb12f7a2c9e0"
+  },
+  {
+   "op": "add",
+   "path": "/metadata/annotations/nvsnap.io~1ns-fingerprint",
+   "value": "n1-9cae5ec027d9caea"
+  }
+ ]
+}

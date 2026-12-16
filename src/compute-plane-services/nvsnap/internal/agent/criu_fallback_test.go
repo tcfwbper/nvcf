@@ -720,8 +720,9 @@ func TestRecordRefusal(t *testing.T) {
 	if again := getRecord(t, a, criuGroupConfigMapName(key)); again["reason"] != "preflight: engine-0: MPTCP" || again["captures"] != "0" {
 		t.Errorf("refusal recorded twice under one bundle: %v", again)
 	}
-	// A new bundle may try CRIU again: the record is claimed for it.
-	if !criuGroupRecaptures(d, time.Now(), "next-bundle") {
+	// A new bundle may try CRIU again in the refused namespace, attempts
+	// left (refusalRetries decides a refusal per namespace).
+	if !refusalRetries(d, "fn-uid", "next-bundle") || criuFallbackReason(d, time.Now(), "next-bundle", "fn-uid") != "" {
 		t.Error("a new bundle would not try CRIU again")
 	}
 }

@@ -68,7 +68,7 @@ func TestRetireIdleRecords(t *testing.T) {
 		diskTestRecord("restored-lately", map[string]string{"state": criuGroupStateComplete, "startedAt": ago(30 * 24 * time.Hour),
 			groupRestoresKey: ago(20*24*time.Hour) + "=100.0=u1 " + ago(24*time.Hour) + "=90.5=u2"}),
 		diskTestRecord("old-failed", map[string]string{"state": criuGroupStateFailed, "startedAt": ago(week + time.Hour), "captures": "3"}),
-		diskTestRecord("old-abandoned", map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "gone", "captures": "3",
+		diskTestRecord("old-abandoned", map[string]string{"state": criuGroupStateAbandoned, "sourceNamespace": "gone", "captures": "3",
 			"startedAt": ago(9 * 24 * time.Hour), groupAbandonedKey: ago(8 * 24 * time.Hour)}),
 		diskTestRecord("old-verifying", map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "live", "startedAt": ago(30 * 24 * time.Hour)}),
 		diskTestRecord("old-capturing", map[string]string{"state": criuGroupStateCapturing, "startedAt": ago(30 * 24 * time.Hour)}),

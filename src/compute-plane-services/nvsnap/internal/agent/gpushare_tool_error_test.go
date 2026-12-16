@@ -137,3 +137,19 @@ func TestToolError_FDIdentityRefusalIsNamed(t *testing.T) {
 		t.Error("a group record's cut of the member's error loses the named refusal")
 	}
 }
+
+// Exercise the path from the tool's stderr to the cluster-visible member failure.
+func TestToolError_QuiesceClassSurvivesPublication(t *testing.T) {
+	ctx, _ := toolLogCtx(t, "capture-1")
+	raw := "pid=1 quiesce: err UCX cannot be released: /private/capture-detail calls ucp_worker_flush_nb, which this library does not handle\npid=1 resume: ok resumed\n"
+	for _, step := range []string{"suspend", "resume"} {
+		err := toolErrorOf(ctx, []string{step, "1"}, exitError(t), raw)
+		f := report.FailureOf(fmt.Errorf("checkpoint failed: %w", err), codeCheckpointFailed)
+		if (f.Code == codeQuiesceUCX) != (step == "suspend") || len(f.Refs) == 0 {
+			t.Errorf("%s published failure %+v", step, f)
+		}
+		if text := f.Safe().String(); strings.Contains(text, "capture-detail") || strings.Contains(text, "pid=") {
+			t.Errorf("raw tool output in member failure %q", text)
+		}
+	}
+}

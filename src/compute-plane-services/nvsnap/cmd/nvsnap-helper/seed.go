@@ -88,7 +88,17 @@ func seedCmd(args []string) {
 	links := fs.String("links", "", "JSON manifest of the capture: its files, directories and links")
 	deadline := fs.Int("deadline", 900, "seconds to wait for --marker; past them nothing is copied")
 	generation := fs.String("generation", "", "the generation of the capture the pod's rank record named at admission: the only one seeded")
+	strict := fs.Bool("strict", false, "a cold namespace seed (seed_strict.go): --links is the capture's manifest, of generation --gen; the copy is given to --uid")
+	gen := fs.String("gen", "", "with --strict: the generation the manifest must hash to")
+	uid := fs.Int("uid", -1, "with --strict: the uid the engine runs as")
+	gid := fs.Int("gid", -1, "with --strict: the group the copy belongs to")
+	groups := fs.String("groups", "", "with --strict: the engine's groups, comma-separated")
+	privileged := fs.Bool("privileged", false, "with --strict: the engine reads past permissions")
 	_ = fs.Parse(args)
+	if *strict {
+		strictSeedCmd(*from, *to, *links, *gen, *label, *marker, *deadline, *uid, *gid, *groups, *privileged)
+		return
+	}
 	if *marker != "" {
 		if ok, why := awaitMarkerOf(*marker, *generation, time.Duration(*deadline)*time.Second, 2*time.Second); !ok {
 			fmt.Printf("nvsnap: %s: %s; the engine starts without it\n", *label, why)

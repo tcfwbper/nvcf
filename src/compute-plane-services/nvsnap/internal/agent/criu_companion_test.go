@@ -113,16 +113,19 @@ func TestIdentityBlocksCapture(t *testing.T) {
 	// A single pod that registers through Kubernetes under a shared Dynamo
 	// namespace names its instance only in GROVE_HEADLESS_SERVICE, which it
 	// does not act on: captured (its registration follows the restore,
-	// kube_discovery.go). A pod of a multi-pod gang joins the leader that
-	// variable names: still blocked.
+	// kube_discovery.go). A pod of a multi-pod gang joins the leader under a
+	// name in that service; the group restore points the captured names at
+	// the new pods (restore_hostnames.go): captured too.
 	if n := a.identityBlocksCapture(dynamoRank("nvcf-nvsnap", "kubernetes")); n != "" {
 		t.Errorf("a single Kubernetes-discovery rank under a shared Dynamo namespace: blocked by %s", n)
 	}
 	gang := dynamoRank("nvcf-nvsnap", "kubernetes")
 	gang.Spec.Containers[0].Env = append(gang.Spec.Containers[0].Env, corev1.EnvVar{Name: "GROVE_PCSG_TEMPLATE_NUM_PODS", Value: "4"})
+	if n := a.identityBlocksCapture(gang); n != "" {
+		t.Errorf("a pod of a 4-pod Kubernetes-discovery gang: blocked by %s", n)
+	}
 	for name, p := range map[string]*corev1.Pod{
 		"instance-derived Dynamo namespace":    dynamoRank("sr-abc-graph", "etcd"),
-		"Kubernetes discovery, 4-pod gang":     gang,
 		"Kubernetes discovery, instance-named": dynamoRank("sr-abc-graph", "kubernetes"),
 	} {
 		if a.identityBlocksCapture(p) == "" {

@@ -910,7 +910,7 @@ func TestNIXLResumeFor_RefusedStepFailsClosed(t *testing.T) {
 	if !errors.Is(err, errNIXLResumeUnavailable) {
 		t.Fatalf("err = %v, want refused before CRIU", err)
 	}
-	tail, _ := recordingTail(false, true, false, nil)
+	tail, _ := recordingTail(t, false, true, false, nil)
 	tail.resumeNIXL = resume
 	err = tail.run()
 	if !errors.Is(err, errNIXLResumeUnavailable) || !errors.As(err, new(*restoredNotServingError)) {

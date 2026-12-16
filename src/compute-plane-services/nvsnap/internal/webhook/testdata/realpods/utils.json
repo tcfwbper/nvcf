@@ -1,0 +1,1095 @@
+{
+ "apiVersion": "v1",
+ "kind": "Pod",
+ "metadata": {
+  "annotations": {
+   "FUNCTION_NAME": "redacted",
+   "function-name": "redacted",
+   "icms-cluster-group": "redacted",
+   "icms-request-id": "redacted",
+   "instance-count": "redacted",
+   "nca-id": "redacted",
+   "nvca.nvcf.nvidia.io/nvca-infra-object": "redacted",
+   "nvca.nvcf.nvidia.io/storage-sharedstorage-kns-rw-pvc-name": "redacted",
+   "nvca.nvcf.nvidia.io/storage-sharedstorage-secrets-rw-pvc-name": "redacted",
+   "nvcf.nvidia.io/backend": "redacted",
+   "nvcf.nvidia.io/environment": "redacted",
+   "nvcf.nvidia.io/instance-type-name": "redacted",
+   "nvcf.nvidia.io/instance-type-value": "redacted",
+   "nvcf.nvidia.io/region": "redacted",
+   "pod-group-name": "pg-utils-00000000-0000-0000-0000-000000000004",
+   "received-resource-type": "Regular",
+   "service.example/injected-at": "redacted"
+  },
+  "generateName": "",
+  "labels": {
+   "ENVIRONMENT": "prod",
+   "FUNCTION_ID": "00000000-0000-0000-0000-000000000002",
+   "FUNCTION_VERSION_ID": "00000000-0000-0000-0000-000000000003",
+   "GPU_COUNT": "16",
+   "NCA_ID": "nca-redacted",
+   "environment": "prod",
+   "function-id": "redacted",
+   "function-version-id": "fv-1",
+   "gpu-name": "GB300",
+   "icms-request-id": "redacted",
+   "kai.scheduler/queue": "default-queue",
+   "nca-id": "redacted",
+   "nvca.nvcf.nvidia.io/gxcache-client-inject": "redacted",
+   "nvca.nvcf.nvidia.io/miniservice-name": "redacted",
+   "nvcf.nvidia.io/deployment-id": "redacted",
+   "nvcf.nvidia.io/gpu-specification-id": "redacted",
+   "nvcf.nvidia.io/message-batch-id": "redacted",
+   "performance_class": "GPU.GB300"
+  },
+  "name": "utils",
+  "namespace": "sr-00000000-0000-0000-0000-000000000001",
+  "ownerReferences": []
+ },
+ "spec": {
+  "affinity": {
+   "nodeAffinity": {
+    "requiredDuringSchedulingIgnoredDuringExecution": {
+     "nodeSelectorTerms": [
+      {
+       "matchExpressions": [
+        {
+         "key": "nvca.nvcf.nvidia.io/instance-type",
+         "operator": "In",
+         "values": [
+          "GPU.GB300"
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  "automountServiceAccountToken": false,
+  "containers": [
+   {
+    "args": [
+     "-config=/config/ess-agent/config.hcl"
+    ],
+    "env": [
+     {
+      "name": "REQUESTS_CA_BUNDLE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "SSL_CERT_FILE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "AWS_CA_BUNDLE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "NIM_SDK_USE_NATIVE_TLS",
+      "value": "1"
+     },
+     {
+      "name": "NIM_SDK_DOWNLOAD_MAX_RETRY_COUNT",
+      "value": "8"
+     },
+     {
+      "name": "NIM_SDK_DOWNLOAD_BACKOFF_INTERVAL_MS",
+      "value": "500"
+     },
+     {
+      "name": "ESS_AGENT_INIT",
+      "value": "false"
+     },
+     {
+      "name": "SECRET_DEST",
+      "value": "/var/secrets/secrets.json"
+     },
+     {
+      "name": "SECRET_PATH",
+      "value": "redacted"
+     },
+     {
+      "name": "INSTANCE_ID",
+      "value": "sr-00000000-0000-0000-0000-000000000001-miniservice"
+     },
+     {
+      "name": "HELM_CHART_NAMESPACE",
+      "value": "sr-00000000-0000-0000-0000-000000000001"
+     },
+     {
+      "name": "INFERENCE_READY_TIMEOUT",
+      "value": "redacted"
+     }
+    ],
+    "image": "registry.example/ess-agent:1.4.0",
+    "imagePullPolicy": "IfNotPresent",
+    "name": "ess",
+    "resources": {
+     "limits": {
+      "cpu": "250m",
+      "memory": "128Mi"
+     },
+     "requests": {
+      "cpu": "125m",
+      "memory": "64Mi"
+     }
+    },
+    "securityContext": {
+     "allowPrivilegeEscalation": false,
+     "capabilities": {
+      "add": [
+       "CHOWN"
+      ],
+      "drop": [
+       "ALL"
+      ]
+     },
+     "runAsGroup": 1000,
+     "runAsNonRoot": true,
+     "runAsUser": 1000
+    },
+    "volumeMounts": [
+     {
+      "mountPath": "/etc/ssl/certs",
+      "name": "merged-certs",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/config/ess-agent",
+      "name": "ess-data"
+     },
+     {
+      "mountPath": "/var/run/nvcf/info",
+      "name": "kns-data"
+     },
+     {
+      "mountPath": "/var/secrets",
+      "name": "secrets-data"
+     }
+    ]
+   },
+   {
+    "env": [
+     {
+      "name": "REQUESTS_CA_BUNDLE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "SSL_CERT_FILE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "AWS_CA_BUNDLE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "NIM_SDK_USE_NATIVE_TLS",
+      "value": "1"
+     },
+     {
+      "name": "NIM_SDK_DOWNLOAD_MAX_RETRY_COUNT",
+      "value": "8"
+     },
+     {
+      "name": "NIM_SDK_DOWNLOAD_BACKOFF_INTERVAL_MS",
+      "value": "500"
+     },
+     {
+      "name": "ATTACHED_GPU_COUNT",
+      "value": "16"
+     },
+     {
+      "name": "BYOO_OTEL_COLLECTOR_CONTAINER",
+      "value": "redacted"
+     },
+     {
+      "name": "CLOUD_PROVIDER",
+      "value": "OCI"
+     },
+     {
+      "name": "CONTAINER_REGISTRIES_CREDENTIALS",
+      "value": "redacted"
+     },
+     {
+      "name": "ESS_AGENT_CONTAINER",
+      "value": "redacted"
+     },
+     {
+      "name": "ESS_FQDN",
+      "value": "redacted"
+     },
+     {
+      "name": "FUNCTION_ID",
+      "value": "redacted"
+     },
+     {
+      "name": "FUNCTION_NAME",
+      "value": "internal-cl-pd-deepseek-v4_1-flash-nvsnap"
+     },
+     {
+      "name": "FUNCTION_SECRETS_PRESENT",
+      "value": "redacted"
+     },
+     {
+      "name": "FUNCTION_TAGS",
+      "value": "owner:nvsnap"
+     },
+     {
+      "name": "FUNCTION_VERSION_ID",
+      "value": "redacted"
+     },
+     {
+      "name": "GPU_NAME",
+      "value": "GB300"
+     },
+     {
+      "name": "HELM_CHART_INFERENCE_SERVICE_NAME",
+      "value": "dynamo-frontend"
+     },
+     {
+      "name": "HELM_REGISTRIES_CREDENTIALS",
+      "value": "redacted"
+     },
+     {
+      "name": "ICMS_ENVIRONMENT",
+      "value": "prod"
+     },
+     {
+      "name": "INFERENCE_CONTAINER",
+      "value": "redacted"
+     },
+     {
+      "name": "INFERENCE_CONTAINER_ARGS"
+     },
+     {
+      "name": "INFERENCE_CONTAINER_ENV",
+      "value": "redacted"
+     },
+     {
+      "name": "INFERENCE_HEALTH_ENDPOINT",
+      "value": "/health"
+     },
+     {
+      "name": "INFERENCE_HEALTH_EXPECTED_RESPONSE_CODE",
+      "value": "200"
+     },
+     {
+      "name": "INFERENCE_HEALTH_PORT",
+      "value": "80"
+     },
+     {
+      "name": "INFERENCE_HEALTH_PROTOCOL",
+      "value": "HTTP"
+     },
+     {
+      "name": "INFERENCE_HEALTH_TIMEOUT",
+      "value": "PT10S"
+     },
+     {
+      "name": "INFERENCE_PORT",
+      "value": "80"
+     },
+     {
+      "name": "INFERENCE_PROTOCOL",
+      "value": "REST"
+     },
+     {
+      "name": "INFERENCE_URL",
+      "value": "/v1/chat/completions"
+     },
+     {
+      "name": "INIT_CONTAINER",
+      "value": "redacted"
+     },
+     {
+      "name": "INSTANCE_ID",
+      "value": "sr-00000000-0000-0000-0000-000000000001-miniservice"
+     },
+     {
+      "name": "INSTANCE_TYPE",
+      "value": "GPU.GB300"
+     },
+     {
+      "name": "INSTANCE_TYPE_NAME",
+      "value": "GPU.GB300_4x.x4"
+     },
+     {
+      "name": "INSTANCE_TYPE_VALUE",
+      "value": "GPU.GB300"
+     },
+     {
+      "name": "LLM_CREDENTIAL_MANAGER_IMAGE",
+      "value": "redacted"
+     },
+     {
+      "name": "LLM_REQUEST_ROUTER_ADDRESS",
+      "value": "redacted"
+     },
+     {
+      "name": "LLM_ROUTER_CLIENT_IMAGE",
+      "value": "redacted"
+     },
+     {
+      "name": "MAX_REQUEST_CONCURRENCY",
+      "value": "16384"
+     },
+     {
+      "name": "NCA_ID",
+      "value": "nca-redacted"
+     },
+     {
+      "name": "NICLLS_CONTAINER",
+      "value": "redacted"
+     },
+     {
+      "name": "NVCF_CLOUD_PROVIDER",
+      "value": "OCI"
+     },
+     {
+      "name": "NVCF_FQDN",
+      "value": "redacted"
+     },
+     {
+      "name": "NVCF_FQDN_GRPC",
+      "value": "redacted"
+     },
+     {
+      "name": "NVCF_FQDN_NATS",
+      "value": "redacted"
+     },
+     {
+      "name": "NVCF_NATS_ACCOUNT",
+      "value": "Worker"
+     },
+     {
+      "name": "NVCF_WORKER_TOKEN",
+      "value": "redacted"
+     },
+     {
+      "name": "OTEL_CONTAINER",
+      "value": "redacted"
+     },
+     {
+      "name": "OTEL_EXPORTER_OTLP_ENDPOINT",
+      "value": "redacted"
+     },
+     {
+      "name": "SECRETS_ASSERTION_TOKEN",
+      "value": "redacted"
+     },
+     {
+      "name": "SIDECAR_REGISTRY_CREDENTIAL",
+      "value": "redacted"
+     },
+     {
+      "name": "TRACING_ACCESS_TOKEN",
+      "value": "redacted"
+     },
+     {
+      "name": "UTILS_CONTAINER",
+      "value": "redacted"
+     },
+     {
+      "name": "WORKER_CHUNK_SIZE",
+      "value": "536870912"
+     },
+     {
+      "name": "WORKER_CONCURRENT_CHUNKS",
+      "value": "16"
+     },
+     {
+      "name": "WORKER_CONCURRENT_DOWNLOADS",
+      "value": "4"
+     },
+     {
+      "name": "HELM_CHART_NAMESPACE",
+      "value": "sr-00000000-0000-0000-0000-000000000001"
+     },
+     {
+      "name": "INFERENCE_READY_TIMEOUT",
+      "value": "redacted"
+     }
+    ],
+    "image": "registry.example/nvcf_worker_utils:2.118.6",
+    "imagePullPolicy": "IfNotPresent",
+    "livenessProbe": {
+     "failureThreshold": 30,
+     "httpGet": {
+      "path": "/v1/health/live",
+      "port": 8080,
+      "scheme": "HTTP"
+     },
+     "periodSeconds": 10,
+     "successThreshold": 1,
+     "timeoutSeconds": 1
+    },
+    "name": "utils",
+    "ports": [
+     {
+      "containerPort": 8010,
+      "name": "worker-metrics",
+      "protocol": "TCP"
+     }
+    ],
+    "readinessProbe": {
+     "failureThreshold": 2,
+     "httpGet": {
+      "path": "/v1/health/ready",
+      "port": 8080,
+      "scheme": "HTTP"
+     },
+     "periodSeconds": 10,
+     "successThreshold": 1,
+     "timeoutSeconds": 6
+    },
+    "resources": {
+     "requests": {
+      "cpu": "4",
+      "memory": "4Gi"
+     }
+    },
+    "securityContext": {
+     "capabilities": {
+      "drop": [
+       "NET_RAW"
+      ]
+     }
+    },
+    "startupProbe": {
+     "failureThreshold": 60,
+     "httpGet": {
+      "path": "/v1/health/live",
+      "port": 8080,
+      "scheme": "HTTP"
+     },
+     "periodSeconds": 1,
+     "successThreshold": 1,
+     "timeoutSeconds": 1
+    },
+    "volumeMounts": [
+     {
+      "mountPath": "/etc/ssl/certs",
+      "name": "merged-certs",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/inf",
+      "name": "inference-data"
+     },
+     {
+      "mountPath": "/config/shared",
+      "name": "config-data"
+     },
+     {
+      "mountPath": "/config/ess-agent",
+      "name": "ess-data"
+     },
+     {
+      "mountPath": "/var/run/nvcf/info",
+      "name": "kns-data"
+     },
+     {
+      "mountPath": "/var/secrets",
+      "name": "secrets-data"
+     }
+    ]
+   }
+  ],
+  "dnsPolicy": "None",
+  "enableServiceLinks": true,
+  "imagePullSecrets": [
+   {
+    "name": "worker-sr-00000000-0000-0000-0000-000000000001-regcred-0"
+   }
+  ],
+  "initContainers": [
+   {
+    "command": [
+     "sh",
+     "-c",
+     "# Copy busybox for other containers\ncp /bin/busybox /tools/busybox && chmod +x /tools/busybox\n\n# Simple copy of NVCF certificates (already merged)\ncp -r /etc/ssl/certs/* /merged-certs/\n"
+    ],
+    "env": [],
+    "image": "registry.example/nvcf-proxy-tls-certs:v1.2.14",
+    "imagePullPolicy": "IfNotPresent",
+    "name": "a-toolbox",
+    "resources": {
+     "limits": {
+      "cpu": "50m",
+      "memory": "128Mi"
+     },
+     "requests": {
+      "cpu": "50m",
+      "memory": "128Mi"
+     }
+    },
+    "securityContext": {
+     "allowPrivilegeEscalation": false,
+     "capabilities": {
+      "drop": [
+       "ALL"
+      ]
+     },
+     "readOnlyRootFilesystem": true,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "volumeMounts": [
+     {
+      "mountPath": "/tools",
+      "name": "tools"
+     },
+     {
+      "mountPath": "/merged-certs",
+      "name": "merged-certs"
+     },
+     {
+      "mountPath": "/var/run/nvcf/info",
+      "name": "kns-data"
+     },
+     {
+      "mountPath": "/var/secrets",
+      "name": "secrets-data"
+     }
+    ]
+   },
+   {
+    "command": [
+     "sh",
+     "-c",
+     "set -e\necho \"[FAST-MERGE] Starting fast certificate merge operation...\"\n\n# Step 1: Check if inference certificates exist\nINFERENCE_CERTS_FOUND=false\necho \"[FAST-MERGE] Step 1: Checking for inference certificates...\"\nif [ -d \"/extracted/inference\" ]; then\n  CERT_COUNT=$(find /extracted/inference -name \"*.crt\" -o -name \"*.pem\" -o -name \"*.key\" 2>/dev/null | wc -l || echo 0)\n  if [ \"$CERT_COUNT\" -gt 0 ]; then\n    echo \"[FAST-MERGE] Found $CERT_COUNT certificate files from inference container\"\n    INFERENCE_CERTS_FOUND=true\n  fi\nfi\n\nif [ \"$INFERENCE_CERTS_FOUND\" = \"false\" ]; then\n  echo \"[FAST-MERGE] No inference certificates found - NVCF certificates already available from toolbox\"\nelse\n  echo \"[FAST-MERGE] Inference certificates found - merging with NVCF certificates...\"\n\n  # Inference certificate processing  \n  if [ -d \"/extracted/inference\" ]; then\n    echo \"[FAST-MERGE] Processing inference certificates...\"\n    \n    # Copy all inference certificate files (including server.crt/server.key)\n    find \"/extracted/inference\" \\( -name \"*.crt\" -o -name \"*.pem\" -o -name \"*.key\" -o -name \"*.0\" \\) | while read cert_file; do\n      if [ -f \"$cert_file\" ]; then\n        cert_basename=$(basename \"$cert_file\")\n        echo \"[FAST-MERGE] Adding inference cert: $cert_basename\"\n        cp \"$cert_file\" \"/merged-certs/$cert_basename\" 2>/dev/null || true\n        \n        # If it's a CA certificate, also append to bundle (but not server.crt)\n        if grep -q \"BEGIN CERTIFICATE\" \"$cert_file\" 2>/dev/null && [ \"$cert_basename\" != \"ca-certificates.crt\" ] && [ \"$cert_basename\" != \"server.crt\" ]; then\n          cat \"$cert_file\" >> /merged-certs/ca-certificates.crt 2>/dev/null || true\n        fi\n      fi\n    done\n    echo \"[FAST-MERGE] Inference certificates processed\"\n  fi\n\n  # Ensure NVCF certs are in the bundle\n  echo \"[FAST-MERGE] Ensuring NVCF certificates are in bundle...\"\n  find /etc/ssl/certs \\( -name \"*.crt\" -o -name \"*.pem\" \\) ! -name \"ca-certificates.crt\" | while read cert_path; do\n    if [ -f \"$cert_path\" ]; then\n      cert_name=$(basename \"$cert_path\")\n      echo \"[FAST-MERGE] Merging NVCF cert: $cert_name\"\n      cat \"$cert_path\" >> /merged-certs/ca-certificates.crt 2>/dev/null || true\n    fi\n  done\nfi\n\nFINAL_SIZE=$(wc -c < /merged-certs/ca-certificates.crt 2>/dev/null || echo 0)\nCERT_COUNT=$(grep -c \"BEGIN CERTIFICATE\" /merged-certs/ca-certificates.crt 2>/dev/null || echo 0)\necho \"[FAST-MERGE] *** MERGE COMPLETE *** Size: $FINAL_SIZE bytes, Certs: $CERT_COUNT\"\n"
+    ],
+    "env": [],
+    "image": "registry.example/nvcf-proxy-tls-certs:v1.2.14",
+    "imagePullPolicy": "IfNotPresent",
+    "name": "fast-merge-certs",
+    "resources": {
+     "limits": {
+      "cpu": "100m",
+      "memory": "128Mi"
+     },
+     "requests": {
+      "cpu": "100m",
+      "memory": "128Mi"
+     }
+    },
+    "securityContext": {
+     "allowPrivilegeEscalation": false,
+     "capabilities": {
+      "drop": [
+       "ALL"
+      ]
+     },
+     "readOnlyRootFilesystem": true,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "volumeMounts": [
+     {
+      "mountPath": "/merged-certs",
+      "name": "merged-certs"
+     },
+     {
+      "mountPath": "/extracted",
+      "name": "extracted"
+     },
+     {
+      "mountPath": "/var/run/nvcf/info",
+      "name": "kns-data"
+     },
+     {
+      "mountPath": "/var/secrets",
+      "name": "secrets-data"
+     }
+    ]
+   },
+   {
+    "env": [
+     {
+      "name": "REQUESTS_CA_BUNDLE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "SSL_CERT_FILE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "AWS_CA_BUNDLE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "NIM_SDK_USE_NATIVE_TLS",
+      "value": "1"
+     },
+     {
+      "name": "NIM_SDK_DOWNLOAD_MAX_RETRY_COUNT",
+      "value": "8"
+     },
+     {
+      "name": "NIM_SDK_DOWNLOAD_BACKOFF_INTERVAL_MS",
+      "value": "500"
+     },
+     {
+      "name": "ATTACHED_GPU_COUNT",
+      "value": "16"
+     },
+     {
+      "name": "BYOO_OTEL_COLLECTOR_CONTAINER",
+      "value": "redacted"
+     },
+     {
+      "name": "CLOUD_PROVIDER",
+      "value": "OCI"
+     },
+     {
+      "name": "CONTAINER_REGISTRIES_CREDENTIALS",
+      "value": "redacted"
+     },
+     {
+      "name": "ESS_AGENT_CONTAINER",
+      "value": "redacted"
+     },
+     {
+      "name": "ESS_FQDN",
+      "value": "redacted"
+     },
+     {
+      "name": "FUNCTION_ID",
+      "value": "redacted"
+     },
+     {
+      "name": "FUNCTION_NAME",
+      "value": "internal-cl-pd-deepseek-v4_1-flash-nvsnap"
+     },
+     {
+      "name": "FUNCTION_SECRETS_PRESENT",
+      "value": "redacted"
+     },
+     {
+      "name": "FUNCTION_TAGS",
+      "value": "owner:nvsnap"
+     },
+     {
+      "name": "FUNCTION_VERSION_ID",
+      "value": "redacted"
+     },
+     {
+      "name": "GPU_NAME",
+      "value": "GB300"
+     },
+     {
+      "name": "HELM_CHART_INFERENCE_SERVICE_NAME",
+      "value": "dynamo-frontend"
+     },
+     {
+      "name": "HELM_REGISTRIES_CREDENTIALS",
+      "value": "redacted"
+     },
+     {
+      "name": "ICMS_ENVIRONMENT",
+      "value": "prod"
+     },
+     {
+      "name": "INFERENCE_CONTAINER",
+      "value": "redacted"
+     },
+     {
+      "name": "INFERENCE_CONTAINER_ARGS"
+     },
+     {
+      "name": "INFERENCE_CONTAINER_ENV",
+      "value": "redacted"
+     },
+     {
+      "name": "INFERENCE_HEALTH_ENDPOINT",
+      "value": "/health"
+     },
+     {
+      "name": "INFERENCE_HEALTH_EXPECTED_RESPONSE_CODE",
+      "value": "200"
+     },
+     {
+      "name": "INFERENCE_HEALTH_PORT",
+      "value": "80"
+     },
+     {
+      "name": "INFERENCE_HEALTH_PROTOCOL",
+      "value": "HTTP"
+     },
+     {
+      "name": "INFERENCE_HEALTH_TIMEOUT",
+      "value": "PT10S"
+     },
+     {
+      "name": "INFERENCE_PORT",
+      "value": "80"
+     },
+     {
+      "name": "INFERENCE_PROTOCOL",
+      "value": "REST"
+     },
+     {
+      "name": "INFERENCE_URL",
+      "value": "/v1/chat/completions"
+     },
+     {
+      "name": "INIT_CONTAINER",
+      "value": "redacted"
+     },
+     {
+      "name": "INSTANCE_ID",
+      "value": "sr-00000000-0000-0000-0000-000000000001-miniservice"
+     },
+     {
+      "name": "INSTANCE_TYPE",
+      "value": "GPU.GB300"
+     },
+     {
+      "name": "INSTANCE_TYPE_NAME",
+      "value": "GPU.GB300_4x.x4"
+     },
+     {
+      "name": "INSTANCE_TYPE_VALUE",
+      "value": "GPU.GB300"
+     },
+     {
+      "name": "LLM_CREDENTIAL_MANAGER_IMAGE",
+      "value": "redacted"
+     },
+     {
+      "name": "LLM_REQUEST_ROUTER_ADDRESS",
+      "value": "redacted"
+     },
+     {
+      "name": "LLM_ROUTER_CLIENT_IMAGE",
+      "value": "redacted"
+     },
+     {
+      "name": "MAX_REQUEST_CONCURRENCY",
+      "value": "16384"
+     },
+     {
+      "name": "NCA_ID",
+      "value": "nca-redacted"
+     },
+     {
+      "name": "NICLLS_CONTAINER",
+      "value": "redacted"
+     },
+     {
+      "name": "NVCF_CLOUD_PROVIDER",
+      "value": "OCI"
+     },
+     {
+      "name": "NVCF_FQDN",
+      "value": "redacted"
+     },
+     {
+      "name": "NVCF_FQDN_GRPC",
+      "value": "redacted"
+     },
+     {
+      "name": "NVCF_FQDN_NATS",
+      "value": "redacted"
+     },
+     {
+      "name": "NVCF_NATS_ACCOUNT",
+      "value": "Worker"
+     },
+     {
+      "name": "NVCF_WORKER_TOKEN",
+      "value": "redacted"
+     },
+     {
+      "name": "OTEL_CONTAINER",
+      "value": "redacted"
+     },
+     {
+      "name": "OTEL_EXPORTER_OTLP_ENDPOINT",
+      "value": "redacted"
+     },
+     {
+      "name": "SECRETS_ASSERTION_TOKEN",
+      "value": "redacted"
+     },
+     {
+      "name": "SIDECAR_REGISTRY_CREDENTIAL",
+      "value": "redacted"
+     },
+     {
+      "name": "TRACING_ACCESS_TOKEN",
+      "value": "redacted"
+     },
+     {
+      "name": "UTILS_CONTAINER",
+      "value": "redacted"
+     },
+     {
+      "name": "WORKER_CHUNK_SIZE",
+      "value": "536870912"
+     },
+     {
+      "name": "WORKER_CONCURRENT_CHUNKS",
+      "value": "16"
+     },
+     {
+      "name": "WORKER_CONCURRENT_DOWNLOADS",
+      "value": "4"
+     },
+     {
+      "name": "HELM_CHART_NAMESPACE",
+      "value": "sr-00000000-0000-0000-0000-000000000001"
+     },
+     {
+      "name": "INFERENCE_READY_TIMEOUT",
+      "value": "redacted"
+     }
+    ],
+    "image": "registry.example/nvcf_worker_init:2.118.6",
+    "imagePullPolicy": "IfNotPresent",
+    "name": "init",
+    "resources": {
+     "requests": {
+      "cpu": "4",
+      "memory": "4Gi"
+     }
+    },
+    "securityContext": {
+     "allowPrivilegeEscalation": false,
+     "capabilities": {
+      "drop": [
+       "ALL"
+      ]
+     },
+     "runAsGroup": 1000,
+     "runAsNonRoot": true,
+     "runAsUser": 1000
+    },
+    "volumeMounts": [
+     {
+      "mountPath": "/etc/ssl/certs",
+      "name": "merged-certs",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/config/models",
+      "name": "model-data"
+     },
+     {
+      "mountPath": "/config/resources",
+      "name": "model-data"
+     },
+     {
+      "mountPath": "/config/shared",
+      "name": "config-data"
+     },
+     {
+      "mountPath": "/config/ess-agent",
+      "name": "ess-data"
+     },
+     {
+      "mountPath": "/var/run/nvcf/info",
+      "name": "kns-data"
+     },
+     {
+      "mountPath": "/var/secrets",
+      "name": "secrets-data"
+     }
+    ]
+   },
+   {
+    "args": [
+     "-config=/config/ess-agent/config.hcl"
+    ],
+    "env": [
+     {
+      "name": "REQUESTS_CA_BUNDLE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "SSL_CERT_FILE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "AWS_CA_BUNDLE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "NIM_SDK_USE_NATIVE_TLS",
+      "value": "1"
+     },
+     {
+      "name": "NIM_SDK_DOWNLOAD_MAX_RETRY_COUNT",
+      "value": "8"
+     },
+     {
+      "name": "NIM_SDK_DOWNLOAD_BACKOFF_INTERVAL_MS",
+      "value": "500"
+     },
+     {
+      "name": "ESS_AGENT_INIT",
+      "value": "true"
+     },
+     {
+      "name": "SECRET_DEST",
+      "value": "/var/secrets/secrets.json"
+     },
+     {
+      "name": "SECRET_PATH",
+      "value": "redacted"
+     },
+     {
+      "name": "INSTANCE_ID",
+      "value": "sr-00000000-0000-0000-0000-000000000001-miniservice"
+     },
+     {
+      "name": "HELM_CHART_NAMESPACE",
+      "value": "sr-00000000-0000-0000-0000-000000000001"
+     },
+     {
+      "name": "INFERENCE_READY_TIMEOUT",
+      "value": "redacted"
+     }
+    ],
+    "image": "registry.example/ess-agent:1.4.0",
+    "imagePullPolicy": "IfNotPresent",
+    "name": "ess-init",
+    "resources": {
+     "limits": {
+      "cpu": "250m",
+      "memory": "128Mi"
+     },
+     "requests": {
+      "cpu": "125m",
+      "memory": "64Mi"
+     }
+    },
+    "securityContext": {
+     "allowPrivilegeEscalation": false,
+     "capabilities": {
+      "add": [
+       "CHOWN"
+      ],
+      "drop": [
+       "ALL"
+      ]
+     },
+     "runAsGroup": 1000,
+     "runAsNonRoot": true,
+     "runAsUser": 1000
+    },
+    "volumeMounts": [
+     {
+      "mountPath": "/etc/ssl/certs",
+      "name": "merged-certs",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/config/ess-agent",
+      "name": "ess-data"
+     },
+     {
+      "mountPath": "/var/run/nvcf/info",
+      "name": "kns-data"
+     },
+     {
+      "mountPath": "/var/secrets",
+      "name": "secrets-data"
+     }
+    ]
+   }
+  ],
+  "preemptionPolicy": "PreemptLowerPriority",
+  "priority": 0,
+  "restartPolicy": "Always",
+  "schedulerName": "kai-scheduler",
+  "securityContext": {
+   "fsGroup": 1000,
+   "fsGroupChangePolicy": "OnRootMismatch"
+  },
+  "serviceAccount": "default",
+  "serviceAccountName": "default",
+  "terminationGracePeriodSeconds": 120,
+  "tolerations": [
+   {
+    "effect": "NoSchedule",
+    "key": "nvidia.com/gpu",
+    "operator": "Exists"
+   },
+   {
+    "effect": "NoExecute",
+    "key": "node.kubernetes.io/not-ready",
+    "operator": "Exists",
+    "tolerationSeconds": 300
+   },
+   {
+    "effect": "NoExecute",
+    "key": "node.kubernetes.io/unreachable",
+    "operator": "Exists",
+    "tolerationSeconds": 300
+   }
+  ],
+  "volumes": [
+   {
+    "emptyDir": {
+     "medium": "Memory",
+     "sizeLimit": "25Mi"
+    },
+    "name": "tools"
+   },
+   {
+    "emptyDir": {
+     "medium": "Memory",
+     "sizeLimit": "25Mi"
+    },
+    "name": "extracted"
+   },
+   {
+    "emptyDir": {
+     "medium": "Memory",
+     "sizeLimit": "25Mi"
+    },
+    "name": "merged-certs"
+   },
+   {
+    "emptyDir": {},
+    "name": "inference-data"
+   },
+   {
+    "emptyDir": {},
+    "name": "instance-data"
+   },
+   {
+    "emptyDir": {},
+    "name": "model-data"
+   },
+   {
+    "emptyDir": {},
+    "name": "config-data"
+   },
+   {
+    "emptyDir": {},
+    "name": "secret-data"
+   },
+   {
+    "emptyDir": {},
+    "name": "ess-data"
+   },
+   {
+    "name": "kns-data",
+    "persistentVolumeClaim": {
+     "claimName": "nvcf-kns-data-rw"
+    }
+   },
+   {
+    "name": "secrets-data",
+    "persistentVolumeClaim": {
+     "claimName": "nvcf-secrets-data-rw"
+    }
+   }
+  ]
+ }
+}

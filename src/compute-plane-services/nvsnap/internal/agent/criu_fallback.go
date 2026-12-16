@@ -45,6 +45,7 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/fsaccess"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
@@ -58,7 +59,8 @@ const (
 	// last failed start; groupGPUSharePreviousKey the state it replaced
 	// ("" for a record the mark created); groupGPUShareClearedKey the
 	// bundle under which the mark was cleared, because pods without the
-	// library failed the same way.
+	// library failed the same way (clearedMark: the unknown bundle as
+	// unknownBundleMark, so an absent key is no bundle's).
 	criuGroupStateGPUShareFailed = webhook.FallbackGPUShareFailed
 	groupGPUShareFailureKey      = "gpushareFailure"
 	groupGPUSharePreviousKey     = "gpusharePreviousState"
@@ -111,30 +113,48 @@ func cachedirRecordName(key string) string { return cachedirRecordPrefix + key }
 // the namespace of UID nsUID; "" when it does not. A capture or restore
 // that failed, or a workload that does not start under the library, falls
 // back once CRIU will not try it again under this bundle: a new bundle
-// gets one more try.
+// gets one more try while attempts remain (criuGroupMaxCaptures); once
+// they are spent, it falls back under every bundle. It falls back exactly
+// when the agent will not capture it again (criuGroupRecaptures, as
+// groupRecaptures decides it), under an unknown bundle ("") as under a
+// known one: a record neither captured again nor falling back would leave
+// the configuration starting cold for good.
 //
 // A preflight refusal froze nothing, and what it found may be of one
 // deployment only (a companion admitted before a webhook fix): it falls
-// back only in the namespaces it refused under this bundle (refusedIn).
-// A pod of any other namespace, a later deployment of the configuration
-// or its namespace recreated under the same name, is admitted for CRIU,
-// and its instance's capture runs the preflight again. An unknown nsUID
-// ("", the namespace could not be read) is not another namespace.
+// back only in the namespaces whose refusal is settled (refusalRetries:
+// refused under this bundle, or under another with no attempt left). A
+// pod of any other namespace, a later deployment of the configuration or
+// its namespace recreated under the same name, is admitted for CRIU, and
+// its instance's capture runs the preflight again. An unknown nsUID ("",
+// the namespace could not be read) is not another namespace: it falls
+// back.
 func criuFallbackReason(d map[string]string, now time.Time, bundle, nsUID string) string {
 	switch d["state"] {
 	case criuGroupStateFailed, criuGroupStateRestoreFailed, criuGroupStateGPUShareFailed:
 	case criuGroupStateCapturing:
-		if bundle != "" && claimAbandonedAtLimit(d, now) {
+		if claimAbandonedAtLimit(d, now) {
 			return criuGroupStateFailed
 		}
 		return ""
 	default:
 		return ""
 	}
-	if bundle == "" || criuGroupRecaptures(d, now, bundle) {
-		return ""
+	// A refusal first: an unknown bundle ("") is a bundle like any other
+	// for it (refusedIn), so its namespace falls back as its capture is
+	// settled (groupRecaptures).
+	if isRefusal(d) {
+		if nsUID != "" && refusalRetries(d, nsUID, bundle) {
+			return ""
+		}
+		return d["state"]
 	}
-	if isRefusal(d) && nsUID != "" && !refusedIn(d, nsUID, bundle) {
+	// Whatever the bundle, an unknown one ("": the legacy tree staged, or
+	// a current-bundle naming no staged version) included: the agent of
+	// that bundle captures again exactly when criuGroupRecaptures says so
+	// (groupRecaptures), so falling back on every other record leaves each
+	// one exactly one exit, never none.
+	if criuGroupRecaptures(d, now, bundle) {
 		return ""
 	}
 	return d["state"]
@@ -146,7 +166,9 @@ func criuFallbackReason(d map[string]string, now time.Time, bundle, nsUID string
 // remain), and its capture may have failed where nothing wrote the
 // failure (its pods deleted, its agent restarted): the claim expires as a
 // failed capture, so the configuration falls back rather than start cold
-// for good (invariant 7).
+// for good (invariant 7). As a failed capture with no attempt left, it
+// does so under every bundle, an unknown one included: no bundle has an
+// attempt to try.
 func claimAbandonedAtLimit(d map[string]string, now time.Time) bool {
 	n, _ := strconv.Atoi(d["captures"])
 	if n < criuGroupMaxCaptures {
@@ -158,12 +180,41 @@ func claimAbandonedAtLimit(d map[string]string, now time.Time) bool {
 
 // refusalKeyPrefix keys, on a record of a preflight refusal, each
 // namespace the preflight refused: refused.<namespace UID> = the agent
-// bundle it was refused under, "/", and the token of the agent's write
-// (recordRefusal: how it knows a write whose reply was lost for its own). A refusal is of a namespace (by UID, so a
-// namespace recreated under its old name is a new one) and a bundle: once
-// recorded, a namespace is not preflighted again under that bundle, and
-// one namespace's refusal does not displace another's.
+// bundle it was last refused under, "/", and the token of the agent's
+// write (recordRefusal: how it knows a write whose reply was lost for its
+// own). A refusal is of a namespace (by UID, so a namespace recreated
+// under its old name is a new one): once recorded, a namespace is not
+// preflighted again under that bundle, under another bundle only while
+// attempts remain (refusalRetries), and one namespace's refusal, of
+// whatever bundle, does not displace another's.
 const refusalKeyPrefix = "refused."
+
+// A refusal record holds at most refusalEntriesMax entries and
+// refusalBytesMax of data (recordRefusal). At the bound the entries of
+// other bundles than the writer's go first; still at it, the record is
+// full under the writer's bundle (refusalsFullKey), and every namespace
+// falls back under that bundle rather than be preflighted into a record
+// that cannot take its refusal. An agent of another bundle preflights
+// again; at the bound its refusal drops the full bundle's entries and
+// mark. A ConfigMap holds 1 MiB; an entry is some 130 bytes.
+const (
+	refusalEntriesMax = 2048
+	refusalBytesMax   = 512 << 10
+	refusalsFullKey   = "refusalsFull"
+)
+
+// refusalsFull reports whether refusal record data d holds as many
+// entries, or as much data, as it may.
+func refusalsFull(d map[string]string) bool {
+	n, bytes := 0, 0
+	for k, v := range d {
+		bytes += len(k) + len(v)
+		if strings.HasPrefix(k, refusalKeyPrefix) {
+			n++
+		}
+	}
+	return n >= refusalEntriesMax || bytes >= refusalBytesMax
+}
 
 // isRefusal reports a record of a preflight refusal (recordRefusal: state
 // failed, a reason with preflightRefusalPrefix), as opposed to a capture
@@ -173,11 +224,36 @@ func isRefusal(d map[string]string) bool {
 }
 
 // refusedIn reports whether refusal record d refuses the namespace of UID
-// nsUID under agent bundle bundle. A record written before refusals were
-// keyed by namespace UID refuses none: each namespace is preflighted
-// again, once.
+// nsUID under agent bundle bundle, an unknown bundle ("") included: it is
+// a bundle like any other, so a refusal under it settles its namespace
+// there. A record written before refusals were keyed by namespace UID
+// refuses none.
 func refusedIn(d map[string]string, nsUID, bundle string) bool {
-	return nsUID != "" && bundle != "" && refusalBundle(d[refusalKeyPrefix+nsUID]) == bundle
+	v := d[refusalKeyPrefix+nsUID]
+	return nsUID != "" && v != "" && refusalBundle(v) == bundle
+}
+
+// refusalRetries reports whether refusal record d lets an agent of bundle
+// preflight an instance of the namespace of UID nsUID again. A namespace
+// it never refused is preflighted, whatever attempts are left: a refusal
+// froze nothing, and what it found may be of one deployment only. One it
+// refused under this bundle is not (refusedIn). One it refused under
+// another bundle is, while attempts remain (criuGroupMaxCaptures): each
+// refusal of a namespace already refused spends one (recordRefusal), so
+// agents of two bundles during a rollout preflight it a bounded number of
+// times, not on every pod for good.
+func refusalRetries(d map[string]string, nsUID, bundle string) bool {
+	if full, ok := d[refusalsFullKey]; ok && full == bundle {
+		return false // full under this bundle: fails closed (refusalsFull)
+	}
+	if d[refusalKeyPrefix+nsUID] == "" {
+		return true
+	}
+	if refusedIn(d, nsUID, bundle) {
+		return false
+	}
+	n, _ := strconv.Atoi(d["captures"])
+	return n < criuGroupMaxCaptures
 }
 
 // refusalBundle is the bundle of a refused.<UID> value: before its token.
@@ -582,11 +658,11 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 	// A failure to read or write the record is tried again on the pod's
 	// next event.
 	retryLater := func() { c.attempted.Delete(attempt) }
+	// An unknown bundle ("": the legacy tree, or a current-bundle naming
+	// no staged version) is a bundle like any other: its mark makes the
+	// configuration fall back there, and a known bundle tries the library
+	// again (criuGroupRecaptures).
 	bundle := c.a.currentBundle()
-	if bundle == "" {
-		log.Warn("gpushare: a pod failed to start; the node bundle version is unknown, so its configuration is not marked")
-		return
-	}
 	log = log.WithField("criuGroup", key)
 	// A pod on a faulty GPU fails with the library or without it: its
 	// failure says nothing about the library, either way.
@@ -652,7 +728,7 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 // restore and never start under the library), one being captured, or one
 // whose mark was cleared under bundle, is left alone.
 func markGPUShare(d map[string]string, bundle string, failure report.Safe, now time.Time) bool {
-	if recordUsable(d) || d[groupGPUShareClearedKey] == bundle {
+	if recordUsable(d) || d[groupGPUShareClearedKey] == clearedMark(bundle) {
 		return false
 	}
 	switch d["state"] {
@@ -677,6 +753,22 @@ func markGPUShare(d map[string]string, bundle string, failure report.Safe, now t
 	return true
 }
 
+// unknownBundleMark is how a clear (groupGPUShareClearedKey) records the
+// unknown bundle (""): no valid bundle id holds '(' (validBundleID), and
+// an absent key, which reads as "", is then no bundle's. Were it "", a
+// record never cleared would read as cleared under the unknown bundle,
+// and a failed start under the library there would never be marked.
+const unknownBundleMark = "(unknown)"
+
+// clearedMark is the groupGPUShareClearedKey value of a clear under
+// bundle.
+func clearedMark(bundle string) string {
+	if bundle == "" {
+		return unknownBundleMark
+	}
+	return bundle
+}
+
 // clearGPUShare undoes the mark of bundle on d.
 func clearGPUShare(d map[string]string, bundle string, failure report.Safe) bool {
 	if d["state"] != criuGroupStateGPUShareFailed || d[groupAgentBundleKey] != bundle {
@@ -687,7 +779,7 @@ func clearGPUShare(d map[string]string, bundle string, failure report.Safe) bool
 		// The mark made the record: it records nothing else.
 		d["state"] = criuGroupStateFailed
 	}
-	d[groupGPUShareClearedKey] = bundle
+	d[groupGPUShareClearedKey] = clearedMark(bundle)
 	setFailure(d, groupGPUShareFailureKey, report.Join(codeGPUShareCleared.Safe(), report.Msg("without the library too:"), failure))
 	delete(d, groupGPUSharePreviousKey)
 	return true
@@ -1209,6 +1301,9 @@ func (c *criuAutoRestorer) considerFallbackCapture(ctx context.Context, pod *cor
 // captureFallbackRank captures the pod's rank. again reports a capture
 // that may succeed on a later event (the tree was still changing).
 func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.Pod) (again bool, err error) {
+	if pod.Annotations[webhook.FallbackReasonAnnotation] == webhook.FallbackNSCold {
+		return c.captureNSColdRank(ctx, pod) // nscold_cachedir.go
+	}
 	defer metrics.Active("checkpoint")()
 	key, ordinal, err := c.a.podFallbackKey(ctx, pod)
 	if err != nil {
@@ -2070,6 +2165,9 @@ func validCachedirCapture(dir string) (cachedirManifest, error) {
 // makes the directories a fetch does not carry. Its links are the seed's
 // to make.
 func completeCachedirCapture(dir string) error {
+	if _, _, gen, cold := webhook.ParseNSColdCaptureID(filepath.Base(dir)); cold {
+		return verifyNSColdCapture(dir, gen)
+	}
 	man, err := validCachedirCapture(dir)
 	if err != nil {
 		return err
@@ -2116,6 +2214,10 @@ func (a *Agent) markCachedirReady(id string) error {
 // considerFallbackFetch brings the capture a pod is seeded from to this
 // node and marks it ready. The pod may name only its own rank's capture.
 func (c *criuAutoRestorer) considerFallbackFetch(ctx context.Context, pod *corev1.Pod) {
+	if pod.Annotations[webhook.FallbackReasonAnnotation] == webhook.FallbackNSCold {
+		c.considerNSColdFetch(ctx, pod) // nscold_cachedir.go
+		return
+	}
 	id := pod.Annotations[webhook.FallbackCaptureAnnotation]
 	if id == "" {
 		return
@@ -2182,6 +2284,47 @@ type cachedirServeSet struct {
 	files, dirs map[string]bool
 }
 
+// servedCaptureFiles lists the files, relative to the capture tree, that
+// a cachedir capture's manifest names, or an error for a capture the
+// receiving side would refuse. A namespace cold capture (NSColdCapturePrefix)
+// has its own manifest: every entry must lie in the compile caches
+// (nsColdAllows); the receiver checks each file's sha256
+// (verifyNSColdCapture). Any other is a v1 capture (validCachedirCapture).
+func servedCaptureFiles(id, dir string) ([]string, error) {
+	if !strings.HasPrefix(id, webhook.NSColdCapturePrefix) {
+		man, err := validCachedirCapture(dir)
+		if err != nil {
+			return nil, err
+		}
+		files := make([]string, 0, len(man.Files))
+		for _, f := range man.Files {
+			files = append(files, f.Path)
+		}
+		return files, nil
+	}
+	b, err := os.ReadFile(filepath.Join(dir, cachedirManifestFile)) //nolint:gosec // a capture directory
+	if err != nil {
+		return nil, err
+	}
+	var man nsColdManifest
+	if err := json.Unmarshal(b, &man); err != nil {
+		return nil, err
+	}
+	if man.Version != nsColdManifestVersion {
+		return nil, fmt.Errorf("namespace cold capture manifest version %d", man.Version)
+	}
+	var files []string
+	for _, e := range man.Entries {
+		if !nsColdAllows(e.Path, e.Type == fsaccess.TypeDir) {
+			return nil, fmt.Errorf("%s is outside the compile caches", e.Path)
+		}
+		if e.Type == fsaccess.TypeFile {
+			files = append(files, path.Clean(e.Path))
+		}
+	}
+	return files, nil
+}
+
 // cachedirServed returns what of checkpoint id the peer API may serve,
 // by slash-separated path under the checkpoint and whether it is a
 // directory; nil for a cachedir capture the receiving side would refuse
@@ -2202,7 +2345,7 @@ func (a *Agent) cachedirServed(id string, fresh bool) (serves func(rel string, d
 	set, ok := cachedirServeSets.Load(dir)
 	if s, _ := set.(cachedirServeSet); fresh || !ok || s.manifest != inodeOf(fi) || !s.mtime.Equal(fi.ModTime()) {
 		judged, gerr := cachedirGeneration(dir)
-		man, err := validCachedirCapture(dir)
+		listed, err := servedCaptureFiles(id, dir)
 		if err != nil {
 			cachedirServeSets.Delete(dir)
 			// Released only when the generation is the one judged, before
@@ -2213,8 +2356,8 @@ func (a *Agent) cachedirServed(id string, fresh bool) (serves func(rel string, d
 			return nil, true
 		}
 		s = cachedirServeSet{manifest: inodeOf(fi), mtime: fi.ModTime(), files: map[string]bool{cachedirManifestFile: true}, dirs: map[string]bool{".": true}}
-		for _, f := range man.Files {
-			p := path.Join(webhook.FallbackCaptureTree, f.Path)
+		for _, f := range listed {
+			p := path.Join(webhook.FallbackCaptureTree, f)
 			s.files[p] = true
 			for d := path.Dir(p); !s.dirs[d]; d = path.Dir(d) {
 				s.dirs[d] = true
@@ -2368,7 +2511,8 @@ var cachedirInvalidated sync.Map
 // recorded with no generation, is kept. A release that does not happen (an error, or a rank not
 // recorded complete yet) is tried again on the next read.
 func (a *Agent) invalidateCachedirCapture(id, gen string, why error) {
-	if gen == "" || a.kubeClient == nil {
+	// Namespace cold captures have their own record and reaper.
+	if gen == "" || a.kubeClient == nil || strings.HasPrefix(id, webhook.NSColdCapturePrefix) {
 		return
 	}
 	k := id + "@" + gen

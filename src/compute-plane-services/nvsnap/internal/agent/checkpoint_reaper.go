@@ -14,8 +14,8 @@ package agent
 // A checkpoint a pod on this node is restoring from or restored from is
 // kept either way, and so are the checkpoints of a capture still running
 // (its record capturing). A record abandoned before its verification
-// (verify_abandoned.go) names nothing: its namespace is gone, and it is
-// restored only there. While the checkpoint filesystem is low
+// (verify_abandoned.go) names nothing: it is not usable, its namespace
+// having ended, and it was restored only there. While the checkpoint filesystem is low
 // (capture_disk.go) the age is pressureRetireAge. A retired instance
 // capture's catalog row goes with it, through a tombstone retried within
 // a budget after the sweep (a lone capture's row is its configuration's,
@@ -85,7 +85,7 @@ func (a *Agent) retirableCheckpoints(ctx context.Context, pods []corev1.Pod, now
 			continue
 		}
 		capturing := r.Data["state"] == criuGroupStateCapturing
-		if !capturing && (!recordUsable(r.Data) || r.Data[groupAbandonedKey] != "") {
+		if !capturing && !recordUsable(r.Data) {
 			continue
 		}
 		for k, v := range r.Data {
@@ -187,7 +187,7 @@ func (a *Agent) retirableCachedirCaptures(ctx context.Context, pods []corev1.Pod
 	var out []string
 	for _, e := range ents {
 		id := e.Name()
-		if !e.IsDir() || !strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
+		if !e.IsDir() || !strings.HasPrefix(id, webhook.FallbackCapturePrefix) || strings.HasPrefix(id, webhook.NSColdCapturePrefix) {
 			continue
 		}
 		// From when the cachedir was HOME: it may hold credentials, and is
@@ -220,6 +220,10 @@ func (a *Agent) reapCheckpoints(ctx context.Context, pods []corev1.Pod, now time
 		// counts it among what the reaper is about to free.
 		freeing = a.retireForDisk(ctx, records.Items, pods, now)
 	}
+	if a.criuRestore != nil {
+		a.criuRestore.retireAttemptRecords(ctx) // restore_claim.go
+	}
+	a.reapNSCold(ctx, pods, now) // nscold_cachedir.go
 	age := checkpointRetireAge
 	if freeing || a.checkpointDiskLow() {
 		age = pressureRetireAge

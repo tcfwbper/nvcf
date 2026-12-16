@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -51,6 +52,10 @@ func TestParseCRIUGroup(t *testing.T) {
 		"failed":          func(d map[string]string) { d["state"] = "failed" },
 		"missing a rank":  func(d map[string]string) { delete(d, "checkpoint.1") },
 		"unreadable size": func(d map[string]string) { d["size"] = "x" },
+		// A namespace capture (v2) record, or any schema this build does
+		// not know, is never read as a group record.
+		"schema v2":      func(d map[string]string) { d[nscapture.SchemaVersionKey] = nscapture.SchemaVersion },
+		"unknown schema": func(d map[string]string) { d[nscapture.SchemaVersionKey] = "9" },
 	} {
 		d := map[string]string{}
 		for k, v := range data {

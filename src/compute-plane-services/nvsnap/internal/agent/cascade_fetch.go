@@ -274,7 +274,7 @@ func (a *Agent) ensureLocalIn(ctx context.Context, root, checkpointID string, in
 		var err error
 		if sources, err = a.fetchCheckpointSources(ctx, checkpointID); err != nil {
 			a.log.WithError(err).WithField("checkpoint_id", checkpointID).Warn("EnsureLocal: cannot list the sources for the rails tier; trying the next tier")
-		} else if err := a.fetchOverRails(ctx, checkpointID, localDir, sources.Peers); err == nil {
+		} else if err := checkedFetch(ctx, localDir, a.fetchOverRails(ctx, checkpointID, localDir, sources.Peers)); err == nil {
 			fetched = true
 			setTier("rails")
 			a.log.WithFields(map[string]interface{}{"checkpoint_id": checkpointID, "elapsed": time.Since(railsStart).String()}).
@@ -320,7 +320,7 @@ func (a *Agent) ensureLocalIn(ctx context.Context, root, checkpointID string, in
 		fsSpan.SetAttributes(attribute.String("nvsnap.cascade.tier", "L2-fsstore"))
 		a.log.WithField("checkpoint_id", checkpointID).Info("EnsureLocal: FSStore hit, copying from shared mount")
 		fsStart := time.Now()
-		if err := a.fsStore.fetchToLocal(fsCtx, checkpointID, localDir); err != nil {
+		if err := checkedFetch(ctx, localDir, a.fsStore.fetchToLocal(fsCtx, checkpointID, localDir)); err != nil {
 			spanFailed(fsSpan, report.Join(report.Msg("fsstore copy failed"), report.SafeOf(err, codeInternal)))
 			fsSpan.End()
 			a.log.WithError(err).WithField("checkpoint_id", checkpointID).
@@ -345,7 +345,7 @@ func (a *Agent) ensureLocalIn(ctx context.Context, root, checkpointID string, in
 	// node. Unavailable (no ready copy, no L2) falls through to the peers;
 	// so does a failed read, which keeps the peers as the last resort.
 	l2Start := time.Now()
-	if err := a.fetchFromL2(ctx, checkpointID, localDir); err == nil {
+	if err := checkedFetch(ctx, localDir, a.fetchFromL2(ctx, checkpointID, localDir)); err == nil {
 		fetched = true
 		setTier("L2-volume")
 		a.log.WithFields(map[string]interface{}{"checkpoint_id": checkpointID, "elapsed": time.Since(l2Start).String()}).
@@ -449,7 +449,7 @@ func (a *Agent) fetchFromPeers(ctx context.Context, checkpointID, localDir strin
 		)
 		start := time.Now()
 		a.peerLoad.inc(peer.AgentURL)
-		peerErr := a.fetchFromPeer(peerCtx, peer.AgentURL, alts, checkpointID, localDir)
+		peerErr := checkedFetch(ctx, localDir, a.fetchFromPeer(peerCtx, peer.AgentURL, alts, checkpointID, localDir))
 		a.peerLoad.dec(peer.AgentURL)
 		if peerErr != nil {
 			spanFailed(peerSpan, report.Join(report.Msg("peer fetch failed"), report.SafeOf(peerErr, codeInternal)))
@@ -472,6 +472,26 @@ func (a *Agent) fetchFromPeers(ctx context.Context, checkpointID, localDir strin
 	}
 
 	return fmt.Errorf("all %d peers failed for checkpoint %s", len(sources.Peers), checkpointID)
+}
+
+// fetchCheckKey keys the check a fetch's caller has for each copy.
+type fetchCheckKey struct{}
+
+// withFetchCheck has EnsureLocal check each tier's or peer's copy with
+// check before it takes it and advertises this node as a source; a copy
+// that fails is cleared and the next source tried.
+func withFetchCheck(ctx context.Context, check func(dir string) error) context.Context {
+	return context.WithValue(ctx, fetchCheckKey{}, check)
+}
+
+// checkedFetch is err, or ctx's check of dir once the fetch succeeded.
+func checkedFetch(ctx context.Context, dir string, err error) error {
+	if check, ok := ctx.Value(fetchCheckKey{}).(func(string) error); ok && err == nil {
+		if err = check(dir); err != nil {
+			return fmt.Errorf("the copy does not verify: %w", err)
+		}
+	}
+	return err
 }
 
 // catalogSources mirrors the JSON returned by nvsnap-server's

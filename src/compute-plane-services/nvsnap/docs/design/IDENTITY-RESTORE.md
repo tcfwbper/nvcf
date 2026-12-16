@@ -296,6 +296,24 @@ read is refused: a live lease is kept
 alive rather than refused, and a restore that finds the engine already
 running hands the lease over to it instead of revoking it.
 
+A restore is complete only once its commit lands
+(`internal/agent/restore_publish.go`): the compare-and-swap on the group
+attempt's home record that the attempt still owns, or, for a lone
+restore, the restored mark bound to the pod's UID. A commit that fails,
+finds the record gone, or finds the attempt taken over runs the restore's
+one undo path: its registrations are deleted, its pods disposed of and
+the failure recorded; it is never observed restored. A group commit
+writes its fence alone; a commit whose reply is lost is decided by
+reading its write token back. Writes after the commit (the pods named
+for verification, the history, the cleared counters, the lone
+restore's node record) do not undo it.
+
+A Kubernetes-discovery worker's registration is moved by the same schema
+as any restore's (`registration_schema.go`). An identity capture keeps a
+Dynamo namespace that may hold its Kubernetes namespace; the schema
+copies it in the capture's namespace, the only one an identity capture
+restores into, and refuses it anywhere else.
+
 A lone restore checks again, once the identity is set up, that its
 placeholder is still the pod it was set up for (`criu_auto_restore.go`
 `restore`, `samePlaceholder`), and binds the restore to that pod's UID

@@ -177,7 +177,7 @@ func outputCode(b []byte) report.Code {
 }
 
 // captureCodes is every Code a line c kept has, most specific first.
-func captureCodes(c *toollog.Capture) []report.Code {
+func captureCodes(c *toollog.Capture, suspend bool) []report.Code {
 	// A row none of whose keys is anywhere in the output matches no line:
 	// a scan of megabytes of progress tries only the rows that could.
 	// Rule out keys containing bytes absent from the entire capture.
@@ -209,15 +209,25 @@ func captureCodes(c *toollog.Capture) []report.Code {
 		some = some || active[i]
 	}
 	seen := make([]bool, len(toolCatalogueRows))
-	if !some {
+	var class report.Code
+	wantQuiesce := suspend && c.Contains([]byte("pid="))
+	if !some && !wantQuiesce {
 		return nil
 	}
 	c.Lines(func(line []byte) {
+		if wantQuiesce && (class.IsZero() || class == codeQuiesceRDMA || class == codeQuiesceChurn) && bytes.Contains(line, []byte("pid=")) {
+			if v := quiesceCode(string(line)); !v.IsZero() && (v != codeQuiesceChurn || class.IsZero()) {
+				class = v
+			}
+		}
 		if r := lineRowIn(bytes.TrimSpace(line), active); r >= 0 {
 			seen[r] = true
 		}
 	})
 	var out []report.Code
+	if !class.IsZero() {
+		out = append(out, class)
+	}
 	for i, ok := range seen {
 		if ok {
 			out = append(out, toolCatalogueRows[i].code)

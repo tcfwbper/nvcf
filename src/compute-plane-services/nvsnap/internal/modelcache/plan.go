@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // Single flight (docs/design/model-cache-single-flight.md): the agent
@@ -130,4 +132,20 @@ func Plans(keyDir string) []string {
 		}
 	}
 	return out
+}
+
+// LockVolume takes the single-flight writer lock on the emptyDir itself.
+// The agent and helper see the same directory through different mounts.
+// Its inode survives clearing the volume. Closing the file (including on
+// process exit) releases ownership without leaving a lock file in the tree.
+func LockVolume(dir string) (*os.File, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
 }

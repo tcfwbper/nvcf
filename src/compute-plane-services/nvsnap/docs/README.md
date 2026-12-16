@@ -74,6 +74,7 @@ the column below is that status, corrected where the code disagrees.
 |---|---|---|
 | [GPUSHARE.md](design/GPUSHARE.md) | How multi-GPU workloads are checkpointed: the gpushare shim, its chunk store, limits, validation | Integration section checked 2026-10-21; predates the rootfs-diff archive and placeholder model landings |
 | [STOP-THE-WORLD-CAPTURE.md](design/STOP-THE-WORLD-CAPTURE.md) | Why an instance is frozen as a whole for a capture, and how | Built (`internal/agent/group_freeze.go`) |
+| [NAMESPACE-CAPTURE-V2.md](design/NAMESPACE-CAPTURE-V2.md) | How a function namespace's pods are captured and restored as one unit, with no controller or engine branches: membership, edge hold, slots, restore session | Always on for CRIU deployments; `agent.namespaceCapture` tunes it (`internal/nscapture`) |
 | [CRIU-CAPTURE-FALLBACK.md](design/CRIU-CAPTURE-FALLBACK.md) | What happens when a CRIU capture fails: one attempt per agent release, every member's error kept, MPTCP refused before the freeze | Partly built (§3 of the note) |
 | [RAILS-FETCH-CONCURRENCY.md](design/RAILS-FETCH-CONCURRENCY.md) | How rails transfers run concurrently: one rails pod per node that serves and fetches, source ranking, small checkpoints over HTTP | Built (`internal/agent/rails_fetch.go`, `rails_serve.go`, `rails_jobs.go`) |
 | [NIXL-PAUSE.md](design/NIXL-PAUSE.md) | How a disaggregated vLLM pod with NIXL KV over RDMA is captured: the opt-in, nixl-pause before the suspend, nixl-resume after the restore | Built, behind `webhook.nixlPause.enabled` (`internal/agent/gpushare_nixl.go`) |

@@ -101,6 +101,13 @@ type Config struct {
 	// on its loopback, translated at its edge, when no other pod uses it
 	// (restore_address.go).
 	RestoreCapturedAddress bool
+
+	// NamespaceCapture configures namespace capture v2: a function
+	// namespace's pods captured and restored as one unit, with no
+	// controller or engine branches (docs/design/NAMESPACE-CAPTURE-V2.md).
+	// It does not switch v2 on or off: a namespace whose labels carry a
+	// function scope (nscapture.Config.ScopeLabels) is v2's.
+	NamespaceCapture NamespaceCaptureConfig
 	// IdentityRestore captures a Dynamo worker that registers in a shared
 	// etcd alone, with its etcd identity, and restores it as that identity
 	// (identity_etcd.go; --identity-restore).
@@ -397,6 +404,10 @@ type Agent struct {
 	// not use, with why, each logged once (recordNotUsed).
 	recordNotUsedSeen sync.Map
 
+	// hostAliases keeps restored names in placeholders' /etc/hosts
+	// (restore_hostnames.go).
+	hostAliases hostAliasKeeper
+
 	// fabricSessions maps a multi-node gpushare session's pod key to its
 	// directory on this node (see gpushare_fabric.go).
 	fabricSessions sync.Map
@@ -436,7 +447,9 @@ type Agent struct {
 	runtime    runtime.Runtime
 	containerd *containerd.Client // non-nil only when runtime is containerd (for containerd-specific calls)
 	cuda       *cuda.Manager
-	server     *http.Server
+	// findGPUProcesses replaces cuda.FindGPUProcesses in tests.
+	findGPUProcesses func(context.Context) ([]int, error)
+	server           *http.Server
 
 	// captureBackend is the rootfs-only auto-capture loop's backend
 	// (Local hostpath + ConfigMap manifest registry). Non-nil only
@@ -489,6 +502,11 @@ type Agent struct {
 	// dynClient reads custom resources (grove_replicas.go); nil without
 	// a kube client.
 	dynClient dynamic.Interface
+
+	// nsCapture is namespace capture v2 (ns_capture.go), made once on
+	// first use; nil when it is off.
+	nsCaptureOnce sync.Once
+	nsCapture     *nsCapture
 
 	// groveReplicas, when set, reads a namespace's Grove scaling groups'
 	// replicas in place of the API (grove_replicas.go); for tests.
@@ -667,6 +685,18 @@ func New(cfg Config) (*Agent, error) {
 	return agent, nil
 }
 
+// recoverAtStart takes up what an earlier run of the agent left in
+// progress (recoveryRecords).
+func (a *Agent) recoverAtStart(ctx context.Context) {
+	// A capture this agent was holding pods for ended with its last run.
+	a.recoverPodHolds(a.log.WithField("subsys", "pod-hold"))
+	// Restored names kubelet may drop from a placeholder's /etc/hosts are
+	// kept by whichever run of the agent is up.
+	a.recoverHostAliasKeepers(hostNamesProcBase(), a.log.WithField("subsys", "host-aliases"))
+	// So did a dump it was running: replace what it may have left stopped.
+	go a.recoverInterruptedSources(ctx, a.log.WithField("subsys", "capture-marker"))
+}
+
 // Run starts the agent
 func (a *Agent) Run(ctx context.Context) error {
 	metrics.RegisterAgent()
@@ -680,10 +710,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	// Every agent exports nvsnap_build_info, whatever its capture method,
 	// so a missing series means an agent is not scraped.
 	a.publishBuildInfo()
-	// A capture this agent was holding pods for ended with its last run.
-	a.recoverPodHolds(a.log.WithField("subsys", "pod-hold"))
-	// So did a dump it was running: replace what it may have left stopped.
-	go a.recoverInterruptedSources(ctx, a.log.WithField("subsys", "capture-marker"))
+	a.recoverAtStart(ctx)
 
 	// OpenTelemetry. No-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset,
 	// so prod clusters without Jaeger pay zero overhead.
@@ -1017,6 +1044,9 @@ func (a *Agent) newRouter() *mux.Router {
 	// Instance companions (criu_companion.go): a rank's connections, and
 	// the continue of a companion restored stopped.
 	router.HandleFunc("/v1/pods/{namespace}/{pod}/peers", a.peersHandler).Methods("GET")
+	// A namespace capture's edge check (ns_capture.go).
+	router.HandleFunc("/v1/pods/{namespace}/{pod}/inbound", a.inboundHandler).Methods("GET")
+	router.HandleFunc("/v1/pods/{namespace}/{pod}/worker-state", a.workerStateHandler).Methods("GET")
 	// Capture preflight (capture_preflight.go): an instance's report, and
 	// the host checks of a pod on this node.
 	router.HandleFunc("/v1/capture-preflight/pod/{namespace}/{pod}", a.podPreflightHandler).Methods("GET")
@@ -1035,6 +1065,9 @@ func (a *Agent) newRouter() *mux.Router {
 	router.HandleFunc("/v1/checkpoints/{id}", a.deleteCheckpointHandler).Methods("DELETE")
 	router.HandleFunc("/v1/checkpoints/{id}/files", a.listCheckpointFilesHandler).Methods("GET")
 	router.HandleFunc("/v1/checkpoints/{id}/file", a.readCheckpointFileHandler).Methods("GET")
+	// A group restore's driver reads each GPU rank's clock budget input
+	// here (groupClockBudget).
+	router.HandleFunc("/v1/checkpoints/{id}/restore-clock", a.restoreClockInputHandler).Methods("GET")
 	// Phase 5d.1: peer-fanout manifest endpoint. Returns a flat,
 	// recursive list of every file in the checkpoint dir with size +
 	// modtime. Receivers iterate this list to drive parallel
@@ -1253,6 +1286,10 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("failed to read directory"))
 		return
 	}
+	if real, rerr := filepath.EvalSymlinks(targetDir); rerr != nil || !servesResolved(serves, checkpointDir, real, true) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("failed to read directory"))
+		return
+	}
 
 	entries, err := os.ReadDir(targetDir)
 	if err != nil {
@@ -1437,6 +1474,24 @@ func (a *Agent) peerServes(w http.ResponseWriter, r *http.Request, id string, fr
 	return serves, true
 }
 
+// servesResolved reports whether serves allows real, a path with its links
+// resolved, under checkpoint directory root (resolved too): a path outside
+// it, or one that cannot be told, is not served.
+func servesResolved(serves func(rel string, dir bool) bool, root, real string, dir bool) bool {
+	if serves == nil {
+		return false
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(realRoot, real)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return serves(filepath.ToSlash(rel), dir)
+}
+
 // ensureLocalHandler runs EnsureLocal synchronously and returns once
 // the checkpoint dir is materialized on this node (or all tiers
 // failed). The restore caller polls /v1/checkpoints/{id}/files to
@@ -1510,9 +1565,11 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	if serves, ok := a.peerServes(w, r, id, false); !ok {
+	serves, ok := a.peerServes(w, r, id, false)
+	if !ok {
 		return
-	} else if !serves(filepath.ToSlash(relPath), false) {
+	}
+	if !serves(filepath.ToSlash(relPath), false) {
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
 		return
 	}
@@ -1529,7 +1586,10 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if a.config.inPrivateDir(targetFile) {
+	// What a link leads to is served only if it is served itself: a
+	// listed path that is a link must not hand out a file the serving
+	// rules leave out (a private one the manifest does not list).
+	if a.config.inPrivateDir(targetFile) || !servesResolved(serves, checkpointDir, targetFile, false) {
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
 		return
 	}

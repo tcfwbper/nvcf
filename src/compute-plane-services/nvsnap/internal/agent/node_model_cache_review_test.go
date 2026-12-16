@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
@@ -37,7 +38,7 @@ func TestModelCacheTenantScopeReadsTheLabelBeforeTheAgentHasAClient(t *testing.T
 	buildKubeClient = func() (kubernetes.Interface, error) { return kube, nil }
 	defer func() { buildKubeClient = prev }()
 	a := &Agent{log: logrus.New(), config: Config{AuthMode: AuthRequired, NodeName: "a", TenantLabel: "org",
-		NodeModelCache: NodeModelCacheConfig{Enabled: true, Root: t.TempDir()}}}
+		NodeModelCache: NodeModelCacheConfig{Enabled: true, Root: cacheRootOutlivingTheTest(t)}}}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	a.startNodeModelCache(ctx, mux.NewRouter())
@@ -141,11 +142,11 @@ func TestModelCachePeerFetchIsTraced(t *testing.T) {
 	if err := a.c.register(context.Background(), key, filepath.Base(gen)); err != nil {
 		t.Fatal(err)
 	}
-	b.c.fill(context.Background(), key)
+	b.c.fill(context.Background(), key, modelcache.Limits{})
 	if !b.has(key) {
 		t.Fatal("the fill did not fetch the key")
 	}
-	if _, _, err := b.c.fillFrom(context.Background(), key, "gone"); err == nil {
+	if _, _, err := b.c.fillFrom(context.Background(), key, "gone", modelcache.Limits{}); err == nil {
 		t.Fatal("a fetch from a peer with no address succeeded")
 	}
 
@@ -181,4 +182,20 @@ func TestModelCachePeerFetchIsTraced(t *testing.T) {
 	if sources == 0 || ok != 1 || failed != 1 {
 		t.Fatalf("spans: %d sources, %d fetches from a, %d failed fetches; want at least 1, 1, 1", sources, ok, failed)
 	}
+}
+
+// cacheRootOutlivingTheTest is a cache root removed after the test on a
+// best effort: the cache's own goroutines, stopped by the test's cancel,
+// may still write in it while t.TempDir's cleanup would fail the test.
+func cacheRootOutlivingTheTest(t *testing.T) string {
+	t.Helper()
+	d, err := os.MkdirTemp("", "nvsnap-model-cache-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		time.Sleep(100 * time.Millisecond)
+		_ = os.RemoveAll(d)
+	})
+	return d
 }

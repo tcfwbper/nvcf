@@ -26,7 +26,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -36,15 +38,20 @@ import (
 var placeholderComms = map[string]bool{"nvsnap-idle": true, "sh": true, "sleep": true}
 
 // restoredRef is what the agent restored into a pod, from its own records
-// (restore_trust.go), never from the pod's annotations: a lone restore's
-// checkpoint, or a group restore's record key.
+// (restore_trust.go, restored_watch_entries.go), never from the pod's
+// annotations: a lone restore's checkpoint, or a group restore's record key.
 type restoredRef struct {
 	container  string
 	checkpoint string // a lone restore
 	group      string // a rank of a group restore
+	// instance: a rank's restore's pods, "UID/container" in slot order
+	// (restoredWatch.instance).
+	instance string
 	// failed: a lone restore whose failure is recorded already, its
 	// placeholder not yet disposed of (restoreRecord.Failed).
 	failed bool
+	// unmarked identifies a restart proven while the mark was pending.
+	unmarked bool
 }
 
 // restoredBy returns what the agent restored into pod, or false when it
@@ -53,15 +60,14 @@ func (c *criuAutoRestorer) restoredBy(ctx context.Context, pod *corev1.Pod) (res
 	if rec, ok := c.restoredRecordOf(pod.UID); ok {
 		return restoredRef{container: rec.Container, checkpoint: rec.Checkpoint, failed: rec.Failed}, true, nil
 	}
-	key := pod.Annotations[webhook.CRIUGroupAnnotation]
-	if key == "" || !isGroupPlaceholder(pod) {
-		return restoredRef{}, false, nil
-	}
-	container, err := c.groupRestoredContainer(ctx, key, pod.UID)
-	if err != nil || container == "" {
+	// A rank of a group or namespace restore: its own watch entry
+	// (restored_watch_entries.go), never the capture's record, which names
+	// only the capture's last restore.
+	w, ok, err := c.restoredWatchOf(ctx, pod.UID)
+	if err != nil || !ok {
 		return restoredRef{}, false, err
 	}
-	return restoredRef{container: container, group: key}, true, nil
+	return restoredRef{container: w.container, group: w.record, instance: w.instance}, true, nil
 }
 
 // considerRestored checks a restored pod's engine.
@@ -111,15 +117,23 @@ func (c *criuAutoRestorer) considerRestored(ctx context.Context, pod *corev1.Pod
 // is ended.
 const restoredGoneConfirm = time.Minute
 
+func restartedAfter(pod *corev1.Pod, container string, at time.Time) bool {
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.Name == container && cs.RestartCount > 0 && cs.LastTerminationState.Terminated != nil &&
+			cs.LastTerminationState.Terminated.FinishedAt.After(at) {
+			return true
+		}
+	}
+	return false
+}
+
 // restoredEngineGone returns why the pod's restored engine is gone, or ""
 // while it runs or when that cannot be told; sure when no second look is
 // needed (the container restarted).
 func (c *criuAutoRestorer) restoredEngineGone(ctx context.Context, pod *corev1.Pod, container string) (reason string, sure bool) {
-	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.Name == container && cs.RestartCount > 0 && cs.LastTerminationState.Terminated != nil &&
-			cs.LastTerminationState.Terminated.FinishedAt.After(restoredAt(pod).Time) {
-			return fmt.Sprintf("container %s restarted after the restore", container), true
-		}
+	if restartedAfter(pod, container, restoredAt(pod).Time) {
+		return fmt.Sprintf("container %s restarted after the restore", container), true
 	}
 	info, err := c.a.runtime.FindContainerByPod(ctx, pod.Namespace, pod.Name, container)
 	if err != nil || info == nil || info.PID == 0 {
@@ -129,11 +143,20 @@ func (c *criuAutoRestorer) restoredEngineGone(ctx context.Context, pod *corev1.P
 	if _, err := os.Stat("/host/proc"); err == nil {
 		procBase = "/host/proc"
 	}
+	if root, ok := c.restoredRootOf(info.ID); ok {
+		// The engine is the restored tree: its root ended, the engine is
+		// gone, whatever else of the pod holds a GPU.
+		if processEnded(procBase, root.PID, root.Start) {
+			return fmt.Sprintf("the restored process tree's root (pid %d) has ended", root.PID), true
+		}
+		return "", false
+	}
 	if !onlyPlaceholderLeft(procBase, int(info.PID)) {
 		return "", false
 	}
-	// A GPU process of the pod anywhere (the restored tree may hang off
-	// another parent) means the engine runs.
+	// No record of the restored root (a restore by an agent before this
+	// one): a GPU process of the pod anywhere (the restored tree may hang
+	// off another parent) means the engine runs.
 	if gpuPID, err := c.a.gpuProcessInSamePidNS(ctx, procBase, int(info.PID)); err != nil || gpuPID != 0 {
 		return "", false
 	}
@@ -180,8 +203,23 @@ func (c *criuAutoRestorer) failRestored(ctx context.Context, pod *corev1.Pod, re
 		return
 	}
 	cause = c.a.onPodGPUFault(ctx, pod, probedContainer(pod), cause, logrus.NewEntry(c.a.log))
+	if strings.HasPrefix(ref.group, nscapture.RecordKeyPrefix) {
+		c.endNamespaceRestore(ctx, pod, ref.group, cause, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "record": ref.group}))
+		return
+	}
 	if ref.group != "" {
-		c.endGroup(ctx, pod, ref.group, true, true, cause, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": ref.group}))
+		// Only the pods of the restore that made this one, from its own
+		// watch entry (ref.instance): never a pod a later restore of the
+		// instance chose. An entry that names none (written before entries
+		// named their instance) ends the instance as listed.
+		var owned map[types.UID]bool
+		if uids := restoredPodUIDs(ref.instance); len(uids) > 0 {
+			owned = map[types.UID]bool{pod.UID: true}
+			for _, u := range uids {
+				owned[u] = true
+			}
+		}
+		c.endGroup(ctx, pod, ref.group, true, true, owned, cause, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": ref.group}))
 		return
 	}
 	id := ref.checkpoint
@@ -223,6 +261,7 @@ func (c *criuAutoRestorer) disposeFailedRestored(ctx context.Context, pod *corev
 	if !c.a.disposeFailedPlaceholder(ctx, pod.Namespace, pod.Name, pod.UID, container, log) {
 		if rec, ok := c.restoredRecordOf(pod.UID); ok && !rec.Failed {
 			rec.Failed = true
+			rec.UnmarkedFailure = ref.unmarked
 			if err := c.recordRestore(pod.UID, rec); err != nil {
 				log.WithError(err).Error("CRIU restore: cannot mark the restore record failed; the failure may be recorded again")
 			}

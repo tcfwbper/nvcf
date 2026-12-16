@@ -286,17 +286,17 @@ func TestMayRestoreSharedLoneReplica(t *testing.T) {
 	log := logrus.NewEntry(logrus.New())
 
 	c := (&Agent{kubeClient: fake.NewSimpleClientset(record, stsW, &placeholder, &other), log: log.Logger}).criuRestorer()
-	if c.mayRestoreShared(ctx, &placeholder, key, log) {
+	if c.mayRestoreShared(ctx, &placeholder, key, nil, log) {
 		t.Error("another GPU pod runs beside a one-pod instance with companions: the restore went on")
 	}
 	c = (&Agent{kubeClient: fake.NewSimpleClientset(record, stsW, &placeholder), log: log.Logger}).criuRestorer()
-	if !c.mayRestoreShared(ctx, &placeholder, key, log) {
+	if !c.mayRestoreShared(ctx, &placeholder, key, nil, log) {
 		t.Error("alone: the restore was refused")
 	}
 	noComp := record.DeepCopy()
 	noComp.Data = map[string]string{"state": criuGroupStateComplete, "size": "1"}
 	c = (&Agent{kubeClient: fake.NewSimpleClientset(noComp, stsW, &placeholder, &other), log: log.Logger}).criuRestorer()
-	if !c.mayRestoreShared(ctx, &placeholder, key, log) {
+	if !c.mayRestoreShared(ctx, &placeholder, key, nil, log) {
 		t.Error("no companions in the record: the restore was refused")
 	}
 	// Two GPU ranks and their companions: a multi-pod instance, not this
@@ -304,7 +304,7 @@ func TestMayRestoreSharedLoneReplica(t *testing.T) {
 	ranks2 := record.DeepCopy()
 	ranks2.Data["size"] = "5"
 	c = (&Agent{kubeClient: fake.NewSimpleClientset(ranks2, stsW, &placeholder, &other), log: log.Logger}).criuRestorer()
-	if !c.mayRestoreShared(ctx, &placeholder, key, log) {
+	if !c.mayRestoreShared(ctx, &placeholder, key, nil, log) {
 		t.Error("two GPU ranks with companions: refused as a one-pod instance")
 	}
 }

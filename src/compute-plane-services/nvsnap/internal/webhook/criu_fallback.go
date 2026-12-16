@@ -19,6 +19,8 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 )
 
 const (
@@ -40,6 +42,11 @@ const (
 	// than one major. The gpushare library is left out too: nothing is
 	// captured with it.
 	FallbackDriver = "driver"
+	// FallbackNSCold is the reason of a GPU pod that namespace capture
+	// admitted cold although its function version has a record (refused,
+	// blocked, no session, or left out of a restore): it gets the cold
+	// namespace cachedir (nscold.go), and keeps the gpushare library.
+	FallbackNSCold = metrics.FallbackNSCold
 
 	// FallbackCapturePrefix starts the name of every cachedir capture in
 	// the checkpoint directory: cachedir-<configuration key>-<rank>.
@@ -82,6 +89,9 @@ type CRIUFallback struct {
 	// at admission: the only one the pod's seed installs. A capture with
 	// none is not seeded.
 	Generation string
+	// NSCold is the seed of a FallbackNSCold pod (nscold.go): the
+	// capture's bytes and the identity its seed is given; nil for v1.
+	NSCold *NSColdSeed
 }
 
 // FallbackCaptureID is the name of the cachedir capture of rank ordinal of
@@ -112,8 +122,10 @@ func validFallbackGeneration(gen string) bool {
 
 // criuFallback reports whether pod's configuration falls back, and how.
 // Only a GPU pod admitted fresh on a CRIU cluster can: a restore
-// placeholder is CRIU's.
-func (m *Mutator) criuFallback(ctx context.Context, pod *corev1.Pod) (CRIUFallback, bool) {
+// placeholder is CRIU's. nsCold is set for a pod namespace capture
+// admitted cold although its function version has a record: with no v1
+// reason, it falls back as FallbackNSCold (nscold.go).
+func (m *Mutator) criuFallback(ctx context.Context, pod *corev1.Pod, nsCold bool) (CRIUFallback, bool) {
 	if !m.CRIUCapture || m.CRIUFallback == nil || m.CacheDir == "" || gpuRequest(pod) == 0 {
 		return CRIUFallback{}, false
 	}
@@ -126,6 +138,9 @@ func (m *Mutator) criuFallback(ctx context.Context, pod *corev1.Pod) (CRIUFallba
 	}
 	fb, ok := m.CRIUFallback(ctx, pod.Namespace, CRIUURI(uri, pod), podOrdinal(pod), ProcessConfig(pod))
 	if !ok || fb.Reason == "" {
+		if nsCold {
+			return m.nsColdFallback(ctx, pod, CRIUURI(uri, pod))
+		}
 		return CRIUFallback{}, false
 	}
 	if fb.Capture != "" && (!validFallbackCapture(fb.Capture) || !validFallbackGeneration(fb.Generation)) {

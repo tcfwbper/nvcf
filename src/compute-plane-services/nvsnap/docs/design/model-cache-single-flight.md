@@ -89,21 +89,18 @@ The agent writes each pod's plan into the key's directory, which the init mounts
 A `wait` plan can change to `download` (the holder failed, 5). The agent first stops writing the pod's volume and
 empties it, then writes the plan. The helper downloads into an empty volume.
 
-A helper that gives up on a stream (`--max-wait`, a stale heartbeat, or a `wait` plan that went away) writes
-`downloading` to the signal volume, and writes it again on every poll until it lands. It then waits, at most
-`--stop-wait` (600 s), for `.streaming-<pod uid>` to go stale. The agent stops that heartbeat only after its last write
-has returned. Only then does the helper empty the volume and download. If the heartbeat is still fresh after
-`--stop-wait` (a long file still copying), the helper exits with an error and leaves the volume as it is. The init's
-restart finds the plan and the volume and looks again.
+The agent and the helper take an exclusive Linux file lock on the download volume's root directory before
+writing. Both mount the same emptyDir. The agent locks it before publishing a wait plan and keeps it through the
+last write or takeover. The helper holds it while seeding, clearing or downloading. A process exit releases the
+lock, including a crash.
 
-A helper that gave up waiting for a plan writes `downloading` to the signal volume before its download writes
-anything. The agent writes no plan for such a pod, nor for a pod whose volume is not empty, and a stream already
-running checks the signal before each pass of writes and stops. A stream may have started after the helper decided
-to download, so after writing the signal the helper reads `.streaming-<pod uid>`. If it is fresh and the plan is not
-`download`, the helper waits for it to go stale, as above, and empties the volume before it downloads. A takeover
-(5) reads the signal after that heartbeat started and before it empties the volume. If the signal is there, the
-agent leaves the volume to the helper and releases the Lease. Either the agent sees the signal, or the helper starts
-only after the agent's last write or delete. The agent never writes into, or empties, a volume a download writes.
+When a helper gives up waiting for a stream, it signals `downloading` and retries a failed signal while waiting.
+It allows up to `--stop-wait` (600 s) for the heartbeat to go stale and the directory lock to become available.
+A pause can stop heartbeat updates while the agent still owns the directory. On timeout the helper leaves the
+volume intact and the init retries. Once it holds the lock, the helper rechecks the plan and completion marker.
+It uses a copy that finished in the meantime and clears a partial stream before downloading. If the agent restarts
+after taking the Lease but before switching the plan from `wait` to `download`, it releases the Lease and leaves
+the helper to finish this handoff.
 
 The helper knows its pod's uid from `NVSNAP_POD_UID`, a downward-API env var admission adds last to the wrapped init.
 Resolving the key strips exactly that entry, as it strips the wrapper's command and mounts. Admission does not wrap an
@@ -187,9 +184,12 @@ A streaming node, when its source is `done`:
    (temporary files).
 2. Checks every file's sha256 against the final manifest. It compares the hash it made while writing, so nothing is
    read again.
-3. Gives every entry its recorded owner, mode and mtime, as a seed does, and writes `<key>/.done-<pod uid>`. The
-   helper exits `seeded`.
-4. Becomes `done` itself, for the nodes it feeds.
+3. Gives every entry its recorded owner, mode and mtime, as a seed does.
+4. Judges the tree by the completeness rule ([node-model-cache.md](node-model-cache.md), "Complete trees only"),
+   reading each index from the volume and checking it against the final manifest's sha256. A tree that fails (the
+   holder downloaded metadata only) gets no done marker: the stream ends, its heartbeat stops, and the helper empties
+   the volume and downloads. Otherwise it writes `<key>/.done-<pod uid>`, and the helper exits `seeded`.
+5. Becomes `done` itself, for the nodes it feeds.
 
 If the holder fails, its streaming nodes keep what they have. Under the next holder, a copy whose hash matches the
 new final manifest is kept, and the rest is copied.
@@ -220,6 +220,7 @@ Estimates for the 4-pod, 1.56 TB example, all on nodes with no copy, from the me
 | Holder makes no progress for 5 min (no entry's size or mtime changes) | Streaming nodes stop their heartbeat, and their helpers download. A downloader that writes nothing into the volume until the end looks like a stall, so this costs it 5 minutes and a second download, as today. Reading the pod's network bytes would tell it apart; that is section 9. |
 | Final manifest not ready within 120 s | The holder's helper exits anyway. The agent harvests as today if it can; streaming nodes see `failed` and download. |
 | A streamed file fails its hash at the end | It is copied again from the source's final tree. A second mismatch fails the stream, and the pod downloads. |
+| The holder downloaded metadata only (its identity chose it: a download that varies by pod, detected at admission or not) | Its streaming pods get a tree whose index names shards it lacks. Each stream ends without the done marker, and each pod downloads on its own. The holder's tree is not harvested, and it keeps the Lease while its pod runs, so a later pod of the key streams its tree once and then downloads. Not built: handing the Lease to a pod that downloads the whole checkpoint. |
 | A stream does not finish within 5 hours, or starts over 20 times | It stops before the helper's own 6-hour bound, so it never writes into a volume the helper has given up on. The pod downloads. |
 | The holder's Lease update conflicts (streaming pods record their sources on it) | The renewal is retried; only another holder ends it. |
 | The holder published a copy, and a stream fails | No takeover: a new download would repeat a published copy. The stream copies the published copy from a node the sources ConfigMap lists, through the routes a fetch from a peer uses, and checks every file against that copy's manifest. If no listed node serves it, the pod downloads. |

@@ -287,6 +287,9 @@ func tarMount(srcPID int, mp, outFile string, exclude []string, log *logrus.Entr
 	// and have tar read from that directory (confined_fs.go).
 	d, err := openWorkloadDir("/proc", srcPID, mp)
 	if err != nil {
+		// Only the mount point missing in a root that opened is skipped: a
+		// process none of whose threads' root opens is an error, not an
+		// empty mount (openProcessRoot).
 		if os.IsNotExist(err) {
 			if log != nil {
 				log.WithFields(logrus.Fields{"pid": srcPID, "mp": mp}).

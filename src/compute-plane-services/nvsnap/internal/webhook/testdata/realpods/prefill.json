@@ -1,0 +1,1709 @@
+{
+ "apiVersion": "v1",
+ "kind": "Pod",
+ "metadata": {
+  "annotations": {
+   "FUNCTION_NAME": "redacted",
+   "dra.nvcf.nvidia.io/disable-compute-domain": "true",
+   "function-name": "redacted",
+   "icms-cluster-group": "redacted",
+   "icms-request-id": "redacted",
+   "instance-count": "redacted",
+   "k8s.v1.cni.cncf.io/networks": "network-operator/sriov-net,network-operator/sriov-net",
+   "kai.scheduler/preemption-delay": "10m",
+   "kai.scheduler/skip-podgrouper": "true",
+   "nca-id": "redacted",
+   "nvca.nvcf.nvidia.io/storage-sharedstorage-kns-ro-pvc-name": "redacted",
+   "nvca.nvcf.nvidia.io/storage-sharedstorage-secrets-ro-pvc-name": "redacted",
+   "nvcf.nvidia.io/backend": "redacted",
+   "nvcf.nvidia.io/environment": "redacted",
+   "nvcf.nvidia.io/instance-type-name": "redacted",
+   "nvcf.nvidia.io/instance-type-value": "redacted",
+   "nvcf.nvidia.io/region": "redacted",
+   "nvidia.com/dynamo-discovery-backend": "kubernetes",
+   "nvidia.com/dynamo-kube-discovery-mode": "container",
+   "nvidia.com/dynamo-operator-origin-version": "1.7.0",
+   "pod-group-name": "dsv-pd-0-1796674275148783573",
+   "received-resource-type": "Regular",
+   "service.example/devices": "redacted"
+  },
+  "generateName": "dsv-pd-0-prefilla-",
+  "labels": {
+   "ENVIRONMENT": "prod",
+   "FUNCTION_ID": "00000000-0000-0000-0000-000000000002",
+   "FUNCTION_VERSION_ID": "00000000-0000-0000-0000-000000000003",
+   "GPU_COUNT": "16",
+   "NCA_ID": "nca-redacted",
+   "app.kubernetes.io/component": "pcs-podclique",
+   "app.kubernetes.io/managed-by": "grove-operator",
+   "app.kubernetes.io/name": "dsv-pd-0-prefilla",
+   "app.kubernetes.io/part-of": "dsv-pd",
+   "environment": "prod",
+   "function-id": "redacted",
+   "function-version-id": "fv-1",
+   "gpu-name": "GB300",
+   "grove.io/pod-template-hash": "fdb75d979b7b875c479",
+   "grove.io/podclique": "dsv-pd-0-prefilla",
+   "grove.io/podclique-pod-index": "1",
+   "grove.io/podcliqueset-replica-index": "0",
+   "grove.io/podgang": "dsv-pd-0-1796674275148783573",
+   "icms-request-id": "redacted",
+   "kai.scheduler/queue": "default-queue",
+   "kai.scheduler/subgroup-name": "dsv-pd-0-prefilla",
+   "nca-id": "redacted",
+   "nvca.nvcf.nvidia.io/gxcache-client-inject": "redacted",
+   "nvca.nvcf.nvidia.io/miniservice-name": "redacted",
+   "nvcf.nvidia.io/deployment-id": "redacted",
+   "nvcf.nvidia.io/gpu-specification-id": "redacted",
+   "nvcf.nvidia.io/message-batch-id": "redacted",
+   "nvidia.com/dynamo-component": "PrefillA",
+   "nvidia.com/dynamo-component-type": "worker",
+   "nvidia.com/dynamo-discovery-backend": "kubernetes",
+   "nvidia.com/dynamo-discovery-enabled": "true",
+   "nvidia.com/dynamo-graph-deployment-name": "dsv-pd",
+   "nvidia.com/dynamo-namespace": "sr-00000000-0000-0000-0000-000000000001-dsv-pd",
+   "nvidia.com/dynamo-worker-hash": "c8f7d16a",
+   "nvidia.com/metrics-enabled": "true",
+   "nvidia.com/selector": "dsv-pd-prefilla",
+   "performance_class": "GPU.GB300"
+  },
+  "namespace": "sr-00000000-0000-0000-0000-000000000001",
+  "ownerReferences": [
+   {
+    "apiVersion": "grove.io/v1beta1",
+    "blockOwnerDeletion": true,
+    "controller": true,
+    "kind": "PodClique",
+    "name": "dsv-pd-0-prefilla",
+    "uid": "redacted"
+   }
+  ]
+ },
+ "spec": {
+  "affinity": {
+   "nodeAffinity": {
+    "requiredDuringSchedulingIgnoredDuringExecution": {
+     "nodeSelectorTerms": [
+      {
+       "matchExpressions": [
+        {
+         "key": "nvca.nvcf.nvidia.io/instance-type",
+         "operator": "In",
+         "values": [
+          "GPU.GB300"
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  "containers": [
+   {
+    "args": [
+     "/config/models/deepseek-v4.1-flash-1017_vhf-1bae0e1088993b9b82de08f59de5be5a34e42170",
+     "--served-model-name",
+     "private/internal/cl-pd/deepseek-ai/deepseek-v4.1-flash-1017",
+     "--data-parallel-size",
+     "2",
+     "--enable-expert-parallel",
+     "--max-model-len",
+     "1048576",
+     "--kv-events-config",
+     "{\"publisher\":\"zmq\",\"topic\":\"kv-events\",\"endpoint\":\"tcp://*:20080\",\"enable_kv_cache_events\":true}",
+     "--reasoning-parser",
+     "deepseek_v41",
+     "--speculative-config",
+     "{\"method\":\"dspark\",\"num_speculative_tokens\":5,\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"block\",\"enable_adaptive_verification\":false}",
+     "--enable-cumem-allocator",
+     "--compilation-config",
+     "{\"cudagraph_mode\":\"FULL_AND_PIECEWISE\",\"cudagraph_capture_sizes\":[6,12,18,24,30,36,48,60,72,96,120,144,192,240,288,384,480,576,768,1020,1536,2046],\"decoder_replay_cudagraph_capture_sizes\":[6,12,18,24,30,36,48,60,72,96,120,144,192,240,288,384,480,576,768,1020,1536,2048],\"max_cudagraph_capture_size\":2046}",
+     "--attention-config",
+     "{\"backend\":\"FLASHMLA_MEGA_ATTN_DSV41\",\"indexer_sparse_logits\":true,\"indexer_kv_dtype\":\"mxfp4\"}",
+     "--kernel-config",
+     "{\"enable_flashinfer_autotune\":true,\"moe_backend\":\"deep_gemm_mega_moe\",\"sparse_indexer_topk_backend\":\"deep_select\",\"linear_backend_per_quant\":{\"mxfp8\":\"torch\"}}",
+     "--no-enable-extensible-kv-cache",
+     "--gpu-memory-utilization",
+     "0.92",
+     "--engram-config",
+     "{\"cpu_offload\":true,\"use_thp\":false}",
+     "--kv-transfer-config",
+     "{\"kv_connector\":\"MultiConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"connectors\":[{\"kv_connector\":\"NixlConnector\",\"kv_role\":\"kv_both\",\"kv_load_failure_policy\":\"fail\",\"kv_buffer_device\":\"cuda\",\"kv_connector_extra_config\":{\"transfer_mode\":\"push\",\"backends\":[\"UCX\"],\"enforce_handshake_compat\":true,\"kv_lease_duration\":120,\"engine_ttl\":0}},{\"kv_connector\":\"SimpleCPUOffloadConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"cpu_bytes_to_use\":68719476736,\"lazy_offload\":true}}]}}",
+     "--max-num-seqs",
+     "64",
+     "--max-num-batched-tokens",
+     "32768",
+     "--long-prefill-token-threshold",
+     "8192",
+     "--host",
+     "0.0.0.0",
+     "--port",
+     "6100",
+     "--grpc-port",
+     "19000"
+    ],
+    "command": [
+     "python3",
+     "-m",
+     "vllm.entrypoints.cli.main",
+     "serve"
+    ],
+    "env": [
+     {
+      "name": "REQUESTS_CA_BUNDLE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "SSL_CERT_FILE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "AWS_CA_BUNDLE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "NIM_SDK_USE_NATIVE_TLS",
+      "value": "1"
+     },
+     {
+      "name": "NIM_SDK_DOWNLOAD_MAX_RETRY_COUNT",
+      "value": "8"
+     },
+     {
+      "name": "NIM_SDK_DOWNLOAD_BACKOFF_INTERVAL_MS",
+      "value": "500"
+     },
+     {
+      "name": "GROVE_PCS_NAME",
+      "value": "dsv-pd"
+     },
+     {
+      "name": "GROVE_PCS_INDEX",
+      "value": "0"
+     },
+     {
+      "name": "GROVE_PCLQ_NAME",
+      "value": "dsv-pd-0-prefilla"
+     },
+     {
+      "name": "GROVE_HEADLESS_SERVICE",
+      "value": "dsv-pd-0.sr-00000000-0000-0000-0000-000000000001.svc.cluster.local"
+     },
+     {
+      "name": "GROVE_PCLQ_POD_INDEX",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['grove.io/podclique-pod-index']"
+       }
+      }
+     },
+     {
+      "name": "CUDA_CACHE_PATH",
+      "value": "/tmp/cache/cuda"
+     },
+     {
+      "name": "DYN_CANARY_WAIT_TIME",
+      "value": "10"
+     },
+     {
+      "name": "DYN_FORWARDPASS_METRIC_PORT",
+      "value": "20380"
+     },
+     {
+      "name": "DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS",
+      "value": "30"
+     },
+     {
+      "name": "DYN_HEALTH_CHECK_ENABLED",
+      "value": "true"
+     },
+     {
+      "name": "DYN_HEALTH_CHECK_REQUEST_TIMEOUT",
+      "value": "30"
+     },
+     {
+      "name": "DYN_LOGGING_JSONL",
+      "value": "true"
+     },
+     {
+      "name": "DYN_REQUEST_PLANE",
+      "value": "tcp"
+     },
+     {
+      "name": "DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS",
+      "value": "30"
+     },
+     {
+      "name": "DYN_STRUCTURAL_TAG_SCOPE",
+      "value": "auto"
+     },
+     {
+      "name": "DYN_SYSTEM_PORT",
+      "value": "9290"
+     },
+     {
+      "name": "DYN_TCP_MAX_MESSAGE_SIZE",
+      "value": "67108864"
+     },
+     {
+      "name": "FLASHINFER_WORKSPACE_BASE",
+      "value": "/tmp/cache/flashinfer"
+     },
+     {
+      "name": "HF_HOME",
+      "value": "/config/models"
+     },
+     {
+      "name": "HF_HUB_OFFLINE",
+      "value": "1"
+     },
+     {
+      "name": "HOME",
+      "value": "/tmp"
+     },
+     {
+      "name": "MX_MODEL_REVISION",
+      "value": "hf-1bae0e1088993b9b82de08f59de5be5a34e42170"
+     },
+     {
+      "name": "MX_POOL_REG",
+      "value": "1"
+     },
+     {
+      "name": "MX_RDMA_NIC_PIN",
+      "value": "auto"
+     },
+     {
+      "name": "NATS_SERVER",
+      "valueFrom": {
+       "configMapKeyRef": {
+        "key": "NATS_SERVER",
+        "name": "mini-service-no-nats",
+        "optional": true
+       }
+      }
+     },
+     {
+      "name": "NCCL_CUMEM_ENABLE",
+      "value": "1"
+     },
+     {
+      "name": "NCCL_MNNVL_ENABLE",
+      "value": "0"
+     },
+     {
+      "name": "NCCL_NVLS_ENABLE",
+      "value": "0"
+     },
+     {
+      "name": "NIXL_TELEMETRY_PROMETHEUS_PORT",
+      "value": "19290"
+     },
+     {
+      "name": "NUMBA_CACHE_DIR",
+      "value": "/tmp/cache/numba"
+     },
+     {
+      "name": "PYTHONNOUSERSITE",
+      "value": "1"
+     },
+     {
+      "name": "TRITON_CACHE_DIR",
+      "value": "/tmp/cache/triton"
+     },
+     {
+      "name": "UCX_CUDA_IPC_ENABLE_MNNVL",
+      "value": "n"
+     },
+     {
+      "name": "UCX_KEEPALIVE_INTERVAL",
+      "value": "inf"
+     },
+     {
+      "name": "UCX_MEMTYPE_CACHE",
+      "value": "n"
+     },
+     {
+      "name": "UCX_MEMTYPE_REG_WHOLE",
+      "value": "n"
+     },
+     {
+      "name": "UCX_RNDV_PIPELINE_ERROR_HANDLING",
+      "value": "y"
+     },
+     {
+      "name": "UCX_TLS",
+      "value": "redacted"
+     },
+     {
+      "name": "VLLM_ALLREDUCE_USE_SYMM_MEM",
+      "value": "0"
+     },
+     {
+      "name": "VLLM_CACHE_ROOT",
+      "value": "/tmp/cache/vllm"
+     },
+     {
+      "name": "VLLM_CONFIG_ROOT",
+      "value": "/tmp/config/vllm"
+     },
+     {
+      "name": "VLLM_ENGINE_READY_TIMEOUT_S",
+      "value": "3600"
+     },
+     {
+      "name": "VLLM_NIXL_SIDE_CHANNEL_HOST",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "status.podIP"
+       }
+      }
+     },
+     {
+      "name": "VLLM_NIXL_SIDE_CHANNEL_PORT",
+      "value": "5600"
+     },
+     {
+      "name": "VLLM_NO_USAGE_STATS",
+      "value": "1"
+     },
+     {
+      "name": "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
+      "value": "1"
+     },
+     {
+      "name": "VLLM_USE_RUST_FRONTEND",
+      "value": "1"
+     },
+     {
+      "name": "VLLM_WORKER_MULTIPROC_METHOD",
+      "value": "spawn"
+     },
+     {
+      "name": "XDG_CACHE_HOME",
+      "value": "/tmp/cache"
+     },
+     {
+      "name": "XDG_CONFIG_HOME",
+      "value": "/tmp/config"
+     },
+     {
+      "name": "NVCF_REGION",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/region']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCETYPE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/instance-type-name']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCETYPE_VALUE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/instance-type-value']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_BACKEND",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/backend']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_ENV",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/environment']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_NCA_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nca-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['function-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_VERSION_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['function-version-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_NAME",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['function-name']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCE_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['nvca.nvcf.nvidia.io/miniservice-name']"
+       }
+      }
+     }
+    ],
+    "image": "registry.example/deepseek-v41-flash:f1f107c42602fe2988ef6e37ab2c42b2e5563dd8-arm64",
+    "imagePullPolicy": "IfNotPresent",
+    "lifecycle": {
+     "preStop": {
+      "exec": {
+       "command": [
+        "/bin/sh",
+        "-c",
+        "pids=''; for d in /proc/[0-9]*; do if tr '\\000' ' ' < \"$d/cmdline\" 2>/dev/null | grep -q 'dynamo[.]vllm[.]sidecar'; then pids=\"$pids ${d#/proc/}\"; fi; done; [ -n \"$pids\" ] && kill -TERM $pids 2>/dev/null; i=0; while [ -n \"$pids\" ] && [ \"$i\" -lt 145 ]; do left=''; for p in $pids; do if [ -d \"/proc/$p\" ] && ! grep -q '^State:[[:space:]]*Z' \"/proc/$p/status\" 2>/dev/null; then left=\"$left $p\"; fi; done; pids=\"$left\"; if [ -n \"$pids\" ]; then sleep 1; i=`expr \"$i\" + 1`; fi; done; exit 0"
+       ]
+      }
+     }
+    },
+    "livenessProbe": {
+     "failureThreshold": 30,
+     "httpGet": {
+      "path": "/live",
+      "port": 9290
+     },
+     "periodSeconds": 10,
+     "timeoutSeconds": 30
+    },
+    "name": "main",
+    "ports": [
+     {
+      "containerPort": 19290,
+      "name": "nixl",
+      "protocol": "TCP"
+     }
+    ],
+    "readinessProbe": {
+     "exec": {
+      "command": [
+       "python3",
+       "-c",
+       "import http.client, sys\ndef ok(port):\n    try:\n        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)\n        conn.request('GET', '/health')\n        return conn.getresponse().status == 200\n    except Exception:\n        return False\nsys.exit(0 if all(ok(port) for port in (6100, 9290,)) else 1)"
+      ]
+     },
+     "failureThreshold": 3,
+     "periodSeconds": 10,
+     "successThreshold": 1,
+     "timeoutSeconds": 5
+    },
+    "resources": {
+     "limits": {
+      "cpu": "52",
+      "memory": "404Gi",
+      "nvidia.com/gpu": "2",
+      "nvidia.com/mlnxnics": "2"
+     },
+     "requests": {
+      "cpu": "52",
+      "memory": "404Gi",
+      "nvidia.com/gpu": "2",
+      "nvidia.com/mlnxnics": "2"
+     }
+    },
+    "securityContext": {
+     "capabilities": {
+      "add": [
+       "IPC_LOCK"
+      ]
+     }
+    },
+    "startupProbe": {
+     "failureThreshold": 720,
+     "httpGet": {
+      "path": "/live",
+      "port": 9290
+     },
+     "periodSeconds": 10,
+     "timeoutSeconds": 5
+    },
+    "volumeMounts": [
+     {
+      "mountPath": "/etc/ssl/certs",
+      "name": "merged-certs",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/config/models",
+      "name": "ngc-models"
+     },
+     {
+      "mountPath": "/dev/shm",
+      "name": "shared-memory"
+     },
+     {
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "name": "kube-api-access-vrbch",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/run/nvcf/info",
+      "name": "kns-data",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/secrets",
+      "name": "secrets-data",
+      "readOnly": true
+     }
+    ]
+   }
+  ],
+  "dnsPolicy": "None",
+  "enableServiceLinks": true,
+  "imagePullSecrets": [
+   {
+    "name": "worker-sr-00000000-0000-0000-0000-000000000001-regcred-0"
+   },
+   {
+    "name": "workload-sr-00000000-0000-0000-0000-000000000001-regcred-0"
+   }
+  ],
+  "initContainers": [
+   {
+    "command": [
+     "sh",
+     "-c",
+     "# Copy busybox for other containers\ncp /bin/busybox /tools/busybox && chmod +x /tools/busybox\n\n# Simple copy of NVCF certificates (already merged)\ncp -r /etc/ssl/certs/* /merged-certs/\n"
+    ],
+    "env": [
+     {
+      "name": "NVCF_REGION",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/region']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCETYPE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/instance-type-name']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCETYPE_VALUE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/instance-type-value']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_BACKEND",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/backend']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_ENV",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/environment']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_NCA_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nca-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['function-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_VERSION_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['function-version-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_NAME",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['function-name']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCE_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['nvca.nvcf.nvidia.io/miniservice-name']"
+       }
+      }
+     }
+    ],
+    "image": "registry.example/nvcf-proxy-tls-certs:v1.2.14",
+    "imagePullPolicy": "IfNotPresent",
+    "name": "a-toolbox",
+    "resources": {
+     "limits": {
+      "cpu": "50m",
+      "memory": "128Mi"
+     },
+     "requests": {
+      "cpu": "50m",
+      "memory": "128Mi"
+     }
+    },
+    "securityContext": {
+     "allowPrivilegeEscalation": false,
+     "capabilities": {
+      "drop": [
+       "ALL"
+      ]
+     },
+     "readOnlyRootFilesystem": true,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "volumeMounts": [
+     {
+      "mountPath": "/tools",
+      "name": "tools"
+     },
+     {
+      "mountPath": "/merged-certs",
+      "name": "merged-certs"
+     },
+     {
+      "mountPath": "/var/run/nvcf/info",
+      "name": "kns-data",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/secrets",
+      "name": "secrets-data",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "name": "kube-api-access-vrbch",
+      "readOnly": true
+     }
+    ]
+   },
+   {
+    "command": [
+     "sh",
+     "-c",
+     "set -e\necho \"[FAST-MERGE] Starting fast certificate merge operation...\"\n\n# Step 1: Check if inference certificates exist\nINFERENCE_CERTS_FOUND=false\necho \"[FAST-MERGE] Step 1: Checking for inference certificates...\"\nif [ -d \"/extracted/inference\" ]; then\n  CERT_COUNT=$(find /extracted/inference -name \"*.crt\" -o -name \"*.pem\" -o -name \"*.key\" 2>/dev/null | wc -l || echo 0)\n  if [ \"$CERT_COUNT\" -gt 0 ]; then\n    echo \"[FAST-MERGE] Found $CERT_COUNT certificate files from inference container\"\n    INFERENCE_CERTS_FOUND=true\n  fi\nfi\n\nif [ \"$INFERENCE_CERTS_FOUND\" = \"false\" ]; then\n  echo \"[FAST-MERGE] No inference certificates found - NVCF certificates already available from toolbox\"\nelse\n  echo \"[FAST-MERGE] Inference certificates found - merging with NVCF certificates...\"\n\n  # Inference certificate processing  \n  if [ -d \"/extracted/inference\" ]; then\n    echo \"[FAST-MERGE] Processing inference certificates...\"\n    \n    # Copy all inference certificate files (including server.crt/server.key)\n    find \"/extracted/inference\" \\( -name \"*.crt\" -o -name \"*.pem\" -o -name \"*.key\" -o -name \"*.0\" \\) | while read cert_file; do\n      if [ -f \"$cert_file\" ]; then\n        cert_basename=$(basename \"$cert_file\")\n        echo \"[FAST-MERGE] Adding inference cert: $cert_basename\"\n        cp \"$cert_file\" \"/merged-certs/$cert_basename\" 2>/dev/null || true\n        \n        # If it's a CA certificate, also append to bundle (but not server.crt)\n        if grep -q \"BEGIN CERTIFICATE\" \"$cert_file\" 2>/dev/null && [ \"$cert_basename\" != \"ca-certificates.crt\" ] && [ \"$cert_basename\" != \"server.crt\" ]; then\n          cat \"$cert_file\" >> /merged-certs/ca-certificates.crt 2>/dev/null || true\n        fi\n      fi\n    done\n    echo \"[FAST-MERGE] Inference certificates processed\"\n  fi\n\n  # Ensure NVCF certs are in the bundle\n  echo \"[FAST-MERGE] Ensuring NVCF certificates are in bundle...\"\n  find /etc/ssl/certs \\( -name \"*.crt\" -o -name \"*.pem\" \\) ! -name \"ca-certificates.crt\" | while read cert_path; do\n    if [ -f \"$cert_path\" ]; then\n      cert_name=$(basename \"$cert_path\")\n      echo \"[FAST-MERGE] Merging NVCF cert: $cert_name\"\n      cat \"$cert_path\" >> /merged-certs/ca-certificates.crt 2>/dev/null || true\n    fi\n  done\nfi\n\nFINAL_SIZE=$(wc -c < /merged-certs/ca-certificates.crt 2>/dev/null || echo 0)\nCERT_COUNT=$(grep -c \"BEGIN CERTIFICATE\" /merged-certs/ca-certificates.crt 2>/dev/null || echo 0)\necho \"[FAST-MERGE] *** MERGE COMPLETE *** Size: $FINAL_SIZE bytes, Certs: $CERT_COUNT\"\n"
+    ],
+    "env": [
+     {
+      "name": "NVCF_REGION",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/region']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCETYPE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/instance-type-name']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCETYPE_VALUE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/instance-type-value']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_BACKEND",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/backend']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_ENV",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/environment']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_NCA_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nca-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['function-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_VERSION_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['function-version-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_NAME",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['function-name']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCE_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['nvca.nvcf.nvidia.io/miniservice-name']"
+       }
+      }
+     }
+    ],
+    "image": "registry.example/nvcf-proxy-tls-certs:v1.2.14",
+    "imagePullPolicy": "IfNotPresent",
+    "name": "fast-merge-certs",
+    "resources": {
+     "limits": {
+      "cpu": "100m",
+      "memory": "128Mi"
+     },
+     "requests": {
+      "cpu": "100m",
+      "memory": "128Mi"
+     }
+    },
+    "securityContext": {
+     "allowPrivilegeEscalation": false,
+     "capabilities": {
+      "drop": [
+       "ALL"
+      ]
+     },
+     "readOnlyRootFilesystem": true,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "volumeMounts": [
+     {
+      "mountPath": "/merged-certs",
+      "name": "merged-certs"
+     },
+     {
+      "mountPath": "/extracted",
+      "name": "extracted"
+     },
+     {
+      "mountPath": "/var/run/nvcf/info",
+      "name": "kns-data",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/secrets",
+      "name": "secrets-data",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "name": "kube-api-access-vrbch",
+      "readOnly": true
+     }
+    ]
+   },
+   {
+    "args": [
+     "set -euo pipefail\nexport SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\nif [ ! -r \"$SSL_CERT_FILE\" ] || [ ! -s \"$SSL_CERT_FILE\" ]; then\n  echo \"ERROR: download CA bundle is missing or unreadable: $SSL_CERT_FILE\" >&2\n  exit 1\nfi\nexport REQUESTS_CA_BUNDLE=\"$SSL_CERT_FILE\"\nexport CURL_CA_BUNDLE=\"$SSL_CERT_FILE\"\nexport AWS_CA_BUNDLE=\"$SSL_CERT_FILE\"\nexport GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=\"$SSL_CERT_FILE\"\ndownload_https() {\n  # -q must be first: a user curlrc must not turn verification off. Require TLS\n  # on redirects as well, and make HTTP failures fail the init container.\n  command curl -q -fsSL --proto '=https' --proto-redir '=https' --cacert \"$SSL_CERT_FILE\" \"$@\"\n}\nNGC_CLI=\"${NGC_CLI:-/tmp/ngc-cli/ngc}\"\n# Prebuilt download images provide NGC_CLI=/opt/ngc-cli/ngc. Only the rare\n# runtime fallback without that binary downloads the reviewed release archive.\nif [ \"$NGC_CLI\" = \"/tmp/ngc-cli/ngc\" ] && [ ! -x \"$NGC_CLI\" ]; then\n  ARCH=$(uname -m)\n  case \"$ARCH\" in\n    aarch64|arm64) CLI_FILE=\"ngccli_arm64.zip\"; CLI_SHA256=\"9a5e1a09e06cc1f35f7ec5734fcd5f84818e1a7df00467dc87239f64a2dd56d6\" ;;\n    x86_64|amd64) CLI_FILE=\"ngccli_linux.zip\"; CLI_SHA256=\"7b426801e595858af14a7b8c876cec4526282e9361fa2388bbb5f13dac0cb7d4\" ;;\n    *) echo \"ERROR: unsupported NGC CLI architecture: $ARCH\" >&2; exit 1 ;;\n  esac\n  download_https -o /tmp/ngc.zip \"https://service.example/v2/resources/nvidia/ngc-apps/ngc_cli/versions/4.20.1/files/${CLI_FILE}\" || exit 1\n  # Verify the complete archive before extraction or execution. Hashes come from\n  # the reviewed, version-specific NVIDIA release notes, never this download.\n  python3 - \"$CLI_SHA256\" <<'NGCVERIFYEOF' || exit 1\nimport hashlib, sys, zipfile\nwith open('/tmp/ngc.zip', 'rb') as archive:\n    digest = hashlib.sha256()\n    for chunk in iter(lambda: archive.read(1024 * 1024), b''):\n        digest.update(chunk)\n    actual = digest.hexdigest()\n    if actual != sys.argv[1]:\n        sys.exit('NGC CLI archive SHA-256 mismatch; refusing extraction')\n    archive.seek(0)\n    with zipfile.ZipFile(archive) as bundle:\n        bundle.extractall('/tmp')\nNGCVERIFYEOF\n  chmod 755 /tmp/ngc-cli/ngc\nfi\nif [ ! -x \"$NGC_CLI\" ]; then\n  echo \"ERROR: NGC CLI is missing or not executable: $NGC_CLI\" >&2\n  exit 1\nfi\nAPI_KEY=\"\"\nif [ -f /var/secrets/secrets.json ]; then\n  API_KEY=$(python3 -c \"import json; print(json.load(open('/var/secrets/secrets.json')).get('NGC_API_KEY',''))\" 2>/dev/null || true)\nfi\n[ -z \"$API_KEY\" ] && API_KEY=\"${NGC_API_KEY:-}\"\nAPI_URL=\"\"\nif [ -f /var/secrets/secrets.json ]; then\n  API_URL=$(python3 -c \"import json; print(json.load(open('/var/secrets/secrets.json')).get('NGC_CLI_API_URL',''))\" 2>/dev/null || true)\nfi\n[ -z \"$API_URL\" ] && API_URL=\"${NGC_CLI_API_URL:-https://service.example}\"\nexport NGC_CLI_API_URL=\"$API_URL\"\nif [ \"${MX_DGD_MULTINODE:-0}\" = \"1\" ]; then\n  MX_DGD_GROUP_INDEX=\"${DGD_SCALING_GROUP_INDEX:-}\"\nelse\n  MX_DGD_GROUP_INDEX=\"${DGD_SCALING_GROUP_INDEX:-${DGD_POD_INDEX:-}}\"\nfi\nif [[ ! \"$MX_DGD_GROUP_INDEX\" =~ ^[0-9]+$ ]] && [[ \"${HOSTNAME:-}\" =~ -([0-9]+)-([0-9]+)$ ]]; then\n  MX_DGD_GROUP_INDEX=\"${BASH_REMATCH[1]}\"\nfi\ncase \"$MX_DGD_GROUP_INDEX\" in\n  \"\"|*[!0-9]*)\n    echo \"ModelExpress DGD replica index is unavailable; downloading the full checkpoint\"\n    ;;\n  \"${MX_DGD_SEED_REPLICA_INDEX:-0}\")\n    echo \"ModelExpress DGD seed replica ${MX_DGD_GROUP_INDEX}; downloading the full checkpoint\"\n    ;;\n  *)\n    if [ -n \"${MX_TARGET_NGC_MODEL_NAME:-}\" ]; then\n      NGC_MODEL_NAME=\"$MX_TARGET_NGC_MODEL_NAME\"\n      NGC_ORG=\"${MX_TARGET_NGC_ORG:-$NGC_ORG}\"\n      NGC_TEAM=\"${MX_TARGET_NGC_TEAM:-$NGC_TEAM}\"\n      echo \"ModelExpress target group ${MX_DGD_GROUP_INDEX}: using metadata artifact $NGC_MODEL_NAME\"\n    elif [ \"${MX_DGD_METADATA_ONLY_SCALE_OUT:-0}\" = \"1\" ]; then\n      export NGC_MODEL_METADATA_ONLY=1\n      echo \"ModelExpress target group ${MX_DGD_GROUP_INDEX}: downloading model metadata only\"\n    else\n      echo \"ModelExpress target group ${MX_DGD_GROUP_INDEX}: downloading the full checkpoint\"\n    fi\n    ;;\nesac\nif [ -z \"${HOME:-}\" ] || [ ! -d \"$HOME\" ] || [ ! -w \"$HOME\" ]; then\n  export HOME=/tmp\nfi\nmkdir -p \"$HOME/.ngc\"\n{\n  echo \"[CURRENT]\"\n  [ -n \"$API_KEY\" ] && echo \"apikey = $API_KEY\"\n  echo \"apiurl = $NGC_CLI_API_URL\"\n  echo \"format_type = json\"\n  [ -n \"$NGC_ORG\" ] && echo \"org = $NGC_ORG\"\n  [ -n \"$NGC_TEAM\" ] && echo \"team = $NGC_TEAM\"\n} > \"$HOME/.ngc/config\"\n# ---- robust NGC fetch: batched, resumable, verified, progress-visible ----\n# The NGC CLI has NO resume: re-running download-version into a\n# populated --dest re-fetches EVERY file. Under `set -e` one\n# transient failure killed this init container and discarded all\n# progress -- that is how 449.75 GB of a 551 GB pull was thrown away.\n#\n# Fix: enumerate the version's files, skip those already present and\n# verified, and download the REST IN ONE CALL using repeated --file\n# flags. One call keeps the CLI's internal parallelism; re-enumerating\n# between rounds is what makes it resumable.\n#\n# A size match proves nothing: NGC CLI 4.20.1 preallocates every file\n# at full size, so a failed round leaves zero-filled 512 MiB ranges\n# that a size check accepts (Omni rc9 word salad). Every present file\n# is therefore checked against the sha256 in NGC's own file listing\n# (structural safetensors/zero-run checks only where NGC has no hash),\n# and a file that fails is deleted so its retry starts from nothing.\ncat > /tmp/ngc_todo.py << 'NGCTODOEOF'\nimport base64, bisect, hashlib, json, os, sys, time\nfrom concurrent.futures import ThreadPoolExecutor\n\nSTATS = \"/tmp/ngc_verify_stats.json\"\nMIB, PAGE, BLOCK = 1 << 20, 4096, 512 << 10\nWEIGHTS = (\".safetensors\", \".bin\", \".pt\", \".pth\", \".ckpt\", \".gguf\", \".onnx\", \".npy\", \".npz\")\nTEXT = (\".json\", \".py\", \".txt\", \".jinja\", \".md\", \".yaml\", \".yml\", \".tiktoken\", \".gitattributes\", \".csv\", \".vocab\")\n\n\ndef subdir(dest, model):\n    n, _, v = model.split(\"/\")[-1].partition(\":\")\n    return os.path.join(dest, (\"%s_v%s\" % (n, v)) if v else n)\n\n\ndef state(dest, model):\n    # Kept beside the model directory, never inside it, so loaders never see it.\n    return os.path.join(dest, \".ngc-verify\", os.path.basename(subdir(dest, model)))\n\n\ndef listing(path=\"/tmp/files.json\"):\n    try:\n        files = json.load(open(path)).get(\"file_list\", [])\n    except Exception:\n        return None\n    return [f for f in files if f.get(\"path\")] or None\n\n\ndef expected_sha(entry):\n    b64 = entry.get(\"sha256_base64\")\n    if b64:\n        try:\n            raw = base64.b64decode(b64, validate=True)\n        except Exception:\n            raw = b\"\"\n        if len(raw) == 32:\n            return raw.hex()\n    hexd = entry.get(\"sha256\")\n    if isinstance(hexd, str) and len(hexd) == 64:\n        return hexd.lower()\n    return None\n\n\ndef load(path, default):\n    try:\n        return json.load(open(path))\n    except Exception:\n        return default\n\n\ndef save(path, obj):\n    tmp = path + \".tmp\"\n    with open(tmp, \"w\") as fh:\n        json.dump(obj, fh)\n    os.replace(tmp, path)\n\n\ndef sha256(path):\n    h, buf = hashlib.sha256(), bytearray(8 * MIB)\n    view = memoryview(buf)\n    with open(path, \"rb\", buffering=0) as fh:\n        while True:\n            n = fh.readinto(buf)\n            if not n:\n                return h.hexdigest()\n            h.update(view[:n])\n\n\ndef zero_runs(path, size):\n    \"\"\"4 KiB-aligned runs of zero bytes of at least 1 MiB; each contains a whole zero 512 KiB block.\"\"\"\n    runs, start, tail, off = [], None, None, 0\n    with open(path, \"rb\", buffering=0) as fh:\n        while off < size:\n            blk = fh.read(BLOCK)\n            if not blk:\n                break\n            n, rest = len(blk), blk.lstrip(b\"\\0\")\n            if not rest:\n                if start is None:\n                    start = off if tail is None else tail\n            else:\n                if start is not None:\n                    end = off + (n - len(rest)) // PAGE * PAGE\n                    if end - start >= MIB:\n                        runs.append((start, end))\n                    start = None\n                zeros = n - len(blk.rstrip(b\"\\0\"))\n                tail = -(-(off + n - zeros) // PAGE) * PAGE\n                tail = tail if tail < off + n else None\n            off += n\n    if start is not None and size - start >= MIB:\n        runs.append((start, size))\n    return runs\n\n\nDTYPE_BYTES = {\"BOOL\": 1, \"U8\": 1, \"I8\": 1, \"F8_E4M3\": 1, \"F8_E5M2\": 1, \"F8_E8M0\": 1, \"U16\": 2, \"I16\": 2,\n               \"F16\": 2, \"BF16\": 2, \"U32\": 4, \"I32\": 4, \"F32\": 4, \"U64\": 8, \"I64\": 8, \"F64\": 8}\n\n\ndef structural(path, size):\n    \"\"\"Fallback when NGC lists no hash. Weaker than sha256: catches holes, not every corruption.\"\"\"\n    low = path.lower()\n    if low.endswith(\".safetensors\"):\n        with open(path, \"rb\") as fh:\n            head = fh.read(8)\n            hlen = int.from_bytes(head, \"little\") if len(head) == 8 else 0\n            if hlen <= 0 or hlen > 100 * MIB or 8 + hlen > size:\n                return \"safetensors header length %d is invalid\" % hlen\n            try:\n                meta = json.loads(fh.read(hlen))\n            except Exception:\n                return \"safetensors header is not valid JSON\"\n        base, spans = 8 + hlen, []\n        for name, t in meta.items():\n            if name == \"__metadata__\":\n                continue\n            try:\n                lo, hi = (int(x) for x in t[\"data_offsets\"])\n                n = DTYPE_BYTES.get(t[\"dtype\"])\n                for dim in t[\"shape\"]:\n                    n = None if n is None else n * int(dim)\n            except Exception:\n                return \"safetensors entry %r is malformed\" % name\n            if lo < 0 or hi < lo or (n is not None and hi - lo != n):\n                return \"tensor %r has an invalid data range %d-%d\" % (name, lo, hi)\n            spans.append((base + lo, base + hi))\n        spans.sort()\n        # Same rule as the safetensors loader: tensor data is contiguous and fills the file.\n        pos = base\n        for s, e in spans:\n            if s != pos:\n                return \"tensor data is not contiguous at byte %d\" % pos\n            pos = e\n        if pos != size:\n            return \"tensor data does not end at the file size\"\n        starts = [s for s, _ in spans]\n        with open(path, \"rb\") as fh:\n            def zero(lo, hi):\n                fh.seek(lo)\n                return lo >= hi or not fh.read(hi - lo).strip(b\"\\0\")\n            for a, b in zero_runs(path, size):\n                # Zeros are legitimate only as whole all-zero tensors; any other >= 1 MiB of zeros is a hole.\n                cur, i = a, max(0, bisect.bisect_right(starts, a) - 1)\n                while i < len(spans) and spans[i][0] < b:\n                    s, e = spans[i]\n                    i += 1\n                    if e <= a or s < a - PAGE or e > b + PAGE or not (zero(s, a) and zero(b, e)):\n                        continue\n                    if max(s, a) - cur >= MIB:\n                        return \"zero run at bytes %d-%d is not tensor data\" % (cur, max(s, a))\n                    cur = min(e, b)\n                if b - cur >= MIB:\n                    return \"zero run at bytes %d-%d is not tensor data\" % (cur, b)\n        return None\n    if low.endswith(TEXT) and size <= 64 * MIB:\n        data = open(path, \"rb\").read()\n        if b\"\\0\" in data:\n            return \"text file contains NUL bytes\"\n        if low.endswith(\".json\"):\n            try:\n                json.loads(data)\n            except Exception:\n                return \"file is not valid JSON\"\n        return None\n    runs = zero_runs(path, size)\n    if size and runs and runs[0] == (0, size):\n        return \"file is entirely zero\"\n    if runs:\n        return \"zero run at bytes %d-%d\" % runs[0]\n    if size and size < MIB and not open(path, \"rb\").read().strip(b\"\\0\"):\n        return \"file is entirely zero\"\n    return None\n\n\ndef check(job):\n    \"\"\"(job, why, seconds, sha256). exp: NGC's sha256. Without it, recorded: the sha256 kept from\n    an earlier structural pass, or None: check structurally, then return the sha256 to record.\"\"\"\n    p, local, size, exp, sig, recorded = job\n    t0, got = time.monotonic(), None\n    try:\n        if exp:\n            got = sha256(local)\n            why = None if got == exp else \"sha256 %s does not match NGC %s\" % (got[:16], exp[:16])\n        elif recorded:\n            got = sha256(local)\n            why = None if got == recorded else \"sha256 %s does not match the sha256 recorded at download %s\" % (got[:16], recorded[:16])\n        else:\n            why = structural(local, size)\n            got = None if why else sha256(local)\n    except Exception as e:\n        why = \"unreadable (%s)\" % e\n    return job, why, time.monotonic() - t0, got\n\n\ndef threads():\n    try:\n        cpus = len(os.sched_getaffinity(0))\n    except Exception:\n        cpus = os.cpu_count() or 1\n    return max(1, int(os.environ.get(\"NGC_VERIFY_THREADS\") or min(8, cpus)))\n\n\ndef plan(dest, model):\n    files = listing()\n    if not files:\n        sys.exit(2)\n    sub, st = subdir(dest, model), state(dest, model)\n    os.makedirs(os.path.dirname(st), exist_ok=True)\n    ledger = load(st + \".ledger.json\", {})\n    # sha256s computed once, after a structural pass, for files NGC lists without a hash.\n    recorded = load(st + \".sha256.json\", {})\n    rehash = os.environ.get(\"NGC_VERIFY_REHASH\") == \"1\"\n    # NGC_VERIFY_LEDGER_ONLY (a restore probe): read-only and bounded. A file counts only if\n    # its stat matches a verification against NGC's or a recorded sha256; anything else is\n    # reported missing, never hashed, deleted or recorded.\n    ledger_only = os.environ.get(\"NGC_VERIFY_LEDGER_ONLY\") == \"1\"\n    # NGC_VERIFY_DISTRUST_UNRECORDED (a node-cache hit check): a file NGC lists without a hash\n    # and that has no sha256 recorded at its download (an older chart's cache) is refetched\n    # instead of being blessed from whatever bytes it now holds.\n    distrust = os.environ.get(\"NGC_VERIFY_DISTRUST_UNRECORDED\") == \"1\"\n    # NGC_VERIFY_NO_DELETE (a published node-cache generation): report bad files, keep them until\n    # a verified replacement is renamed over them, so a reader never sees a partial file.\n    no_delete = os.environ.get(\"NGC_VERIFY_NO_DELETE\") == \"1\"\n    # Files of a round that failed or was cut off (marker survives container restarts on emptyDir).\n    suspect = {l.strip() for l in open(st + \".round\")} if os.path.exists(st + \".round\") else set()\n    stats = load(STATS, {})\n    metadata_only = os.environ.get(\"NGC_MODEL_METADATA_ONLY\") == \"1\"\n    keep = {k for k in os.environ.get(\"NGC_MODEL_METADATA_KEEP\", \"\").split(\",\") if k}\n    have = tot = skipped = skipped_bytes = cached = 0\n    missing, jobs, rejected = [], [], []\n\n    def reject(p, local, why):\n        sys.stderr.write(\"  VERIFY FAIL %s: %s; %s\\n\" % (p, why, \"kept until a verified copy replaces it\" if no_delete else \"deleted for a clean re-fetch\"))\n        try:\n            no_delete or os.remove(local)\n        except FileNotFoundError:\n            pass\n        ledger.pop(p, None)\n        recorded.pop(p, None)\n        rejected.append(\"%s: %s\" % (p, why))\n        missing.append(p)\n\n    for f in files:\n        p, size = f[\"path\"], int(f.get(\"sizeInBytes\") or 0)\n        tot += size\n        if metadata_only and p.lower().endswith(WEIGHTS) and p not in keep:\n            skipped += 1\n            skipped_bytes += size\n            continue\n        local, exp = os.path.join(sub, p), expected_sha(f)\n        if not os.path.isfile(local):\n            if not ledger_only:\n                ledger.pop(p, None)\n            missing.append(p)\n            continue\n        s = os.stat(local)\n        if ledger_only:\n            rec = recorded.get(p) if not exp else None\n            trusted = exp or (isinstance(rec, list) and len(rec) == 2 and rec[0] == size)\n            if s.st_size == size and trusted and ledger.get(p) == [size, s.st_mtime_ns, s.st_ino, exp or \"recorded\"]:\n                have += size\n                cached += 1\n            else:\n                missing.append(p)\n            continue\n        if s.st_size != size:\n            reject(p, local, \"size %d, NGC lists %d\" % (s.st_size, size))\n            continue\n        if p in suspect and not exp:\n            reject(p, local, \"written by a failed round and NGC lists no hash to prove it complete\")\n            continue\n        rec = recorded.get(p) if not exp else None\n        rec = rec[1] if isinstance(rec, list) and len(rec) == 2 and rec[0] == size else None\n        if distrust and not exp and not rec:\n            reject(p, local, \"NGC lists no sha256 and none was recorded at its download\")\n            continue\n        sig = [size, s.st_mtime_ns, s.st_ino, exp or \"recorded\"]\n        if ledger.get(p) == sig and (exp or rec) and not rehash:\n            have += size\n            cached += 1\n            continue\n        jobs.append((p, local, size, exp, sig, rec))\n    t0, method = time.monotonic(), {\"sha256\": [0, 0], \"structural\": [0, 0], \"recorded\": [0, 0]}\n    jobs.sort(key=lambda j: -j[2])\n    with ThreadPoolExecutor(threads()) as pool:\n        for (p, local, size, exp, sig, rec), why, _, got in pool.map(check, jobs):\n            if why:\n                reject(p, local, why)\n                continue\n            ledger[p] = sig\n            have += size\n            if not exp:\n                recorded[p] = [size, got]\n            m = method[\"sha256\" if exp else \"recorded\" if rec else \"structural\"]\n            m[0] += 1\n            m[1] += size\n    ms = int((time.monotonic() - t0) * 1000)\n    if ledger_only:\n        sys.stderr.write(\"ledger check: %d of %d file(s) verified and unchanged, %d not\\n\" % (cached, len(files), len(missing)))\n        for p in missing:\n            print(p)\n        return\n    save(st + \".ledger.json\", ledger)\n    save(st + \".sha256.json\", recorded)\n    if suspect:\n        os.remove(st + \".round\")\n    for k, v in ((\"verify_ms\", ms), (\"files_refetched\", len(rejected)), (\"sha256_files\", method[\"sha256\"][0]),\n                 (\"sha256_bytes\", method[\"sha256\"][1]), (\"structural_files\", method[\"structural\"][0]),\n                 (\"recorded_files\", method[\"recorded\"][0]), (\"unchanged_files\", cached)):\n        stats[k] = stats.get(k, 0) + v\n    stats[\"rejected\"] = (stats.get(\"rejected\", []) + rejected)[-20:]\n    save(STATS, stats)\n    sys.stderr.write(\"have %.1f GB of %.1f GB (%.0f%%), %d file(s) missing\\n\"\n                     % (have / 1e9, tot / 1e9, (100.0 * have / tot) if tot else 100.0, len(missing)))\n    if jobs or cached:\n        sys.stderr.write(\"  verified %d file(s) by NGC sha256 (%.1f GB), %d structurally (no NGC hash; sha256 recorded), \"\n                         \"%d by recorded sha256, %d unchanged since verified; %d rejected; %d ms (%.2f GB/s, %d workers%s)\\n\"\n                         % (method[\"sha256\"][0], method[\"sha256\"][1] / 1e9, method[\"structural\"][0],\n                            method[\"recorded\"][0], cached, len(rejected), ms,\n                            sum(m[1] for m in method.values()) / 1e9 / max(ms / 1000.0, 1e-3), threads(),\n                            \", rehash\" if rehash else \"\"))\n    if metadata_only:\n        sys.stderr.write(\"ModelExpress scale-out: skipping %d weight file(s), %.1f GB\\n\"\n                         % (skipped, skipped_bytes / 1e9))\n    for p in missing:\n        print(p)\n\n\ndef scan(dest, model):\n    # No listing at all: check every downloaded file structurally.\n    t0, bad, n, stats = time.monotonic(), [], 0, load(STATS, {})\n    for root, _, names in os.walk(subdir(dest, model)):\n        for name in names:\n            local = os.path.join(root, name)\n            why = structural(local, os.path.getsize(local))\n            n += 1\n            if why:\n                bad.append(\"%s: %s\" % (os.path.relpath(local, subdir(dest, model)), why))\n                sys.stderr.write(\"  VERIFY FAIL %s\\n\" % bad[-1])\n    ms = int((time.monotonic() - t0) * 1000)\n    stats[\"verify_ms\"] = stats.get(\"verify_ms\", 0) + ms\n    stats[\"structural_files\"] = stats.get(\"structural_files\", 0) + n\n    stats[\"rejected\"] = (stats.get(\"rejected\", []) + bad)[-20:]\n    save(STATS, stats)\n    sys.stderr.write(\"  structurally checked %d file(s) without an NGC listing; %d rejected; %d ms\\n\" % (n, len(bad), ms))\n    sys.exit(1 if bad or not n else 0)\n\n\ndef report(result, model, rounds, failed, throttled, seconds):\n    s = load(STATS, {})\n    print(\"[ngc-fetch] result=%s model=%s rounds=%s rounds_failed=%s rounds_throttled=%s files_refetched=%d \"\n          \"verify_ok=%d verify_ms=%d sha256_files=%d sha256_gb=%.2f structural_files=%d unchanged_files=%d total_s=%s\"\n          % (result, model, rounds, failed, throttled, s.get(\"files_refetched\", 0), result == \"complete\",\n             s.get(\"verify_ms\", 0), s.get(\"sha256_files\", 0), s.get(\"sha256_bytes\", 0) / 1e9,\n             s.get(\"structural_files\", 0), s.get(\"unchanged_files\", 0), seconds))\n    for r in s.get(\"rejected\", []) if result != \"complete\" else []:\n        print(\"  rejected: %s\" % r)\n\n\ncmd = sys.argv[1]\nif cmd == \"--listed\":\n    sys.exit(0 if listing(sys.argv[2]) else 2)\nelif cmd == \"--state\":\n    print(state(sys.argv[2], sys.argv[3]))\nelif cmd == \"--subdir\":\n    print(subdir(sys.argv[2], sys.argv[3]))\nelif cmd == \"--scan\":\n    scan(sys.argv[2], sys.argv[3])\nelif cmd == \"--report\":\n    report(*sys.argv[2:8])\nelse:\n    plan(sys.argv[1], sys.argv[2])\nNGCTODOEOF\n\nNGC_START_JITTER_SECONDS=\"${NGC_START_JITTER_SECONDS:-20}\"\n\n# Exponential backoff with full jitter; NGC 429s (\"Too many pending requests\") back off twice as long.\nngc_backoff() {\n  _bo_n=$(( $1 > 6 ? 6 : $1 ))\n  _bo=$(( ${NGC_BACKOFF_BASE_SECONDS:-10} * (1 << (_bo_n - 1)) * ($2 == 1 ? 2 : 1) ))\n  _bo=$(( _bo > ${NGC_BACKOFF_MAX_SECONDS:-120} ? ${NGC_BACKOFF_MAX_SECONDS:-120} : _bo ))\n  _bo=$(( _bo / 2 + RANDOM % (_bo / 2 + 1) ))\n  echo \"  $3: backing off ${_bo}s (failure $1, throttled=$2)\"\n  sleep \"$_bo\"\n}\n\n# Once per container: a random 0..N s pause before the first NGC call spreads a large launch.\nngc_start_jitter() {\n  if [ -z \"${_ngc_jittered:-}\" ] && [ \"$NGC_START_JITTER_SECONDS\" -gt 0 ]; then\n    _ngc_jittered=1; _j=$((RANDOM % NGC_START_JITTER_SECONDS))\n    echo \"  start jitter ${_j}s (spreads a large launch's NGC requests)\"; sleep \"$_j\"\n  fi\n}\n\nngc_throttled() { grep -qiE '\\b429\\b|too many (pending )?requests' \"$@\" 2>/dev/null; }\n\n# `ngc_list MODEL OUT`: the file listing (with NGC's sha256s), retried before anyone falls back.\nngc_list() {\n  _ls_n=1\n  while :; do\n    rm -f \"$2\"\n    if ${NGC_LIST_TIMEOUT:+timeout \"$NGC_LIST_TIMEOUT\"} \"${NGC_CLI:-/tmp/ngc-cli/ngc}\" registry model info \"$1\" --files --format_type json > \"$2\" 2>/tmp/files.err &&\n       python3 /tmp/ngc_todo.py --listed \"$2\"; then\n      return 0\n    fi\n    # Missing entitlement or model will not fix itself.\n    if grep -qE '\\b40[134]\\b' \"$2\" /tmp/files.err 2>/dev/null || [ \"$_ls_n\" -ge \"${NGC_LIST_ATTEMPTS:-5}\" ]; then\n      return 1\n    fi\n    _ls_t=0; ngc_throttled \"$2\" /tmp/files.err && _ls_t=1\n    ngc_backoff \"$_ls_n\" \"$_ls_t\" \"file listing\"\n    _ls_n=$((_ls_n + 1))\n  done\n}\n\n# One download-version call; fails on a non-zero exit or a non-Completed summary. Sets _dl_throttled.\nngc_download() {\n  _dl_dest=\"$1\"; _dl_model=\"$2\"; shift 2\n  { _dl_rc=0; \"${NGC_CLI:-/tmp/ngc-cli/ngc}\" registry model download-version --dest \"$_dl_dest\" \"$@\" \"$_dl_model\" || _dl_rc=$?\n    echo \"$_dl_rc\" > /tmp/ngc_rc; } 2>&1 | tee /tmp/ngc_round.log\n  _dl_throttled=0; ngc_throttled /tmp/ngc_round.log && _dl_throttled=1\n  [ \"$(cat /tmp/ngc_rc 2>/dev/null)\" = \"0\" ] &&\n    ! grep -qE '\"status\": \"(Failed|In Progress)\"|Download status: (Failed|In Progress)' /tmp/ngc_round.log\n}\n\nngc_fetch() {\n  _dest=\"$1\"; _model=\"$2\"; _max=\"${NGC_DOWNLOAD_RETRIES:-20}\"\n  _t0=$(date +%s); _failed=0; _throttled=0; _last_thr=0\n  rm -f /tmp/ngc_verify_stats.json\n  ngc_start_jitter\n  ngc_list \"$_model\" /tmp/files.json || rm -f /tmp/files.json\n  _state=$(python3 /tmp/ngc_todo.py --state \"$_dest\" \"$_model\")\n  mkdir -p \"$(dirname \"$_state\")\"\n  _round=1; _stall=0; _prev_n=\"\"\n  while [ \"$_round\" -le \"$_max\" ]; do\n    _rc=0; python3 /tmp/ngc_todo.py \"$_dest\" \"$_model\" > /tmp/todo.txt 2>/tmp/todo.err || _rc=$?\n    if [ \"$_rc\" = \"2\" ]; then\n      if [ \"${NGC_MODEL_METADATA_ONLY:-0}\" = \"1\" ]; then\n        echo \"  ERROR: metadata-only file enumeration unavailable; refusing whole-model download\" >&2\n        python3 /tmp/ngc_todo.py --report failed \"$_model\" \"$_round\" \"$_failed\" \"$_throttled\" $(( $(date +%s) - _t0 ))\n        return 1\n      fi\n      echo \"  file enumeration unavailable; whole-model download from an empty directory (round $_round)\"\n      rm -rf \"$(python3 /tmp/ngc_todo.py --subdir \"$_dest\" \"$_model\")\" \"$_state\".*\n      if ngc_download \"$_dest\" \"$_model\"; then\n        # Prefer the hash check when the listing is back; otherwise check every file structurally.\n        ngc_list \"$_model\" /tmp/files.json && { _round=$((_round + 1)); continue; }\n        if python3 /tmp/ngc_todo.py --scan \"$_dest\" \"$_model\"; then\n          echo \"  all files structurally verified (no NGC listing, no sha256)\"\n          python3 /tmp/ngc_todo.py --report complete \"$_model\" \"$_round\" \"$_failed\" \"$_throttled\" $(( $(date +%s) - _t0 ))\n          return 0\n        fi\n      fi\n      _failed=$((_failed + 1)); _throttled=$((_throttled + _dl_throttled))\n      ngc_backoff \"$_failed\" \"$_dl_throttled\" \"round $_round\"\n      _round=$((_round + 1))\n      ngc_list \"$_model\" /tmp/files.json || rm -f /tmp/files.json\n      continue\n    fi\n    cat /tmp/todo.err\n    if [ \"$_rc\" != \"0\" ]; then\n      echo \"  ERROR: download verification crashed (exit $_rc)\"\n      break\n    fi\n    _n=$(wc -l < /tmp/todo.txt | tr -d \" \")\n    if [ \"$_n\" = \"0\" ]; then\n      echo \"  all files present and verified\"\n      python3 /tmp/ngc_todo.py --report complete \"$_model\" \"$_round\" \"$_failed\" \"$_throttled\" $(( $(date +%s) - _t0 ))\n      return 0\n    fi\n    # stall guard: a permanently broken condition (bad path, bad creds, a hash NGC\n    # itself cannot match) would otherwise burn every round; throttled rounds don't count\n    if [ \"$_n\" = \"$_prev_n\" ] && [ \"$_last_thr\" = \"0\" ]; then _stall=$((_stall + 1)); else _stall=0; fi\n    _prev_n=\"$_n\"\n    if [ \"$_stall\" -ge \"${NGC_DOWNLOAD_STALL_LIMIT:-3}\" ]; then\n      echo \"  ERROR: no progress in $_stall consecutive rounds; $_n file(s) still missing -- giving up early\"\n      head -10 /tmp/todo.txt | sed \"s/^/      /\"\n      break\n    fi\n    echo \"  round $_round/$_max: fetching $_n file(s)\"\n    # one call, repeated --file: keeps the CLI's cross-file parallelism\n    set --\n    while read -r _f; do [ -n \"$_f\" ] && set -- \"$@\" --file \"$_f\"; done < /tmp/todo.txt\n    cp /tmp/todo.txt \"$_state.round\"\n    if ngc_download \"$_dest\" \"$_model\" \"$@\"; then\n      rm -f \"$_state.round\"; _last_thr=0\n    else\n      _failed=$((_failed + 1)); _throttled=$((_throttled + _dl_throttled)); _last_thr=$_dl_throttled\n      if [ \"$_dl_throttled\" = \"1\" ]; then\n        # NGC is shedding load: halve this pod's parallel range streams (floor 2).\n        _c=\"${NGC_CLI_MAX_CONCURRENCY:-16}\"; _c=$(( _c / 2 < 2 ? 2 : _c / 2 ))\n        export NGC_CLI_MAX_CONCURRENCY=\"$_c\"\n        echo \"  round $_round throttled by NGC (429); NGC_CLI_MAX_CONCURRENCY=$_c\"\n      fi\n      echo \"  round $_round did not complete; its files are re-verified before reuse\"\n      ngc_backoff \"$_failed\" \"$_dl_throttled\" \"round $_round\"\n    fi\n    _round=$((_round + 1))\n  done\n  # final verification -- never report success on faith\n  if [ \"$_round\" -gt \"$_max\" ] && python3 /tmp/ngc_todo.py \"$_dest\" \"$_model\" > /tmp/todo.txt 2>/tmp/todo.err; then\n    cat /tmp/todo.err\n    _n=$(wc -l < /tmp/todo.txt | tr -d \" \")\n    if [ \"$_n\" = \"0\" ]; then\n      echo \"  all files present and verified\"\n      python3 /tmp/ngc_todo.py --report complete \"$_model\" \"$_round\" \"$_failed\" \"$_throttled\" $(( $(date +%s) - _t0 ))\n      return 0\n    fi\n    echo \"  ERROR: $_n file(s) still missing after $_max rounds:\"\n    head -10 /tmp/todo.txt | sed \"s/^/      /\"\n  fi\n  python3 /tmp/ngc_todo.py --report failed \"$_model\" \"$_round\" \"$_failed\" \"$_throttled\" $(( $(date +%s) - _t0 ))\n  return 1\n}\n\n# resumableDownload=false: one plain download per attempt, always into an empty directory\n# (emptyDir survives init restarts), then the same content verification.\nngc_fetch_whole() {\n  _dest=\"$1\"; _model=\"$2\"; _t0=$(date +%s)\n  rm -f /tmp/ngc_verify_stats.json\n  _state=$(python3 /tmp/ngc_todo.py --state \"$_dest\" \"$_model\")\n  rm -rf \"$(python3 /tmp/ngc_todo.py --subdir \"$_dest\" \"$_model\")\" \"$_state\".*\n  mkdir -p \"$(dirname \"$_state\")\"\n  ngc_start_jitter\n  ngc_list \"$_model\" /tmp/files.json || rm -f /tmp/files.json\n  _failed=0\n  ngc_download \"$_dest\" \"$_model\" || _failed=1\n  if [ \"$_failed\" = \"0\" ]; then\n    _rc=0; python3 /tmp/ngc_todo.py \"$_dest\" \"$_model\" > /tmp/todo.txt 2>/tmp/todo.err || _rc=$?\n    cat /tmp/todo.err\n    if [ \"$_rc\" = \"2\" ]; then\n      python3 /tmp/ngc_todo.py --scan \"$_dest\" \"$_model\" || _failed=1\n    elif [ \"$_rc\" != \"0\" ] || [ -s /tmp/todo.txt ]; then\n      _failed=1\n    fi\n  fi\n  if [ \"$_failed\" = \"0\" ]; then\n    python3 /tmp/ngc_todo.py --report complete \"$_model\" 1 0 \"$_dl_throttled\" $(( $(date +%s) - _t0 ))\n    return 0\n  fi\n  echo \"  ERROR: download failed or did not verify; the init container retries from an empty directory\"\n  python3 /tmp/ngc_todo.py --report failed \"$_model\" 1 1 \"$_dl_throttled\" $(( $(date +%s) - _t0 ))\n  return 1\n}\nmkdir -p \"$NGC_MODEL_MOUNT\"\nngc_fetch \"$NGC_MODEL_MOUNT\" \"$NGC_MODEL_NAME\"\necho \"Model download complete\"\n"
+    ],
+    "command": [
+     "/bin/bash",
+     "-c"
+    ],
+    "env": [
+     {
+      "name": "REQUESTS_CA_BUNDLE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "SSL_CERT_FILE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "AWS_CA_BUNDLE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "NIM_SDK_USE_NATIVE_TLS",
+      "value": "1"
+     },
+     {
+      "name": "NIM_SDK_DOWNLOAD_MAX_RETRY_COUNT",
+      "value": "8"
+     },
+     {
+      "name": "NIM_SDK_DOWNLOAD_BACKOFF_INTERVAL_MS",
+      "value": "500"
+     },
+     {
+      "name": "GROVE_PCS_NAME",
+      "value": "dsv-pd"
+     },
+     {
+      "name": "GROVE_PCS_INDEX",
+      "value": "0"
+     },
+     {
+      "name": "GROVE_PCLQ_NAME",
+      "value": "dsv-pd-0-prefilla"
+     },
+     {
+      "name": "GROVE_HEADLESS_SERVICE",
+      "value": "dsv-pd-0.sr-00000000-0000-0000-0000-000000000001.svc.cluster.local"
+     },
+     {
+      "name": "GROVE_PCLQ_POD_INDEX",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['grove.io/podclique-pod-index']"
+       }
+      }
+     },
+     {
+      "name": "NGC_MODEL_NAME",
+      "value": "redacted"
+     },
+     {
+      "name": "NGC_MODEL_MOUNT",
+      "value": "/config/models"
+     },
+     {
+      "name": "NGC_ORG",
+      "value": "1029856856099100"
+     },
+     {
+      "name": "NGC_TEAM"
+     },
+     {
+      "name": "NGC_CLI_MAX_CONCURRENCY",
+      "value": "10"
+     },
+     {
+      "name": "NGC_CLI_DOWNLOAD_RETRIES",
+      "value": "10"
+     },
+     {
+      "name": "NVCF_REGION",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/region']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCETYPE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/instance-type-name']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCETYPE_VALUE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/instance-type-value']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_BACKEND",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/backend']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_ENV",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/environment']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_NCA_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nca-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['function-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_VERSION_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['function-version-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_NAME",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['function-name']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCE_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['nvca.nvcf.nvidia.io/miniservice-name']"
+       }
+      }
+     }
+    ],
+    "image": "registry.example/ngc-cli:4.20.1-r1",
+    "imagePullPolicy": "IfNotPresent",
+    "name": "download-ngc-model",
+    "resources": {},
+    "volumeMounts": [
+     {
+      "mountPath": "/etc/ssl/certs",
+      "name": "merged-certs",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/config/models",
+      "name": "ngc-models"
+     },
+     {
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "name": "kube-api-access-vrbch",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/run/nvcf/info",
+      "name": "kns-data",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/secrets",
+      "name": "secrets-data",
+      "readOnly": true
+     }
+    ]
+   },
+   {
+    "args": [
+     "--grpc-endpoint",
+     "127.0.0.1:19000",
+     "--grpc-startup-deadline-secs",
+     "3600",
+     "--disaggregation-mode",
+     "prefill",
+     "--dyn-tool-call-parser",
+     "deepseek_v41",
+     "--dyn-reasoning-parser",
+     "deepseek_v41"
+    ],
+    "command": [
+     "/bin/sh",
+     "-c",
+     "ns=\"${DGD_RUNTIME_POD_NAMESPACE:-}\"; admitted=; if [ -n \"${DGD_RUNTIME_NVSNAP_ADMITTED:-}\" ] || grep -q '^nvsnap[.]io/admitted-config=' /etc/dgd-runtime-podinfo/annotations 2>/dev/null; then admitted=1; fi; if [ -n \"$admitted\" ] && [ -n \"$ns\" ]; then case \"${DYN_NAMESPACE:-}\" in \"$ns\"-*) DYN_NAMESPACE=\"nvcf-nvsnap-${DYN_NAMESPACE#\"$ns\"-}\"; export DYN_NAMESPACE; echo \"runtime: nvsnap-admitted pod, DYN_NAMESPACE=$DYN_NAMESPACE\" >&2;; esac; fi; exec python3 -m dynamo.vllm.sidecar \"$@\"",
+     "dynamo-vllm-sidecar"
+    ],
+    "env": [
+     {
+      "name": "GROVE_PCS_NAME",
+      "value": "dsv-pd"
+     },
+     {
+      "name": "GROVE_PCS_INDEX",
+      "value": "0"
+     },
+     {
+      "name": "GROVE_PCLQ_NAME",
+      "value": "dsv-pd-0-prefilla"
+     },
+     {
+      "name": "GROVE_HEADLESS_SERVICE",
+      "value": "dsv-pd-0.sr-00000000-0000-0000-0000-000000000001.svc.cluster.local"
+     },
+     {
+      "name": "GROVE_PCLQ_POD_INDEX",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['grove.io/podclique-pod-index']"
+       }
+      }
+     },
+     {
+      "name": "CONTAINER_NAME",
+      "value": "main"
+     },
+     {
+      "name": "CUDA_CACHE_PATH",
+      "value": "/tmp/cache/cuda"
+     },
+     {
+      "name": "DGD_RUNTIME_NVSNAP_ADMITTED",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvsnap.io/admitted-config']"
+       }
+      }
+     },
+     {
+      "name": "DGD_RUNTIME_POD_NAMESPACE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.namespace"
+       }
+      }
+     },
+     {
+      "name": "DYN_CANARY_WAIT_TIME",
+      "value": "10"
+     },
+     {
+      "name": "DYN_COMPONENT",
+      "value": "worker"
+     },
+     {
+      "name": "DYN_DISCOVERY_BACKEND",
+      "value": "kubernetes"
+     },
+     {
+      "name": "DYN_FORWARDPASS_METRIC_PORT",
+      "value": "20380"
+     },
+     {
+      "name": "DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS",
+      "value": "30"
+     },
+     {
+      "name": "DYN_HEALTH_CHECK_ENABLED",
+      "value": "true"
+     },
+     {
+      "name": "DYN_HEALTH_CHECK_REQUEST_TIMEOUT",
+      "value": "30"
+     },
+     {
+      "name": "DYN_KUBE_DISCOVERY_MODE",
+      "value": "container"
+     },
+     {
+      "name": "DYN_LOGGING_JSONL",
+      "value": "true"
+     },
+     {
+      "name": "DYN_NAMESPACE",
+      "value": "sr-00000000-0000-0000-0000-000000000001-dsv-pd"
+     },
+     {
+      "name": "DYN_NAMESPACE_WORKER_SUFFIX",
+      "value": "c8f7d16a"
+     },
+     {
+      "name": "DYN_PARENT_DGD_K8S_NAME",
+      "value": "dsv-pd"
+     },
+     {
+      "name": "DYN_PARENT_DGD_K8S_NAMESPACE",
+      "value": "sr-00000000-0000-0000-0000-000000000001"
+     },
+     {
+      "name": "DYN_REQUEST_PLANE",
+      "value": "tcp"
+     },
+     {
+      "name": "DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS",
+      "value": "30"
+     },
+     {
+      "name": "DYN_STRUCTURAL_TAG_SCOPE",
+      "value": "auto"
+     },
+     {
+      "name": "DYN_SYSTEM_ENABLED",
+      "value": "true"
+     },
+     {
+      "name": "DYN_SYSTEM_PORT",
+      "value": "9290"
+     },
+     {
+      "name": "DYN_TCP_MAX_MESSAGE_SIZE",
+      "value": "67108864"
+     },
+     {
+      "name": "FLASHINFER_WORKSPACE_BASE",
+      "value": "/tmp/cache/flashinfer"
+     },
+     {
+      "name": "HF_HOME",
+      "value": "/config/models"
+     },
+     {
+      "name": "HF_HUB_OFFLINE",
+      "value": "1"
+     },
+     {
+      "name": "HOME",
+      "value": "/tmp"
+     },
+     {
+      "name": "MX_MODEL_REVISION",
+      "value": "hf-1bae0e1088993b9b82de08f59de5be5a34e42170"
+     },
+     {
+      "name": "MX_POOL_REG",
+      "value": "1"
+     },
+     {
+      "name": "MX_RDMA_NIC_PIN",
+      "value": "auto"
+     },
+     {
+      "name": "NATS_SERVER",
+      "valueFrom": {
+       "configMapKeyRef": {
+        "key": "NATS_SERVER",
+        "name": "mini-service-no-nats",
+        "optional": true
+       }
+      }
+     },
+     {
+      "name": "NCCL_CUMEM_ENABLE",
+      "value": "1"
+     },
+     {
+      "name": "NCCL_MNNVL_ENABLE",
+      "value": "0"
+     },
+     {
+      "name": "NCCL_NVLS_ENABLE",
+      "value": "0"
+     },
+     {
+      "name": "NUMBA_CACHE_DIR",
+      "value": "/tmp/cache/numba"
+     },
+     {
+      "name": "POD_NAME",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.name"
+       }
+      }
+     },
+     {
+      "name": "POD_NAMESPACE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.namespace"
+       }
+      }
+     },
+     {
+      "name": "POD_UID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.uid"
+       }
+      }
+     },
+     {
+      "name": "PYTHONNOUSERSITE",
+      "value": "1"
+     },
+     {
+      "name": "TRITON_CACHE_DIR",
+      "value": "/tmp/cache/triton"
+     },
+     {
+      "name": "UCX_CUDA_IPC_ENABLE_MNNVL",
+      "value": "n"
+     },
+     {
+      "name": "UCX_KEEPALIVE_INTERVAL",
+      "value": "inf"
+     },
+     {
+      "name": "UCX_MEMTYPE_CACHE",
+      "value": "n"
+     },
+     {
+      "name": "UCX_MEMTYPE_REG_WHOLE",
+      "value": "n"
+     },
+     {
+      "name": "UCX_RNDV_PIPELINE_ERROR_HANDLING",
+      "value": "y"
+     },
+     {
+      "name": "UCX_TLS",
+      "value": "redacted"
+     },
+     {
+      "name": "VLLM_ALLREDUCE_USE_SYMM_MEM",
+      "value": "0"
+     },
+     {
+      "name": "VLLM_CACHE_ROOT",
+      "value": "/tmp/cache/vllm"
+     },
+     {
+      "name": "VLLM_CONFIG_ROOT",
+      "value": "/tmp/config/vllm"
+     },
+     {
+      "name": "VLLM_ENGINE_READY_TIMEOUT_S",
+      "value": "3600"
+     },
+     {
+      "name": "VLLM_NIXL_SIDE_CHANNEL_PORT",
+      "value": "5600"
+     },
+     {
+      "name": "VLLM_NO_USAGE_STATS",
+      "value": "1"
+     },
+     {
+      "name": "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
+      "value": "1"
+     },
+     {
+      "name": "XDG_CACHE_HOME",
+      "value": "/tmp/cache"
+     },
+     {
+      "name": "XDG_CONFIG_HOME",
+      "value": "/tmp/config"
+     },
+     {
+      "name": "NVCF_REGION",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/region']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCETYPE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/instance-type-name']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCETYPE_VALUE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/instance-type-value']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_BACKEND",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/backend']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_ENV",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/environment']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_NCA_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nca-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['function-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_VERSION_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['function-version-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_NAME",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['function-name']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCE_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['nvca.nvcf.nvidia.io/miniservice-name']"
+       }
+      }
+     }
+    ],
+    "image": "registry.example/deepseek-v41-flash:f1f107c42602fe2988ef6e37ab2c42b2e5563dd8-arm64",
+    "imagePullPolicy": "IfNotPresent",
+    "livenessProbe": {
+     "failureThreshold": 6,
+     "httpGet": {
+      "path": "/live",
+      "port": "system"
+     },
+     "periodSeconds": 10,
+     "timeoutSeconds": 30
+    },
+    "name": "runtime",
+    "ports": [
+     {
+      "containerPort": 9290,
+      "name": "system",
+      "protocol": "TCP"
+     }
+    ],
+    "readinessProbe": {
+     "failureThreshold": 3,
+     "httpGet": {
+      "path": "/health",
+      "port": "system",
+      "scheme": "HTTP"
+     },
+     "periodSeconds": 10,
+     "successThreshold": 1,
+     "timeoutSeconds": 5
+    },
+    "resources": {
+     "limits": {
+      "cpu": "4",
+      "memory": "16Gi"
+     },
+     "requests": {
+      "cpu": "4",
+      "memory": "16Gi"
+     }
+    },
+    "restartPolicy": "Always",
+    "securityContext": {
+     "capabilities": {
+      "add": [
+       "IPC_LOCK"
+      ]
+     }
+    },
+    "startupProbe": {
+     "failureThreshold": 720,
+     "httpGet": {
+      "path": "/live",
+      "port": "system"
+     },
+     "periodSeconds": 10,
+     "timeoutSeconds": 5
+    },
+    "volumeMounts": [
+     {
+      "mountPath": "/etc/dgd-runtime-podinfo",
+      "name": "dgd-runtime-podinfo",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/config/models",
+      "name": "ngc-models",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "name": "kube-api-access-vrbch",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/run/nvcf/info",
+      "name": "kns-data",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/secrets",
+      "name": "secrets-data",
+      "readOnly": true
+     }
+    ]
+   }
+  ],
+  "preemptionPolicy": "PreemptLowerPriority",
+  "priority": 0,
+  "restartPolicy": "Always",
+  "schedulerName": "kai-scheduler",
+  "securityContext": {
+   "runAsUser": 0
+  },
+  "serviceAccount": "miniservice-instance-permissions",
+  "serviceAccountName": "miniservice-instance-permissions",
+  "shareProcessNamespace": true,
+  "terminationGracePeriodSeconds": 180,
+  "tolerations": [
+   {
+    "effect": "NoExecute",
+    "key": "node.kubernetes.io/not-ready",
+    "operator": "Exists",
+    "tolerationSeconds": 300
+   },
+   {
+    "effect": "NoExecute",
+    "key": "node.kubernetes.io/unreachable",
+    "operator": "Exists",
+    "tolerationSeconds": 300
+   },
+   {
+    "effect": "NoSchedule",
+    "key": "nvidia.com/gpu",
+    "operator": "Exists"
+   },
+   {
+    "effect": "NoSchedule",
+    "key": "nvidia.com/mlnxnics",
+    "operator": "Exists"
+   }
+  ],
+  "volumes": [
+   {
+    "emptyDir": {
+     "medium": "Memory",
+     "sizeLimit": "25Mi"
+    },
+    "name": "tools"
+   },
+   {
+    "emptyDir": {
+     "medium": "Memory",
+     "sizeLimit": "25Mi"
+    },
+    "name": "extracted"
+   },
+   {
+    "emptyDir": {
+     "medium": "Memory",
+     "sizeLimit": "25Mi"
+    },
+    "name": "merged-certs"
+   },
+   {
+    "emptyDir": {},
+    "name": "ngc-models"
+   },
+   {
+    "emptyDir": {
+     "medium": "Memory",
+     "sizeLimit": "250G"
+    },
+    "name": "shared-memory"
+   },
+   {
+    "downwardAPI": {
+     "defaultMode": 292,
+     "items": [
+      {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations"
+       },
+       "path": "annotations"
+      }
+     ]
+    },
+    "name": "dgd-runtime-podinfo"
+   },
+   {
+    "name": "kube-api-access-vrbch",
+    "projected": {
+     "defaultMode": 420,
+     "sources": [
+      {
+       "serviceAccountToken": {
+        "expirationSeconds": 3607,
+        "path": "token"
+       }
+      },
+      {
+       "configMap": {
+        "items": [
+         {
+          "key": "ca.crt",
+          "path": "ca.crt"
+         }
+        ],
+        "name": "kube-root-ca.crt"
+       }
+      },
+      {
+       "downwardAPI": {
+        "items": [
+         {
+          "fieldRef": {
+           "apiVersion": "v1",
+           "fieldPath": "metadata.namespace"
+          },
+          "path": "namespace"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "kns-data",
+    "persistentVolumeClaim": {
+     "claimName": "nvcf-kns-data-ro"
+    }
+   },
+   {
+    "name": "secrets-data",
+    "persistentVolumeClaim": {
+     "claimName": "nvcf-secrets-data-ro"
+    }
+   }
+  ]
+ }
+}

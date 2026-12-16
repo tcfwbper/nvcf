@@ -21,10 +21,12 @@ package agent
 import (
 	"bufio"
 	"context"
+	"debug/elf"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -75,6 +77,9 @@ type PreflightFinding struct {
 	Node      string `json:"node,omitempty"`
 	DiskBytes int64  `json:"diskBytes,omitempty"`
 	DiskRoom  int64  `json:"diskRoom,omitempty"`
+	// agentUnreachable: the member's agent did not answer, so its host
+	// checks did not run (agentUnreachable). Not sent.
+	agentUnreachable bool
 }
 
 // PreflightReport is the preflight of one instance.
@@ -110,7 +115,9 @@ const preflightRefusalWord = "preflight:"
 // program itself, so every pod of the configuration holds one. The other
 // blocks can clear: a pod restarted after an agent upgrade (bundle, a
 // read-only ghost file), RDMA devices released, an operator opting a
-// companion in (liveness).
+// companion in (liveness), a process seen while it exits
+// (mainThreadExited: a sample of the process's state, never proof about
+// the configuration).
 func configurationRefusal(fs []PreflightFinding) report.Safe {
 	var why []report.Safe
 	for _, f := range fs {
@@ -195,7 +202,7 @@ func (a *Agent) hostPreflight(ctx context.Context, ns, pod, container string) ([
 		return nil, fmt.Errorf("container %s of %s/%s not found", container, ns, pod)
 	}
 	procBase := hostProcBase()
-	cg, err := processCgroup(procBase, int(info.PID))
+	cg, err := containerCgroupOf(procBase, int(info.PID))
 	if err != nil {
 		return nil, err
 	}
@@ -211,6 +218,13 @@ func (a *Agent) hostPreflight(ctx context.Context, ns, pod, container string) ([
 // bundle, and what the capture releases before its suspend
 // (releaseFindings).
 func (a *Agent) containerFindings(ctx context.Context, procBase string, initPID int, pids []int, ns, pod, container string) []PreflightFinding {
+	// The other checks read the process's own /proc entries, which a
+	// process whose main thread exited no longer has: they would report
+	// what they could not read (no node bundle) instead of why.
+	if pid := mainThreadExited(procBase, pids); pid != 0 {
+		return []PreflightFinding{{Pod: pod, Container: container, Severity: preflightBlock, Check: mainThreadCheck, PID: pid,
+			Detail: fmt.Sprintf("process %d: %s", pid, mainThreadExitedText)}}
+	}
 	fs := processFindings(procBase, pids, pod, container, a.ghostLimit())
 	fs = append(fs, a.diskFindings(procBase, initPID, pids, pod, container)...)
 	// The capture runs its tools from the node bundle mounted in the
@@ -229,13 +243,17 @@ func (a *Agent) containerFindings(ctx context.Context, procBase string, initPID 
 
 // releaseFindings applies to a container's findings fs what the capture
 // releases before its suspend, with a GPU tool (its text, toolText) that
-// can: ModelExpress's RDMA (mx-pause) and, for a pod that opted in
+// can: ModelExpress's RDMA (mx-pause), UCX's that the shim itself releases
+// at the quiesce (releasedByShimUCX), and, for a pod that opted in
 // (nixlOptIn), the NIXL KV connector's (nixl-pause). sessionHostPID is the
 // container's init. A pod that asked for nixl-pause but is not opted in
 // gets a finding saying why, when RDMA blocks its capture.
 func (a *Agent) releaseFindings(ctx context.Context, fs []PreflightFinding, toolText, procBase string, sessionHostPID int, ns, pod, container string) []PreflightFinding {
 	if gpushareMXSupported(toolText) {
 		fs = releasedByMXPause(fs, mxPausable(procBase, sessionHostPID))
+	}
+	if gpushareUCXSupported(toolText) {
+		fs = releasedByShimUCX(fs, ucxReleasable(procBase, sessionHostPID))
 	}
 	if !gpushareNIXLSupported(toolText) {
 		return fs
@@ -527,6 +545,198 @@ func rdmaFindings(procBase, pod, container string, rdma map[int][]string) []Pref
 	return fs
 }
 
+// gpushareUCXSupported reports whether the GPU tool (its text) exchanges
+// UCX's rebuilt addresses at a restore (its "ucx" verb): a bundle whose
+// shim releases UCX at the quiesce and makes it again at the load.
+func gpushareUCXSupported(toolText string) bool {
+	return strings.Contains(toolText, "ok ucx ")
+}
+
+// ucxLibPrefix starts the file name of UCX's protocol library (libucp.so.0,
+// or a wheel's renamed copy, libucp-<hash>.so.0.0.0).
+const ucxLibPrefix = "libucp"
+
+// shimUCXCache holds, per shim file (device, inode, size, mtime), whether
+// it releases UCX: a file's symbols do not change.
+var shimUCXCache sync.Map
+
+// shimReleasesUCX reports whether the open shim file f exports UCX's calls
+// (ucp_init_version, ucp_worker_create): one that does stands between the
+// app and its UCX, and its quiesce releases UCX's RDMA. The symbols are
+// read from f itself, the file openMappedShim matched to the mapping. A
+// variable for tests.
+var shimReleasesUCX = func(f *os.File) bool {
+	st, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	key := ""
+	if s, ok := st.Sys().(*syscall.Stat_t); ok {
+		key = fmt.Sprintf("%d:%d:%d:%d", s.Dev, s.Ino, st.Size(), st.ModTime().UnixNano())
+		if v, ok := shimUCXCache.Load(key); ok {
+			return v.(bool)
+		}
+	}
+	ok := readerExports(f, "ucp_init_version", "ucp_worker_create")
+	if key != "" {
+		shimUCXCache.Store(key, ok)
+	}
+	return ok
+}
+
+// elfExports reports whether the ELF file at path defines every one of
+// syms in its dynamic symbol table.
+func elfExports(path string, syms ...string) bool {
+	f, err := os.Open(path) //nolint:gosec // a library the agent inspects, never runs
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	return readerExports(f, syms...)
+}
+
+// readerExports is elfExports of an ELF file open as r.
+func readerExports(r io.ReaderAt, syms ...string) bool {
+	f, err := elf.NewFile(r)
+	if err != nil {
+		return false
+	}
+	dyn, err := f.DynamicSymbols()
+	if err != nil {
+		return false
+	}
+	want := map[string]bool{}
+	for _, s := range syms {
+		want[s] = true
+	}
+	for _, s := range dyn {
+		if want[s.Name] && s.Section != elf.SHN_UNDEF && elf.ST_TYPE(s.Info) == elf.STT_FUNC {
+			delete(want, s.Name)
+		}
+	}
+	return len(want) == 0
+}
+
+// openMappedShim opens the file process pid has mapped as the shim: the
+// mapping itself (map_files, the file the process loaded even when
+// replaced since), else its path in the process's root. Either is used
+// only when it is the mapped file, its device and inode those maps shows:
+// a shim replaced at the path since the process loaded it is another
+// file, whose exports say nothing of what the process runs. nil when the
+// process does not map the shim, or no file can be told to be the one it
+// maps.
+func openMappedShim(procBase string, pid int) *os.File {
+	b, err := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "maps"))
+	if err != nil {
+		return nil
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 6 || filepath.Base(f[5]) != gpushareLibName {
+			continue
+		}
+		for _, p := range []string{
+			filepath.Join(procBase, strconv.Itoa(pid), "map_files", f[0]),
+			filepath.Join(procBase, strconv.Itoa(pid), "root", strings.TrimPrefix(f[5], "/")),
+		} {
+			fh, err := os.Open(p) //nolint:gosec // the process's own mapping, read, never run
+			if err != nil {
+				continue
+			}
+			if isMappedFile(fh, f[3], f[4]) {
+				return fh
+			}
+			_ = fh.Close()
+		}
+		return nil
+	}
+	return nil
+}
+
+// isMappedFile reports whether open file fh is the file a maps line names
+// by device dev ("major:minor", hex) and inode ino.
+func isMappedFile(fh *os.File, dev, ino string) bool {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(fh.Fd()), &st); err != nil {
+		return false
+	}
+	majS, minS, ok := strings.Cut(dev, ":")
+	if !ok {
+		return false
+	}
+	maj, err1 := strconv.ParseUint(majS, 16, 32)
+	minor, err2 := strconv.ParseUint(minS, 16, 32)
+	n, err3 := strconv.ParseUint(ino, 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return false
+	}
+	d := uint64(st.Dev) //nolint:unconvert // Dev's type differs by arch
+	if uint64(unix.Major(d)) != maj || uint64(unix.Minor(d)) != minor {
+		return false
+	}
+	return uint64(st.Ino) == n //nolint:unconvert // Ino's type differs by arch
+}
+
+// mapsUCX reports whether process pid has UCX's protocol library loaded.
+func mapsUCX(procBase string, pid int) bool {
+	b, err := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "maps"))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(line); len(f) >= 6 && strings.HasPrefix(filepath.Base(f[5]), ucxLibPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// ucxReleasable lists the processes of the session whose leader is
+// sessionHostPID (host numbering) whose RDMA the shim releases at the
+// quiesce: those the capture suspends (the shim mapped and GPU state, as
+// gpushareSession picks them) that have UCX loaded and run a shim that
+// stands between them and UCX (shimReleasesUCX).
+func ucxReleasable(procBase string, sessionHostPID int) map[int]bool {
+	out := map[int]bool{}
+	for _, pid := range sessionPIDs(procBase, sessionHostPID) {
+		dir := filepath.Join(procBase, strconv.Itoa(pid))
+		shim, gpu, _ := scanMaps(filepath.Join(dir, "maps"))
+		if !gpu {
+			gpu = holdsNvidiaFD(filepath.Join(dir, "fd"))
+		}
+		if !shim || !gpu || !mapsUCX(procBase, pid) {
+			continue
+		}
+		if lib := openMappedShim(procBase, pid); lib != nil {
+			if shimReleasesUCX(lib) {
+				out[pid] = true
+			}
+			_ = lib.Close()
+		}
+	}
+	return out
+}
+
+// releasedByShimUCX turns the RDMA findings of the processes in
+// releasable (ucxReleasable) from blocking into information: the shim's
+// quiesce, the capture's one quiesce boundary, releases UCX's RDMA (NIXL's
+// KV transfers) for any engine, and refuses there, before anything is
+// stopped or destroyed, RDMA it cannot release (any left outside UCX's and
+// NCCL's), so the workload runs on. RDMA of any other process still
+// blocks: nothing releases it, and the dump would fail on it.
+func releasedByShimUCX(fs []PreflightFinding, releasable map[int]bool) []PreflightFinding {
+	out := make([]PreflightFinding, len(fs))
+	for i, f := range fs {
+		if f.Check == "rdma" && f.Severity == preflightBlock && releasable[f.PID] {
+			f.Severity = preflightInfo
+			f.Detail += "; the process runs UCX under the gpushare library, which releases UCX's RDMA at the quiesce and makes it again " +
+				"at the restore; the quiesce refuses, before the instance is stopped, any RDMA it cannot release"
+		}
+		out[i] = f
+	}
+	return out
+}
+
 // ghostFile is a deleted file a container's processes hold.
 type ghostFile struct {
 	path       string
@@ -562,19 +772,213 @@ func ghostFindings(pod, container string, ghosts map[string]ghostFile, anon, lim
 
 func gib(n int64) string { return fmt.Sprintf("%.1f GiB", float64(n)/(1<<30)) }
 
-// cgroupPIDs lists the processes of cgroup dir.
-func cgroupPIDs(dir string) ([]int, error) {
-	b, err := os.ReadFile(filepath.Join(dir, "cgroup.procs"))
+// mainThreadCheck is the check of a process whose main thread exited
+// while its other threads run.
+const mainThreadCheck = "main-thread"
+
+// mainThreadExitedText is why such a process is not captured. CRIU
+// refuses it in its seize ("Zombies with threads are not supported"),
+// after the capture has frozen the instance and dropped its external
+// connections.
+const mainThreadExitedText = "the process's main thread exited; CRIU cannot dump it"
+
+// mainThreadExited returns the first of pids whose main thread exited
+// while other threads of it run: Linux shows its thread-group leader a
+// zombie (or dead) counting more than one thread, one of which is live
+// and not exiting. 0 when there is none. A process in exit_group(2) shows
+// the same leader until its last thread has torn it down, but every live
+// thread of it is exiting: in exit (PF_EXITING), or with the SIGKILL
+// exit_group sent it pending (seen 2026-12-12 on a Go process: threads
+// running, SigPnd 0x100, before PF_EXITING). It is not counted. A process
+// whose stat cannot be read is left to the other checks. The answer is a
+// sample: it blocks this capture only (configurationRefusal).
+func mainThreadExited(procBase string, pids []int) int {
+	for _, pid := range pids {
+		// Twice, mainThreadRecheck apart: a thread of an exiting process
+		// is seen neither killed nor in exit for an instant (between
+		// taking its SIGKILL and entering exit); a main thread that exited
+		// while others serve stays so.
+		if leaderExitedWithServingThread(procBase, pid) {
+			time.Sleep(mainThreadRecheck)
+			if leaderExitedWithServingThread(procBase, pid) {
+				return pid
+			}
+		}
+	}
+	return 0
+}
+
+// mainThreadRecheck is how long mainThreadExited waits before it looks
+// again at a process it found with its main thread exited.
+const mainThreadRecheck = 50 * time.Millisecond
+
+// leaderExitedWithServingThread is one look at process pid: its leader a
+// zombie (or dead) counting more than one thread, one of them serving.
+func leaderExitedWithServingThread(procBase string, pid int) bool {
+	st, err := readProcStat(procBase, pid)
+	return err == nil && (st.state == 'Z' || st.state == 'X') && st.threads > 1 && hasServingThread(procBase, pid)
+}
+
+// pfExiting is PF_EXITING, the flag (stat field 9) of a task in exit.
+const pfExiting = 0x4
+
+// sigkillBit is SIGKILL's bit in /proc/<pid>/task/<tid>/status's pending
+// signal masks.
+const sigkillBit = 1 << (9 - 1)
+
+// hasServingThread reports whether a thread of process pid other than its
+// leader is live and not exiting. A task list that cannot be read counts
+// as one: the capture is not tried on a process it could not read.
+func hasServingThread(procBase string, pid int) bool {
+	dir := filepath.Join(procBase, strconv.Itoa(pid), "task")
+	names, err := os.ReadDir(dir)
+	if err != nil {
+		return true
+	}
+	for _, n := range names {
+		if n.Name() == strconv.Itoa(pid) {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, n.Name(), "stat"))
+		if err != nil {
+			continue // the thread has ended since the listing
+		}
+		state, flags, ok := taskStateFlags(b)
+		if !ok {
+			return true
+		}
+		if state == 'Z' || state == 'X' || flags&pfExiting != 0 {
+			continue
+		}
+		killed, err := sigkillPending(filepath.Join(dir, n.Name(), "status"))
+		if err != nil && errors.Is(err, fs.ErrNotExist) {
+			continue // the thread has ended since its stat was read
+		}
+		if err != nil || !killed {
+			return true
+		}
+	}
+	return false
+}
+
+// sigkillPending reports whether the task whose status is at path has a
+// SIGKILL pending, to it (SigPnd) or to its process (ShdPnd).
+func sigkillPending(path string) (bool, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	seen := 0
+	for _, line := range strings.Split(string(b), "\n") {
+		for _, key := range []string{"SigPnd:", "ShdPnd:"} {
+			v, ok := strings.CutPrefix(line, key)
+			if !ok {
+				continue
+			}
+			mask, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64)
+			if err != nil {
+				return false, fmt.Errorf("%s: %s %w", path, key, err)
+			}
+			if mask&sigkillBit != 0 {
+				return true, nil
+			}
+			seen++
+		}
+	}
+	if seen != 2 {
+		return false, fmt.Errorf("%s: no pending signal masks", path)
+	}
+	return false, nil
+}
+
+// taskStateFlags returns the state (field 3) and flags (field 9) of a
+// task's stat.
+func taskStateFlags(b []byte) (byte, uint64, bool) {
+	s := string(b)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 {
+		return 0, 0, false
+	}
+	f := strings.Fields(s[i+1:])
+	const stateField, flagsField = 0, 9 - 3
+	if len(f) <= flagsField || f[stateField] == "" {
+		return 0, 0, false
+	}
+	flags, err := strconv.ParseUint(f[flagsField], 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	return f[stateField][0], flags, true
+}
+
+// containerPIDs returns the processes of the container whose init is host
+// pid initPID: those of its cgroup. A cgroup that cannot be read is an
+// error, never the init alone: a check over an incomplete list would pass
+// a process it never read.
+func containerPIDs(procBase string, initPID int) ([]int, error) {
+	cg, err := containerCgroupOf(procBase, initPID)
 	if err != nil {
 		return nil, err
 	}
-	var pids []int
-	for _, f := range strings.Fields(string(b)) {
-		if n, err := strconv.Atoi(f); err == nil {
-			pids = append(pids, n)
-		}
+	pids, err := cgroupPIDs(filepath.Join(cgroupRoot(), cg))
+	if err != nil {
+		return nil, err
+	}
+	if len(pids) == 0 {
+		return nil, fmt.Errorf("cgroup %s lists no process", cg)
 	}
 	return pids, nil
+}
+
+// cgroupPIDs lists the processes of cgroup dir and of every cgroup below
+// it. CRIU dumps a container's whole process tree, and a workload may move
+// its processes into child cgroups (a delegated layout): checks over
+// dir's own cgroup.procs alone would pass a worker they never read. A
+// child cgroup removed while it is read has no processes; any other read
+// that fails is an error, never a shorter list.
+func cgroupPIDs(dir string) ([]int, error) {
+	var pids []int
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if path != dir && errors.Is(err, fs.ErrNotExist) {
+				return nil // removed since its parent was read
+			}
+			return err
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		if path != dir && threadedCgroup(path) {
+			// A threaded cgroup's cgroup.procs is not readable
+			// (EOPNOTSUPP); its processes are listed in its threaded
+			// domain's, an ancestor read already.
+			return fs.SkipDir
+		}
+		b, err := os.ReadFile(filepath.Join(path, "cgroup.procs"))
+		if err != nil {
+			if path != dir && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		for _, f := range strings.Fields(string(b)) {
+			if n, err := strconv.Atoi(f); err == nil {
+				pids = append(pids, n)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return pids, nil
+}
+
+// threadedCgroup reports a cgroup v2 directory whose cgroup.type is
+// "threaded". A domain, a threaded domain, or a type not read is not.
+func threadedCgroup(path string) bool {
+	b, err := os.ReadFile(filepath.Join(path, "cgroup.type"))
+	return err == nil && strings.TrimSpace(string(b)) == "threaded"
 }
 
 // deletedFiles adds the deleted regular files process pid holds open or
@@ -688,7 +1092,7 @@ func (a *Agent) capturePreflight(ctx context.Context, ranks, companions []*corev
 			if err != nil {
 				log.WithError(err).WithField("pod", m.pod.Name).Warn("capture preflight: cannot run the host checks of a member")
 				fs = append(fs, PreflightFinding{Pod: m.pod.Name, Container: m.container, Severity: preflightWarn, Check: "host",
-					Detail: "host checks did not run: " + err.Error()})
+					Detail: "host checks did not run: " + err.Error(), agentUnreachable: agentUnreachable(err)})
 				// The disk check is one of them, and does not fail open
 				// (capture_disk.go).
 				if a.config.CaptureDiskKeepPercent > 0 {

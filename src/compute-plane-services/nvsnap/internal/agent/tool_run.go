@@ -103,7 +103,7 @@ func errorHasToolCode(err error, code report.Code) bool {
 // toolFailed is the toolError of a run of tool's step that failed with
 // err, its output in c: the output goes to the tool log of ctx's record.
 func toolFailed(ctx context.Context, tool, step string, err error, c *toollog.Capture) *toolError {
-	codes := captureCodes(c)
+	codes := captureCodes(c, tool == gpushareToolName && step == "suspend")
 	code := runCode(err)
 	if len(codes) > 0 {
 		code = codes[0]
@@ -289,7 +289,7 @@ func logFailure(ctx context.Context, err error, tool, step string, r io.Reader) 
 	if c.Len() == 0 {
 		return err
 	}
-	codes := captureCodes(c)
+	codes := captureCodes(c, false)
 	ref := toollog.Write(ctx, step+".log", c)
 	te.codes = append(codes, te.codes...)
 	if len(codes) > 0 {

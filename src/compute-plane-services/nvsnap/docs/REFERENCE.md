@@ -28,6 +28,7 @@ where the files column says.
 | Key | Constant | Description |
 |---|---|---|
 | `nvsnap.io/admitted-config` | `AdmittedConfigAnnotation` (internal/webhook/admitted_config.go) | Is the configuration identity (cacheURI) of a pod as admission received it, before the webhook's own patches. |
+| `nvsnap.io/attempt-record` | `attemptRecordLabel` (internal/agent/restore_claim.go) | Marks an attempt record: the attempt entry and lease of a restore whose instance has no group record it may act under. |
 | `nvsnap.io/cache` | `CacheLabel` (internal/modelvolume/modelvolume.go) | Is the identity key of a compile-cache volume (KindCache). |
 | `nvsnap.io/cache-capture` | `CacheCaptureLabel` (internal/webhook/cache_volume.go)<br>`cacheCaptureLabel` (internal/agent/modelvolume_controller.go) | Opts the pod into capture. |
 | `nvsnap.io/cache-delta-fingerprint` | `DeltaFingerprintAnnotation` (internal/modelvolume/modelvolume.go) | Records the delta that produced a generation; the same delta proposed again means the engine rewrites those files every start, and the set is marked stable instead. |
@@ -64,6 +65,7 @@ where the files column says.
 | `nvsnap.io/criu-group-ordinal` | `CRIUGroupOrdinalAnnotation` (internal/webhook/criu_group.go)<br>`OrdinalAnnotation` (internal/fnstatus/fnstatus.go) |  |
 | `nvsnap.io/criu-group-size` | `CRIUGroupSizeAnnotation` (internal/webhook/criu_group.go) |  |
 | `nvsnap.io/criu-restore` | `CRIURestoreAnnotation` (internal/webhook/criu_restore.go)<br>`RestoreAnnotation` (internal/fnstatus/fnstatus.go)<br>`criuRestoreAnnotation` (internal/rootfsonly/watcher.go) | Marks a CRIU restore placeholder (webhook.CRIURestoreAnnotation; that package imports this one). |
+| `nvsnap.io/criu-restore-claim` | `restoreClaimAnnotation` (internal/agent/restore_claim.go) | Is a group restore attempt's claim on a pod it chose ("claimed") or restores into ("restoring"), with its token. |
 | `nvsnap.io/criu-restore-container` | `CRIURestoreContainerAnnotation` (internal/webhook/criu_restore.go) |  |
 | `nvsnap.io/criu-restored` | `CRIURestoredAnnotation` (internal/webhook/criu_group.go)<br>`RestoredAnnotation` (internal/fnstatus/fnstatus.go) | Marks a placeholder the agent restored into, so an agent that restarts does not restore into it again. |
 | `nvsnap.io/criu-teardown-exited` | `TeardownExitedAnnotation` (internal/fnstatus/fnstatus.go)<br>`TeardownExitedAnnotation` (internal/webhook/criu_restore.go) | Marks a terminating restored rank whose workload has exited, for the other ranks' agents. |
@@ -72,6 +74,7 @@ where the files column says.
 | `nvsnap.io/desc` | `annDesc` (internal/server/manifests.go) |  |
 | `nvsnap.io/driver-major` | `DriverMajorAnnotation` (internal/agent/driver_gate.go) | Is the NVIDIA driver major of the agent's node, on the agent's own pod. |
 | `nvsnap.io/election-id` | `ElectionIDAnnotation` (internal/election/election.go) | On the leader pod is the id the webhook minted at admission and used as the Lease holder. |
+| `nvsnap.io/exclude` | `ExcludeLabel` (internal/nscapture/config.go) | Is the label a pod opts out of namespace capture with. |
 | `nvsnap.io/fallback-capture` | `FallbackCaptureAnnotation` (internal/webhook/criu_fallback.go) | Names the cachedir capture a fallback pod is seeded from; the agent on its node fetches it. |
 | `nvsnap.io/fallback-reason` | `FallbackReasonAnnotation` (internal/webhook/criu_fallback.go) | Is the group record state that made the pod fall back; the agent captures the cachedir of a pod that carries it. |
 | `nvsnap.io/feeds` | `feedsAnnotation` (internal/agent/model_cache_flight.go) | FeedsAnnotation, on the Lease, maps each streaming pod's identity to the identity it streams from, so no source feeds more than maxFeeds. |
@@ -84,8 +87,9 @@ where the files column says.
 | `nvsnap.io/gpushare-ibv` | `GPUShareIBVAnnotation` (internal/webhook/gpushare.go) | ("false") opts a pod out of NVSNAP_IBV_LIB set to libnvsnap_ibv.so, which every GPU container that gets the gpushare library (nvsnap.io/gpushare, gpusharePatches) and does not set NCCL_IBVERBS_LIB in its env otherwise gets, with no… |
 | `nvsnap.io/hash` | `HashAnnotation` (internal/election/election.go)<br>`HashLabel` (internal/election/election.go) | Carries the full cache hash the webhook composed at admission. |
 | `nvsnap.io/hash-short` | `labelHashShort` (internal/checkpointstore/promoter_shared.go) |  |
+| `nvsnap.io/held-for-rule` | `HeldForRuleAnnotation` (internal/nscapture/hold.go) | Is the RecordRule a pod was held for, set by admission with the hold (the capture readiness gate, the worker hold) when it holds the pod because its record is due its rule recapture (Record.HeldForRule), and never otherwise: a refusal… |
+| `nvsnap.io/hold-invocations` | `HoldAnnotation` (internal/nscapture/hold.go) | Is the hold deadline, RFC3339 UTC, on every pod with a worker container of a namespace that may still be captured. |
 | `nvsnap.io/inject` | `InjectLabel` (internal/webhook/mutate.go) | On a pod (or, via the registration's namespaceSelector, on its namespace) set to InjectDisabled opts the pod out of every nvsnap mutation. |
-| `nvsnap.io/keep-inits` | `KeepInitsAnnotation` (internal/webhook/unused_volumes.go) | Keeps every init a group placeholder would skip for unused volumes, when set to any value on a workload's pods: for a workload that reads its setup's output again after it starts. |
 | `nvsnap.io/kind` | `CMLabelKind` (internal/checkpointstore/cmregistry.go)<br>`LeaseKindLabel` (internal/election/election.go) | Marks ConfigMaps managed by nvsnap so list/cleanup queries can filter them. |
 | `nvsnap.io/last-used` | `LastUsedAnnotation` (internal/modelvolume/modelvolume.go) | On a primary PV is the RFC 3339 time a pod last admitted against it (or it completed). |
 | `nvsnap.io/leader-id` | `LeaderIDAnnotation` (internal/election/election.go) |  |
@@ -111,6 +115,10 @@ where the files column says.
 | `nvsnap.io/mount-holder` | inline: internal/checkpointstore/mount_holder.go |  |
 | `nvsnap.io/namespace` | `LabelNamespace` (internal/fnstatus/fnstatus.go)<br>`labelNamespace` (internal/checkpointstore/promoter_shared.go) |  |
 | `nvsnap.io/nixl-pause` | `NIXLPauseAnnotation` (internal/webhook/gpushare.go) | Opts a gpushare pod in to nixl-pause when it is "true" and webhook.nixlPause.enabled is on (default off; alone, the annotation does nothing). |
+| `nvsnap.io/ns-fingerprint` | `FingerprintAnnotation` (internal/nscapture/slot.go) | Stamps a member with the fingerprint of its spec as it was submitted, before any admission patch: the capture reads the stamp, since the running pod's spec carries the webhook's patches. |
+| `nvsnap.io/ns-session` | `SessionAnnotation` (internal/nscapture/session.go) | Names the namespace capture record a placeholder was admitted to restore from, through its namespace's restore session. |
+| `nvsnap.io/ns-session-id` | `SessionIDAnnotation` (internal/nscapture/session.go) | Is the session, by SessionID, a placeholder was admitted under: what a restore that failed after it ran ends is that session's pods, never those of a session opened since for a newer capture of the same record. |
+| `nvsnap.io/ns-slot` | `SlotAnnotation` (internal/nscapture/session.go) | Is the slot, by index in the record, a placeholder holds in its namespace's restore session. |
 | `nvsnap.io/path` | `annPath` (internal/server/manifests.go) |  |
 | `nvsnap.io/per-capture` | inline: internal/checkpointstore/percapture_pvc.go, internal/checkpointstore/promoter_shared.go, internal/checkpointstore/promoter_snapshot.go |  |
 | `nvsnap.io/port` | `annPort` (internal/server/manifests.go) |  |
@@ -126,14 +134,12 @@ where the files column says.
 | `nvsnap.io/restored` | inline: internal/webhook/criu_restore.go |  |
 | `nvsnap.io/role` | `RoleAnnotation` (internal/election/election.go)<br>`ViewRoleLabel` (internal/modelvolume/modelvolume.go) | Records the admission decision: leader, follower or restore. |
 | `nvsnap.io/short-hash` | `CMLabelShortHash` (internal/checkpointstore/cmregistry.go) | Is the 32-char short hash (128 bits), suitable for label selectors. |
-| `nvsnap.io/skipped-inits` | `SkippedInitsAnnotation` (internal/webhook/unused_volumes.go) | Names, on a group placeholder, the init containers it skips because they fill only volumes no restored process uses. |
 | `nvsnap.io/source-engine` | `LabelSourceEngine` (internal/checkpointstore/cmregistry.go) | Is the engine type ("vllm", "sglang", "trtllm", "nim"). |
 | `nvsnap.io/source-image-base` | `LabelSourceImageBase` (internal/checkpointstore/cmregistry.go) | Is the base image name (no registry, no tag, DNS-label-sanitized). |
 | `nvsnap.io/source-namespace` | `LabelSourceNamespace` (internal/checkpointstore/cmregistry.go) | Identifies the originating pod's namespace. |
 | `nvsnap.io/source-pv` | `SourcePVLabel` (internal/modelvolume/modelvolume.go)<br>`labelSourcePV` (internal/checkpointstore/promoter_shared.go) | On a read-only view names the primary it was minted from (modelvolume.SourcePVLabel), so liveness and retirement work per generation and a checkpoint delete hands back exactly that primary. |
 | `nvsnap.io/target-node` | `TargetNodeAnnotation` (internal/webhook/mutate.go) | Overrides the auto-pin to manifest.CapturedOnNodes. |
 | `nvsnap.io/tenant` | `LabelTenant` (internal/fnstatus/fnstatus.go) |  |
-| `nvsnap.io/unused-volumes` | `unusedVolumesMeta` (internal/webhook/unused_volumes.go) | Carries a group record's UnusedVolumes to the placeholder patches, comma-separated. |
 | `nvsnap.io/v1alpha1` | inline: internal/server/server.go |  |
 | `nvsnap.io/volume-bytes` | `BytesAnnotation` (internal/modelvolume/modelvolume.go) | On a primary PV is the byte count of the tree it holds, measured at completion. |
 | `nvsnap.io/volume-handle-transform` | `annVolumeHandleTransform` (internal/checkpointstore/promoter_shared.go) | On a view names the volumeHandleTransforms entry that minted its handle from the primary's. |
@@ -245,6 +251,8 @@ API is specified in [openapi.yaml](../internal/server/openapi.yaml).
 | `/v1/gpushare/group-restore` | POST | `groupRestoreHandler` |
 | `/v1/restore` | POST | `restoreHandler` |
 | `/v1/pods/{namespace}/{pod}/peers` | GET | `peersHandler`: Instance companions (criu_companion.go): a rank's connections, and the continue of a companion restored stopped. |
+| `/v1/pods/{namespace}/{pod}/inbound` | GET | `inboundHandler`: A namespace capture's edge check (ns_capture.go). |
+| `/v1/pods/{namespace}/{pod}/worker-state` | GET | `workerStateHandler` |
 | `/v1/capture-preflight/pod/{namespace}/{pod}` | GET | `podPreflightHandler`: Capture preflight (capture_preflight.go): an instance's report, and the host checks of a pod on this node. |
 | `/v1/capture-preflight/{namespace}/{pod}` | GET | `instancePreflightHandler` |
 | `/v1/bundles/{id}` | GET | `bundleHandler`: A node bundle version, for a peer whose restore placeholder needs it (bundle_versions.go). |
@@ -257,6 +265,7 @@ API is specified in [openapi.yaml](../internal/server/openapi.yaml).
 | `/v1/checkpoints/{id}` | DELETE | `deleteCheckpointHandler` |
 | `/v1/checkpoints/{id}/files` | GET | `listCheckpointFilesHandler` |
 | `/v1/checkpoints/{id}/file` | GET | `readCheckpointFileHandler` |
+| `/v1/checkpoints/{id}/restore-clock` | GET | `restoreClockInputHandler`: A group restore's driver reads each GPU rank's clock budget input here (groupClockBudget). |
 | `/v1/checkpoints/{id}/manifest` | GET | `checkpointManifestHandler`: Phase 5d.1: peer-fanout manifest endpoint. |
 | `/v1/checkpoints/{id}/ensure-local` | POST | `ensureLocalHandler`: Phase 5d.1: cascading fetch entrypoint. |
 | `/v1/rails/pod-serve/{id}` | POST | `railsPodServeHandler`: Rails over pods' own NICs: serve a checkpoint from a pod of its tenant scope on this node, for a fetch on another (rails_netns.go). |

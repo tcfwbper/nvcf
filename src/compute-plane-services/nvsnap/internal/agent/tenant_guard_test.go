@@ -40,7 +40,7 @@ var (
 		"identity_etcd_client.go:KeepAlive": true, "identity_etcd_client.go:Revoke": true,
 		"modelvolume_controller.go:handleJob": true, "modelvolume_controller.go:failJob": true,
 		"modelvolume_controller.go:jobPodLastWords": true, "modelvolume_controller.go:recordJobBytes": true,
-		"node_model_cache.go:handlePod": true, "node_model_cache.go:countInit": true,
+		"node_model_cache.go:handlePod":   true,
 		"rails_fetch.go:podUnschedulable": true, "rails_fetch.go:terminationSummary": true,
 	}
 	// derivedMakers are the only makers of the derived types of

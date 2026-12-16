@@ -18,6 +18,8 @@ package agent
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -58,10 +61,22 @@ func (c *criuAutoRestorer) considerVerify(ctx context.Context, pod *corev1.Pod, 
 		return
 	}
 	verifying := cm.Data["state"] == criuGroupStateVerifying
-	if !verifying && (cm.Data["state"] != criuGroupStateComplete || cm.Data[groupRestoreFailuresKey] == "") {
+	// A namespace restore (v2) of a verified capture is watched for its
+	// window too: its namespace must not sit NotReady behind a hung
+	// restore.
+	nsRestore := strings.HasPrefix(key, nscapture.RecordKeyPrefix)
+	if !verifying && (cm.Data["state"] != criuGroupStateComplete || (cm.Data[groupRestoreFailuresKey] == "" && !nsRestore)) {
 		return
 	}
-	uids := restoredPodUIDs(cm.Data[groupRestoredPodsKey])
+	// The record names its last restore's pods; a namespace restore of a
+	// verified capture is held to its deadline by its own pods (its watch
+	// entry, ref.instance): a later restore of the capture into another
+	// namespace does not release it.
+	last := restoredPodUIDs(cm.Data[groupRestoredPodsKey])
+	uids := last
+	if nsRestore && !verifying {
+		uids = restoredPodUIDs(ref.instance)
+	}
 	if len(uids) == 0 || uids[0] != pod.UID {
 		return
 	}
@@ -71,8 +86,14 @@ func (c *criuAutoRestorer) considerVerify(ctx context.Context, pod *corev1.Pod, 
 		return
 	}
 	served, why := restoreServed(pods.Items, uids, time.Now())
+	if served && nsRestore && !c.sessionCompleted(ctx, key, pod) {
+		// Its pods are Ready, but their session's completion has not
+		// landed: not a served restore (it may yet expire cold and its
+		// pods be deleted). Its deadline still holds it.
+		served = false
+	}
 	switch {
-	case served && !verifying:
+	case served && !verifying && cm.Data[groupRestoreFailuresKey] != "" && slices.Equal(uids, last):
 		pinned := cm.Data[groupRestoredPodsKey]
 		if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 			if d["state"] != criuGroupStateComplete || d[groupRestoredPodsKey] != pinned || d[groupRestoreFailuresKey] == "" {
@@ -86,6 +107,11 @@ func (c *criuAutoRestorer) considerVerify(ctx context.Context, pod *corev1.Pod, 
 			return
 		}
 		log.Info("CRIU restore: the restored pods served; the capture's earlier failed restores are cleared")
+	case !verifying && nsRestore && !why.IsZero():
+		// A namespace restore of a verified capture that never served:
+		// its session ends cold; the capture keeps its failure budget
+		// (endNamespaceRestore).
+		c.failRestored(ctx, pod, ref, fmt.Errorf("the restored engine never served: %s", why))
 	case !verifying:
 		// A verified capture is not failed for a slow restore: the
 		// restored-pod watch fails an engine that dies.
@@ -108,6 +134,21 @@ func (c *criuAutoRestorer) considerVerify(ctx context.Context, pod *corev1.Pod, 
 		c.observeVerify(ctx, key, pod, cm.Data, false, why, log)
 		c.failRestored(ctx, pod, ref, report.New(codeNeverServed, report.Msg("the restored engine never served:"), why))
 	}
+}
+
+// sessionCompleted reports whether pod's own namespace restore session,
+// of record key, is completed (restored and its completion landed): only
+// then are the pods of a namespace restore served. Read once; a session
+// completed is never ended cold (Sessions.EndRestored refuses it). A
+// failed read is not completed: the next event reads it again.
+func (c *criuAutoRestorer) sessionCompleted(ctx context.Context, key string, pod *corev1.Pod) bool {
+	n := c.a.namespaceCapture()
+	if n == nil {
+		return false
+	}
+	sess, err := n.sessions.Get(ctx, pod.Namespace)
+	return err == nil && sess != nil && sess.Record == key && sess.State == nscapture.SessionRestored &&
+		!sess.CompletedAt.IsZero() && nscapture.OfSession(pod, key, nscapture.SessionID(sess))
 }
 
 // restoreServed reports whether every pod of uids among pods has been

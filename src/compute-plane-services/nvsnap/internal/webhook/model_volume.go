@@ -746,6 +746,9 @@ func tokenEnv(main *corev1.Container) []corev1.EnvVar {
 // the fallback's capture and seed in place of the compile-cache set.
 func (m *Mutator) modelCacheEnvPatches(ctx context.Context, pod *corev1.Pod, main *corev1.Container, land modelid.Landing, uri string) []PatchOp {
 	fb, fallback := criuFallbackOf(ctx)
+	// A cold namespace pod's cachedir is the partCacheDir's alone
+	// (nscold.go): a model volume pod keeps the CRIU env, and starts cold.
+	fallback = fallback && fb.Reason != FallbackNSCold
 	if m.CRIUCapture && !fallback {
 		return m.criuModelEnvPatches(main, land)
 	}

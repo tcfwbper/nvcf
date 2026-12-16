@@ -116,9 +116,9 @@ func TestSharedNamespaceLeavesOthers(t *testing.T) {
 
 // What names the instance: a DeepSeek-style prefill pod, as admitted, names
 // none (DYN_NAMESPACE shared, the other two exempt); as created it names
-// DYN_NAMESPACE; a pod of a multi-pod Grove gang still names
-// GROVE_HEADLESS_SERVICE (the leader it joins); an etcd component is judged
-// as before.
+// DYN_NAMESPACE; a pod of a multi-pod Grove gang names none either (the
+// group restore points the captured names at the new pods); an etcd
+// component is judged as before.
 func TestNamesOwnInstanceKubeDiscovery(t *testing.T) {
 	ctx := context.Background()
 	m := sharedMutator()
@@ -130,8 +130,22 @@ func TestNamesOwnInstanceKubeDiscovery(t *testing.T) {
 		t.Errorf("as admitted: %q, want none", got)
 	}
 	gang := deepseekPod("decode-0", "4", corev1.EnvVar{Name: "GROVE_PCSG_TEMPLATE_NUM_PODS", Value: "4"})
-	if got := NamesOwnInstance(m.asAdmitted(ctx, gang)); got != "GROVE_HEADLESS_SERVICE" {
-		t.Errorf("pod of a 4-pod gang: %q, want GROVE_HEADLESS_SERVICE", got)
+	if got := NamesOwnInstance(m.asAdmitted(ctx, gang)); got != "" {
+		t.Errorf("pod of a 4-pod gang: %q, want none", got)
+	}
+	// A host-network gang's captured /etc/hosts is the node's: no names are
+	// captured, none follow the new pods, and the leader's name would still
+	// name the captured instance. The guard stays.
+	hostNetGang := deepseekPod("decode-0", "4", corev1.EnvVar{Name: "GROVE_PCSG_TEMPLATE_NUM_PODS", Value: "4"})
+	hostNetGang.Spec.HostNetwork = true
+	if got := NamesOwnInstance(m.asAdmitted(ctx, hostNetGang)); got != "GROVE_HEADLESS_SERVICE" {
+		t.Errorf("pod of a 4-pod host-network gang: %q, want GROVE_HEADLESS_SERVICE", got)
+	}
+	// A host-network pod alone joins no leader by name: still exempt.
+	hostNetOne := deepseekPod("prefill-1", "2")
+	hostNetOne.Spec.HostNetwork = true
+	if got := NamesOwnInstance(m.asAdmitted(ctx, hostNetOne)); got != "" {
+		t.Errorf("host-network pod alone: %q, want none", got)
 	}
 	etcd := deepseekPod("w", "1")
 	etcd.Spec.Containers[0].Env[0].Value = "etcd"
@@ -161,6 +175,44 @@ func TestSharedNamespaceOnGroupRestorePlaceholder(t *testing.T) {
 	}
 	if v := mainEnv(got, "DYN_NAMESPACE"); v != "nvcf-nvsnap-dsv41-flash" {
 		t.Fatalf("placeholder DYN_NAMESPACE %q, want the shared nvcf-nvsnap-dsv41-flash", v)
+	}
+}
+
+// Through Mutate: a rank of a 4-pod Grove gang that registers through
+// Kubernetes is admitted as its group restore's placeholder on the pod
+// network (its captured names follow the new pods), and starts cold on the
+// host network (its /etc/hosts is the node's: no names are captured, and
+// the leader's name would keep naming the captured instance).
+func TestMutateKubeDiscoveryGangHostNetworkStartsCold(t *testing.T) {
+	g := CRIUGroup{Checkpoints: []string{"r0__1", "r1__1", "r2__1", "r3__1"}, Nodes: []string{"n0", "n1", "n2", "n3"}, GPUShare: true}
+	for _, tc := range []struct {
+		name        string
+		hostNetwork bool
+		restore     bool
+	}{
+		{"pod network", false, true},
+		{"host network", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _ := groupMutator(t, g, "")
+			m.DynamoNamespace = "nvcf-nvsnap"
+			m.Kube = fake.NewSimpleClientset()
+			pod := deepseekPod("decode-0", "1", corev1.EnvVar{Name: groveScalingGroupSizeEnv, Value: "4"})
+			pod.Labels = map[string]string{GroveScalingGroupLabel: "dsv41-flash-0-decode", GroveScalingGroupPodLabel: "0"}
+			pod.Spec.HostNetwork = tc.hostNetwork
+			pod.Spec.Containers[0].Image, pod.Spec.Containers[0].Command = "vllm", []string{"python3", "-m", "dynamo.vllm"}
+			patches, err := m.Mutate(context.Background(), pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := applyPatches(t, pod, patches).Annotations[CRIURestoreAnnotation]
+			if (got != "") != tc.restore {
+				t.Fatalf("restore annotation %q, want restore %v", got, tc.restore)
+			}
+			if tc.restore && got != "r0__1" {
+				t.Errorf("rank 0 restores %q, want r0__1", got)
+			}
+		})
 	}
 }
 

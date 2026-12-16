@@ -197,9 +197,9 @@ func checkpointShape(md *CheckpointMetadata) (gpu string, members int, size int6
 	return md.CatalogInfo.GPUType, members, md.CheckpointSize
 }
 
-// learnedGroupSpan is the span a group restore hands its GPU ranks when a
-// rank has none of its own (groupSpanUnknown): the learned span of the
-// largest rank's checkpoint, else groupSpanUnknown, for the estimate.
+// learnedGroupSpan is the learned span a group restore budgets its ranks
+// without a span of their own with (groupClockBudget): that of the largest
+// rank's checkpoint, else noLearnedSpan, for their estimates.
 func (a *Agent) learnedGroupSpan(ctx context.Context, rankMeta []*CheckpointMetadata, log *logrus.Entry) int64 {
 	var gpu string
 	var members int
@@ -207,18 +207,18 @@ func (a *Agent) learnedGroupSpan(ctx context.Context, rankMeta []*CheckpointMeta
 	for _, md := range rankMeta {
 		g, m, b := checkpointShape(md)
 		if g == "" || b <= 0 {
-			return groupSpanUnknown
+			return noLearnedSpan
 		}
 		if gpu != "" && (g != gpu || m != members) {
-			return groupSpanUnknown
+			return noLearnedSpan
 		}
 		gpu, members, bytes = g, m, max(bytes, b)
 	}
 	ms, ok := a.learnedRestoreSpan(ctx, gpu, members, bytes)
 	if !ok {
-		return groupSpanUnknown
+		return noLearnedSpan
 	}
 	log.WithFields(logrus.Fields{"gpu": gpu, "members": members, "bytes": bytes, "learnedSpanMs": ms}).
-		Info("group restore: a rank has no restore of its checkpoint on its node; the ranks budget their clocks with the cluster's learned span")
+		Info("group restore: a rank has no restore of its checkpoint on its node; it budgets with the cluster's learned span, bounded by its estimate")
 	return ms
 }

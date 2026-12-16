@@ -91,8 +91,16 @@ func cachedirGeneration(dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(b)
-	gen := hex.EncodeToString(sum[:])
+	// Namespace cold captures carry a 128-bit manifest digest in the
+	// immutable id. Use that width on the wire and in the ready marker,
+	// always computed from the bytes (a directory can be misnamed).
+	var gen string
+	if _, _, _, cold := webhook.ParseNSColdCaptureID(filepath.Base(dir)); cold {
+		gen = nsColdGen(b)
+	} else {
+		sum := sha256.Sum256(b)
+		gen = hex.EncodeToString(sum[:])
+	}
 	// Kept only if what was read is the file the identity is of.
 	if after, err := manifestIdentity(p); err == nil && after == before {
 		cachedirGenerations.Store(dir, cachedirGen{id: before, gen: gen})
@@ -241,6 +249,17 @@ func dropCachedirContent(dir string) {
 	_ = os.RemoveAll(filepath.Join(dir, webhook.FallbackCaptureTree))
 }
 
+// checkHeldCachedir checks a capture already in the directory. Cold
+// namespace captures bind file contents and access rights to the digest
+// in the id. They never go through the v1 manifest decoder.
+func checkHeldCachedir(dir string) error {
+	if _, _, gen, cold := webhook.ParseNSColdCaptureID(filepath.Base(dir)); cold {
+		return verifyNSColdCapture(dir, gen)
+	}
+	_, err := validCachedirCapture(dir)
+	return err
+}
+
 // publishHeldCachedir publishes capture id from what this node holds, if
 // it holds it whole; done reports that it does. A ready marker of a
 // capture that is not whole is withdrawn, and nothing else is changed:
@@ -270,7 +289,7 @@ func (a *Agent) publishHeldCachedir(id, want string, recorded func() (string, er
 		}
 	}()
 	defer lockCachedirDir(id)()
-	if _, err := validCachedirCapture(dir); err != nil {
+	if err := checkHeldCachedir(dir); err != nil {
 		if _, serr := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); serr == nil {
 			a.log.WithError(err).WithField("capture", id).Warn("cachedir: withdrawing the ready marker of a capture this node holds that is not whole; fetching it again")
 		}
@@ -313,8 +332,13 @@ func (a *Agent) withdrawCachedirMarkerOf(id, gen string) error {
 var errNoRecordedGeneration = errors.New("the rank record names no complete generation of the capture")
 
 // recordedCachedirGeneration is the generation of capture id its rank
-// record names complete: the only one a fetch of it may bring.
+// record names complete: the only one a fetch of it may bring. For a
+// namespace cold capture, admission has already pinned the generation in
+// the id. A later recapture of that rank has a different name.
 func (a *Agent) recordedCachedirGeneration(ctx context.Context, id string) (string, error) {
+	if _, _, gen, cold := webhook.ParseNSColdCaptureID(id); cold {
+		return gen, nil
+	}
 	if a.recordedGen != nil {
 		return a.recordedGen(ctx, id)
 	}
@@ -376,6 +400,15 @@ func (a *Agent) ensureCachedirLocal(ctx context.Context, id string) error {
 		return fmt.Errorf("capture %s is not fetched: %w", id, err)
 	}
 	ctx = context.WithValue(ctx, cachedirGenKey{}, want)
+	if key, ordinal, gen, cold := webhook.ParseNSColdCaptureID(id); cold {
+		defer lockNSColdRank(key, ordinal)()
+		if a.railsFetchStillRunning(ctx, id) {
+			return fmt.Errorf("capture %s: %w", id, errRailsFetchRunning)
+		}
+		// A peer may serve the right manifest and wrong bytes of the
+		// same size. Check its staged copy before choosing that peer.
+		ctx = withFetchCheck(ctx, func(dir string) error { return verifyNSColdCapture(dir, gen) })
+	}
 	// One fetch of a capture at a time: the next finds it here.
 	defer lockLocalFetch(id)()
 	recorded := func() (string, error) { return a.recordedCachedirGeneration(ctx, id) }
@@ -451,7 +484,7 @@ func (a *Agent) installStagedCachedir(id, staged, want string, recorded func() (
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	// The directory already holds, whole, what the record names (a writer
 	// or another fetch came first): kept, and the download dropped.
-	if _, err := validCachedirCapture(dir); err == nil {
+	if err := checkHeldCachedir(dir); err == nil {
 		if gen, gerr := cachedirGeneration(dir); gerr == nil && gen == now {
 			return a.publishCachedirLocked(id, now)
 		}

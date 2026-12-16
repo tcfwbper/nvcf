@@ -1,0 +1,14 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "fsaccess",
+    srcs = ["fsaccess.go"],
+    importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/fsaccess",
+    visibility = ["//src/compute-plane-services/nvsnap:__subpackages__"],
+)
+
+go_test(
+    name = "fsaccess_test",
+    srcs = ["fsaccess_test.go"],
+    embed = [":fsaccess"],
+)

@@ -41,7 +41,7 @@ func TestClaimIdentityOf_BoundToTheCaptureRead(t *testing.T) {
 			rec := etcdSlot(t, 0, 101, nil)
 			tc.mutate(rec.Data)
 			kc := fake.NewSimpleClientset(rec, p)
-			c := idAgent(kc, true).criuRestorer()
+			c := idAgent(t, kc, true).criuRestorer()
 			err := c.claimIdentityOf(ctx, "cfg", p, sameIdentityCapture(read, slots))
 			if got := identityDecision(err); got != tc.want {
 				t.Fatalf("claim: %v (%q), want %q", err, got, tc.want)

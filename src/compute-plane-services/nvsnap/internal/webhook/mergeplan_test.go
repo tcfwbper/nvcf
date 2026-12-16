@@ -156,3 +156,30 @@ func TestMergePatchPlan_MountsAreWholeMounts(t *testing.T) {
 		t.Errorf("mounts after merge = %q, want %q", got, want)
 	}
 }
+
+// Two parts of one plan stamping the same annotation with the same value
+// emit it once; a different value is reported and kept, for JSON Patch to
+// apply in order; a remove or replace of the key between two adds keeps
+// both.
+func TestMergePatchPlan_DuplicateMetadataAdd(t *testing.T) {
+	a := PatchOp{Op: "add", Path: "/metadata/annotations/nvsnap.io~1cache-uri", Value: "cache://a"}
+	b := PatchOp{Op: "add", Path: "/metadata/annotations/nvsnap.io~1cache-uri", Value: "cache://b"}
+	rm := PatchOp{Op: "remove", Path: a.Path}
+	if got := mergePatchPlan([]PatchOp{a, a}); len(got) != 1 {
+		t.Fatalf("same value twice: %v", got)
+	}
+	if got := mergePatchPlan([]PatchOp{a, rm, a}); len(got) != 3 {
+		t.Fatalf("an add after the key's removal dropped: %v", got)
+	}
+	saved := metaConflict
+	defer func() { metaConflict = saved }()
+	var reported string
+	metaConflict = func(path, first, second string) { reported = path + " " + first + " " + second }
+	if got := mergePatchPlan([]PatchOp{a, b}); len(got) != 2 || reported != a.Path+" cache://a cache://b" {
+		t.Fatalf("a different value: %v, reported %q", got, reported)
+	}
+	reported = ""
+	if got := mergePatchPlan([]PatchOp{a, rm, b}); len(got) != 3 || reported != "" {
+		t.Fatalf("a different value after the key's removal: %v, reported %q", got, reported)
+	}
+}

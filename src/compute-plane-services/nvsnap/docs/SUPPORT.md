@@ -41,6 +41,7 @@ caches are captured, and the engine starts again with them.
 | ModelExpress | Not tested; refused in the same pod as NIXL | |
 | NCCL over InfiniBand or RoCE | Not tested | nothing: the webhook points NCCL at `libnvsnap_ibv.so` by default (`nvsnap.io/gpushare-ibv: "false"` opts a pod out) |
 | Any configuration checkpoint/restore cannot serve (a failed capture or restore, an engine that does not start under gpushare, drivers too old) | Works: falls back to cachedir, with the limits below | nothing |
+| A GPU pod of a namespace-captured function that starts cold although its function version has a record (refused, blocked, no restore session) | Falls back to cachedir (`fallback-reason=ns-cold`): only the four compile-cache variables, at `/nvsnap-compile-cache`. Seeded only when the pod's identity is known from its spec (`runAsUser` stated on both sides, or the same spec with a digest-pinned image) and only with files that identity could read in the source pod; otherwise it compiles cold. The model downloads again. CPU members start as before | nothing |
 
 A StatefulSet of Dynamo workers with no multi-node flag is not one engine: each replica is its own instance.
 
@@ -76,6 +77,7 @@ What to search the agent log for. Each refusal leaves the workload running.
 | A pod held past the hold limit (about 66 min after it became warm) | `held past the hold limit` |
 | A member on a node with no nvsnap agent | `where no nvsnap agent runs`, `no nvsnap agent came after` |
 | MPTCP sockets a program opens itself; falls back to cachedir. Go's default MPTCP (Go 1.24+) is turned off at admission (`GODEBUG=multipathtcp=0`, `internal/webhook/mptcp.go`) | `holds MPTCP sockets` |
+| A process whose main thread exited while its other threads run (CRIU cannot dump it); falls back to cachedir | `the process's main thread exited; CRIU cannot dump it` |
 | A new pod whose command, arguments or environment differ from the checkpoint's | `process configuration differs from its checkpoint's` |
 | A Job's pod (runs to completion), unless annotated `nvsnap.io/gpushare: "true"` | not given the library, so not captured |
 
@@ -115,6 +117,7 @@ What to search the agent log for. Each refusal leaves the workload running.
 | `hostNetwork`, refused | none, and no test covers the check | `dumpPIDNamespace`, `internal/agent/pidns_capture.go` |
 | NCCL over RDMA | no run records NCCL's transport | `rdmaFindings`, `internal/agent/capture_preflight.go` |
 | Fallback to cachedir | conformance scenarios `mptcp1` and `libfail1` | `criuFallbackReason`, `internal/agent/criu_fallback.go`; [CRIU-CAPTURE-FALLBACK.md](design/CRIU-CAPTURE-FALLBACK.md) |
+| Cold namespace pods on cachedir | unit tests only; not yet run on a cluster. Not covered by CI: a seed run as root into a target of another uid (the unit tests seed as the test's own user) | `nsColdFallback`, `internal/webhook/nscold.go`; `captureNSColdRank`, `internal/agent/nscold_cachedir.go`; `strictSeed`, `cmd/nvsnap-helper/seed_strict.go` |
 | cachedir on H100 | [HELM-CHART-CACHE-2026-09.md](results/HELM-CHART-CACHE-2026-09.md) | `cacheDirCapturePatchesFor`, `internal/webhook/cachedir.go` |
 | Drivers | group records with `driver: "610"` in [KIMI-K3-GB300-2026-11.md](results/KIMI-K3-GB300-2026-11.md) | `clusterDriver.Gate`, `internal/agent/driver_gate.go` |
 | Node model cache | [KIMI-K3-GB300-2026-11.md](results/KIMI-K3-GB300-2026-11.md) section 1 | [node-model-cache.md](design/node-model-cache.md) |

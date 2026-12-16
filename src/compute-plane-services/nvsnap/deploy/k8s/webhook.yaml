@@ -81,6 +81,6 @@ webhooks:
         scope: Namespaced
     # Fail OPEN — webhook is an optimization, never a gate.
     failurePolicy: Ignore
-    sideEffects: None
+    sideEffects: NoneOnDryRun
     admissionReviewVersions: ["v1"]
     timeoutSeconds: 5

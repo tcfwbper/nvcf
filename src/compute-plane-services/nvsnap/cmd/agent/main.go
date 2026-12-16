@@ -35,6 +35,7 @@ import (
 	"k8s.io/client-go/rest"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/agent"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 )
 
@@ -330,6 +331,19 @@ func main() {
 	flag.IntVar(&config.Rails.KeepFreePercent, "rails-keep-free-percent", 0,
 		"Share of the checkpoint filesystem a rails copy must leave free (0: 10).")
 
+	// Namespace capture v2 (docs/design/NAMESPACE-CAPTURE-V2.md).
+	flag.StringVar(&config.NamespaceCapture.EdgeServiceSelector, "namespace-capture-edge-service-selector", "",
+		"Override: label selector of the Services that front a captured namespace; the pods they select are its edge, held out of service until captured. Empty: the Service the NVCF worker health-checks (HELM_CHART_INFERENCE_SERVICE_NAME or INFERENCE_SERVICE_NAME), or the worker's own pod when it names none.")
+	flag.StringVar(&config.NamespaceCapture.ExcludeSelector, "namespace-capture-exclude-selector", "",
+		"Label selector of pods left out of a namespace capture, besides the nvsnap.io/exclude label and the platform's own pods.")
+	nsIndexLabels := flag.String("namespace-capture-index-labels", "",
+		"Comma-separated pod labels that carry a pod's index under its controller, first match wins. Empty: the built-in list.")
+	flag.DurationVar(&config.NamespaceCapture.WarmFor, "namespace-capture-warm-for", 0,
+		"How long every member must have been ready before its namespace is captured (0: 60s).")
+	flag.DurationVar(&config.NamespaceCapture.RestoreWait, "namespace-capture-restore-wait", 0,
+		"How long a restore waits, with no placeholder advancing, for every slot's pod before the namespace starts cold (0: 10m). The transient wait bounds the whole wait.")
+	flag.DurationVar(&config.NamespaceCapture.TransientWait, "namespace-capture-transient-wait", 0,
+		"How long a namespace held for its capture stays held after a refusal that clears on its own (an agent rollout, a member still coming up, a record being written), counted from when it could first be captured; past it the namespace is released and serves cold (0: 30m). Also the longest a restore waits for its placeholders.")
 	// Data on the image filesystem guard (internal/agent/data_fs_guard.go).
 	// The chart sets these through the environment, not flags, so that an
 	// older agent image, which has no such flags, ignores them instead of
@@ -345,6 +359,7 @@ func main() {
 		"Run even if nvsnap data is on the container runtime's image filesystem; env NVSNAP_ALLOW_DATA_ON_IMAGE_FS=true. For dev setups only: filling that filesystem puts the node in DiskPressure, which evicts the agent.")
 
 	flag.Parse()
+	config.NamespaceCapture.IndexLabelKeys = nscapture.SplitList(*nsIndexLabels)
 	for _, s := range strings.Split(*railsPullSecrets, ",") {
 		if s = strings.TrimSpace(s); s != "" {
 			config.Rails.PullSecrets = append(config.Rails.PullSecrets, s)

@@ -1235,16 +1235,17 @@ type leaseKeeper struct {
 	release, onAborted, onZombie, onHandoff func()
 	writeKeys                               func(context.Context) error
 
-	once    sync.Once
-	resumed chan struct{}
-	aborted chan struct{}
-	done    chan struct{}
-	outcome string
+	once          sync.Once
+	resumed       chan struct{}
+	aborted       chan error
+	keepOnRefusal func() bool
+	done          chan struct{}
+	outcome       string
 }
 
 func newLeaseKeeper(e identityEtcd, id, ttl int64, log *logrus.Entry) *leaseKeeper {
 	return &leaseKeeper{e: e, id: id, ttl: ttl, log: log, release: func() {},
-		resumed: make(chan struct{}), aborted: make(chan struct{}), done: make(chan struct{})}
+		resumed: make(chan struct{}), aborted: make(chan error, 1), done: make(chan struct{})}
 }
 
 // restored tells the keeper how the restore ended: resumed (err nil, or
@@ -1259,7 +1260,7 @@ func (k *leaseKeeper) restored(err error) {
 		if err == nil || errors.Is(err, errNotPlaceholder) {
 			close(k.resumed)
 		} else {
-			close(k.aborted)
+			k.aborted <- err
 		}
 	})
 }
@@ -1312,7 +1313,12 @@ func (k *leaseKeeper) run(ctx context.Context) {
 			k.log.Warn("identity restore: the agent stops; the lease is no longer kept alive by it")
 			end(identityKeeperAgentStopped, false, nil)
 			return
-		case <-k.aborted:
+		case cause := <-k.aborted:
+			if errors.Is(cause, errIdentityRefused) && k.keepOnRefusal != nil && k.keepOnRefusal() {
+				k.log.Warn("identity restore: cannot confirm the placeholder, retaining its existing lease")
+				end(identityRestoreAborted, false, nil)
+				return
+			}
 			k.log.Warn("identity restore: the restore failed; revoking the regranted lease")
 			end(identityRestoreAborted, true, k.onAborted)
 			return
@@ -1572,6 +1578,22 @@ func (c *criuAutoRestorer) identityBeforeRestore(ctx, keep context.Context, key 
 		}
 	}
 	k := c.identityKeeper(keep, key, id, e, closeFn, holder, newIP, log)
+	if granted {
+		// This attempt found the holder's existing live grant. A
+		// refused preflight says nothing about the running worker.
+		// Release on confirmed disappearance or actual restore failure.
+		k.keepOnRefusal = func() bool {
+			check, cancel := context.WithTimeout(keep, time.Duration(id.TTL)*time.Second)
+			defer cancel()
+			live, readErr := c.a.holderAlive(check, holderOf(holder))
+			if !live && readErr == nil {
+				// One transient NotFound must not revoke a serving
+				// worker's lease. Confirm absence in the same budget.
+				live, readErr = c.a.holderAlive(check, holderOf(holder))
+			}
+			return live || readErr != nil
+		}
+	}
 	// The keeper renews the lease from the grant on, while the grant is
 	// recorded.
 	go k.run(keep)

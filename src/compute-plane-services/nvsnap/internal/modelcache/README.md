@@ -25,6 +25,8 @@ layout.
 
 - `modelcache.go`: keys, generations, manifests, `Seed`.
 - `walk.go`: `Scan`, which describes a tree without reading file contents.
+- `complete.go`: the completeness rule (`Judge`, `Shareable`): only a tree with
+  every shard its safetensors index names is shared across pods.
 - `live.go`: `ScanLive` and helpers for a tree still being written.
 - `plan.go`: per-pod plan, heartbeat and end-marker files in a key directory.
 

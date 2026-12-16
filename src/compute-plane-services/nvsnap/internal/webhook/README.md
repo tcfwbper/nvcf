@@ -17,7 +17,7 @@ shared model volumes or node model cache steps.
   builds the `Mutator` and `Handler` and starts the HTTPS server
   (`NewServer`, `Run`).
 - [`internal/agent`](../agent/) also uses its annotation names and helpers
-  (for example `CRIURestoreAnnotation`, `PodBundleID`, `GroupUnusedVolumes`).
+  (for example `CRIURestoreAnnotation`, `PodBundleID`).
 - The API server calls it through the `MutatingWebhookConfiguration` in the
   chart's `webhook.yaml` (path `/mutate`).
 

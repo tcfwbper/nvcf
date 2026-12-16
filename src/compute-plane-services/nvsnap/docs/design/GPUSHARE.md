@@ -1012,7 +1012,16 @@ open, 0 mapped, outside NCCL's verbs library (objects linking libibverbs:
 verbs function: a process can load several copies of libibverbs (NIXL
 bundles its own), and each user must reach its own. DEVX (mlx5dv) channel
 files are counted in that message, but alone they refuse nothing (UCX's IB
-transport keeps one).
+transport keeps one). Namespace capture reads that refusal as a property
+of the workload (NAMESPACE-CAPTURE-V2.md, "Refusals at the quiesce").
+When NCCL opens or closes a device while `quiesce` scans the process's
+files, `quiesce` scans again, up to eight times (`RDMA_SCAN_TRIES`); a
+scan during which NCCL's list held still is read as usual. Only when NCCL's
+list changed during all eight does `quiesce` count every file, NCCL's too,
+and answer `err busy (NCCL RDMA files changed during the scan)` rather
+than the RDMA refusal. Namespace capture reads that reply as a failed
+capture, never a refusal, and the same bundle captures the configuration
+again while attempts remain (`scanChurn` on the record).
 
 Which RDMA files are NCCL's (the list `quiesce`, the `mx` and `nixl`
 pauses and the net-plugin check leave out) is advisory only, and comes

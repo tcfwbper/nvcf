@@ -285,6 +285,27 @@ spec:
             {{- with .Values.agent.tenantLabel }}
             - --tenant-label={{ . }}
             {{- end }}
+            {{- with .Values.agent.namespaceCapture }}
+            # namespace capture v2 tuning (values: agent.namespaceCapture)
+            {{- with .edgeServiceSelector }}
+            - {{ printf "--namespace-capture-edge-service-selector=%s" . | quote }}
+            {{- end }}
+            {{- with .excludeSelector }}
+            - {{ printf "--namespace-capture-exclude-selector=%s" . | quote }}
+            {{- end }}
+            {{- with .indexLabelKeys }}
+            - --namespace-capture-index-labels={{ join "," . }}
+            {{- end }}
+            {{- with .warmFor }}
+            - --namespace-capture-warm-for={{ . }}
+            {{- end }}
+            {{- with .restoreWait }}
+            - --namespace-capture-restore-wait={{ . }}
+            {{- end }}
+            {{- with .transientWait }}
+            - --namespace-capture-transient-wait={{ . }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.webhook.enabled }}
             # In-agent admission webhook. The Service in webhook.yaml
             # load-balances admission requests across agent pods.

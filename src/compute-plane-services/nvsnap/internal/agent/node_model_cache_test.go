@@ -33,6 +33,13 @@ const mcNS = "nvsnap-system"
 // by the caller.
 func cachePod(t *testing.T, name, node string, uid types.UID) *corev1.Pod {
 	t.Helper()
+	return cachePodWith(t, name, node, uid, nil)
+}
+
+// cachePodWith is cachePod with the pod's spec changed by mutate before
+// admission resolves its key.
+func cachePodWith(t *testing.T, name, node string, uid types.UID, mutate func(*corev1.Pod)) *corev1.Pod {
+	t.Helper()
 	gpu := corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")}}
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "sr-fn", Name: name, UID: uid, Labels: map[string]string{}},
@@ -53,6 +60,9 @@ func cachePod(t *testing.T, name, node string, uid types.UID) *corev1.Pod {
 			Volumes: []corev1.Volume{{Name: "ngc-models", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodPending},
+	}
+	if mutate != nil {
+		mutate(pod)
 	}
 	d, ok := webhook.ResolveModelCacheDownload(context.Background(), nil, pod, 0)
 	if !ok {
@@ -98,8 +108,29 @@ func newMCNode(t *testing.T, kube *fake.Clientset, node string, urls map[string]
 	r.HandleFunc("/v1/model-cache/{key}/{gen}/file", c.fileHandler).Methods("GET")
 	srv := httptest.NewServer(r)
 	t.Cleanup(srv.Close)
+	// Before the roots go (cleanups run last first): the cache's workers
+	// (fills, harvests) end, so none writes in a root being removed.
+	t.Cleanup(func() { waitModelCacheIdle(t, c) })
 	urls[node] = srv.URL
 	return &mcNode{c: c, kube: kube, srv: srv, router: r}
+}
+
+// waitModelCacheIdle waits until cache c runs no worker (every begin has
+// its end), within 10 s.
+func waitModelCacheIdle(t *testing.T, c *nodeModelCache) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		c.mu.Lock()
+		n := len(c.busy)
+		c.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("model cache workers still running on %d keys at the test's end", n)
+			return
+		}
+	}
 }
 
 // downloaded writes what the pod's init downloaded into its emptyDir.

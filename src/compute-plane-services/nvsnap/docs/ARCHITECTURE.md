@@ -107,6 +107,37 @@ value `agent.captureMethod`; the chart passes it to the agent as
   cachedir capture watcher and no election (`internal/webhook/model_volume.go`
   `criuModelEnvPatches`; `internal/agent/criu_auto_restore.go` `criuIsDefault`
   gates the rest). The model volume, when enabled, still shares the model.
+  The exception is a pod that falls back (`nvsnap.io/fallback-reason`): a
+  configuration CRIU gave up on (v1 reasons, `internal/webhook/cachedir.go`
+  `fallbackCacheDirPatches`), and a GPU pod that namespace capture admits
+  cold although its function version has a record (`ns-cold`,
+  `internal/webhook/nscold.go`, `internal/agent/nscold_cachedir.go`). An
+  `ns-cold` pod gets an emptyDir at `/nvsnap-compile-cache`, a path only
+  nvsnap uses, and only the four compile-cache variables
+  (`TORCHINDUCTOR_CACHE_DIR`, `TRITON_CACHE_DIR`, `VLLM_CACHE_ROOT`,
+  `CUDA_CACHE_PATH`) that its pod does not set itself. A pod with anything
+  mounted at, above or under that path, or a volume of that name, is
+  admitted plain. Whatever nvsnap cannot do safely leaves the pod cold:
+  - The agent captures a rank once its cachedir has been quiet, listing it
+    before and after the copy; a source that changed is not published. It
+    copies only what the engine's identity (read from `/proc`) could read,
+    under a 16 GiB cap per rank (a placeholder until measured), and names
+    the capture by its content (`cachedir-ns-<key>-<rank>-<gen>`, gen the
+    manifest's sha256): a name is one content forever.
+  - The seed runs only when the identity the new pod runs as is known from
+    its spec: both pods state `runAsUser`, or the specs are equal and the
+    image is pinned by digest. It places each compile-cache subtree whole or
+    not at all, every file checked against its sha256, and gives each file
+    only to an identity that could read it in the source pod: owned by the
+    target, group or other read only where everyone in that class could
+    read it, directories `0733`, never a special bit. A file an ACL kept
+    from the target is left out. The step always exits 0.
+  - A fetched copy must match its manifest; a source whose copy does not
+    is skipped, and the node advertises itself only once its copy verifies
+    (`internal/agent/cascade_fetch.go` `withFetchCheck`).
+  - The reaper releases a rank whose files its node lost or whose node is
+    gone, so the next pod captures it again, and removes captures no record
+    names.
 
 | Condition | What runs | Enforcing code |
 |---|---|---|
@@ -328,7 +359,7 @@ refuses unless every check passes:
 | Every member passes the preflight (spec and host checks) | `capture_preflight.go` `capturePreflight` |
 | No GPU pod names its own instance in a way a restore would break | `criu_group.go` `identityBlocksCapture` |
 
-The preflight's host checks read every member's processes on its node. Two kinds of state CRIU cannot dump block
+The preflight's host checks read every member's processes on its node. Three things CRIU cannot dump block
 the capture before anything is frozen, each finding naming the process:
 
 - RDMA devices open or mapped (`/dev/infiniband/uverbs*`, `rdma_cm`): CRIU cannot dump them
@@ -343,15 +374,21 @@ the capture before anything is frozen, each finding naming the process:
   `multipathtcp` itself (`internal/webhook/mptcp.go`); a program that opens MPTCP explicitly is still refused, and
   its instance falls back to the cachedir. Support is tracked in
   [#2926](https://github.com/dsx-ai-factory/nvcf/issues/2926) (`socketScan`).
+- A process whose main thread exited while its other threads run: CRIU refuses it ("Zombies with threads are not
+  supported"), so the capture refuses it first, before any other check reads the process (`mainThreadExited`). A
+  process in the middle of an ordinary exit looks the same for a moment, so this block skips that capture only (the
+  instance falls back to the cachedir) and is never recorded as a refusal: the next instance is preflighted again.
 
-A refused instance keeps running. A refusal is of a namespace, by its UID, and of the agent bundle that refused
-it: while the record holds that pair, later instances in that namespace fall back to the cachedir
-(`criuFallbackReason`): they restore a cachedir capture once one is complete, and start cold until then. A refusal
-froze nothing, so any other namespace of the configuration (a later deployment, or the same name recreated) is
-preflighted again. A refusal recorded there (`configurationRefusal`: today an MPTCP socket block) is added to the
-record beside the earlier ones; any other block only skips that capture and records nothing. So once a namespace's
-refusal is recorded, its later instances are not preflighted again under that bundle; a block that records nothing
-leaves the next instance to be preflighted. A new bundle, with attempts left, tries CRIU again everywhere (design/CRIU-CAPTURE-FALLBACK.md 2.5).
+A refused instance keeps running. A refusal is of a namespace, keyed `refused.<namespace UID>` on the record with
+the agent bundle that refused it: while the record holds that pair, later instances in that namespace fall back to
+the cachedir (`criuFallbackReason`): they restore a cachedir capture once one is complete, and start cold until
+then. A refusal froze nothing, so any other namespace of the configuration (a later deployment, or the same name
+recreated) is preflighted again. A refusal recorded there (`configurationRefusal`: an MPTCP socket block) is
+merged into the record beside the earlier ones, of whatever bundle; any other block only skips that capture and
+records nothing. So once a namespace's refusal is recorded, its later instances are not preflighted again under that
+bundle; a block that records nothing leaves the next instance to be preflighted. Under another bundle a refused
+namespace is preflighted again while attempts remain, and each such refusal spends one, so agents of two bundles
+during a rollout settle it within `criuGroupMaxCaptures` preflights (design/CRIU-CAPTURE-FALLBACK.md 2.5).
 
 Companions are captured with the ranks: the pods of the namespace without GPUs
 that the ranks hold TCP connections to (an etcd, a NATS), directly or through a
@@ -408,24 +445,232 @@ is a group record: a ConfigMap naming every member's checkpoint
    (`criu_group.go` `replaceColliding`).
    A Dynamo rank on Kubernetes discovery (`DYN_DISCOVERY_BACKEND=kubernetes`)
    gets its captured `DynamoWorkerMetadata` back, owned by its placeholder.
-   Only where a peer connects moves: the host of each transport and of each
-   model card file URL becomes the placeholder's address of the same family
-   (addresses compared parsed, so every form matches). Paths, query strings
-   and other text keep the captured text. A registration that would still
-   name another host is not written, and the instance starts again
-   (`movePodAddresses`, `foreignAddress`, `endpointHost`). Anything before
-   a port, or in a URL's host, is a host whatever its spelling (a name
-   starting with a digit, a malformed name, an empty host): only the pod's
-   own address passes, and one parser decides it for capture and restore.
-   A capture
-   refuses a registration that serves at a host other than its pod's
-   address. Every registration is written only once the restore succeeded
-   (its instance IDs are claimed, and its name checked, before): a
-   placeholder can look ready before its engine is restored. A write that
-   still fails after 30 s fails the restore
-   (`internal/agent/kube_discovery.go` `writeRegistrations`,
+   Every restore (in the capture's namespace, into another, and the
+   namespace restore) moves it leaf by leaf by one schema
+   (`internal/agent/registration_schema.go` `registrationSchema`,
+   `moveRegistration`), which lists every serde field reachable from
+   Dynamo's `DiscoveryMetadata`, each with a kind. The fields, with their
+   Dynamo source lines and the Dynamo commit, are in
+   `internal/agent/testdata/dynamo_registration_fields.json`, and a test
+   holds the schema to that list both ways. Each field there also cites
+   the Dynamo line that builds its value (`derived_from`, with that
+   line's text) and where the value comes from (`origin`): a field whose
+   writer builds it from the pod's address, hostname or name is never a
+   copied kind, whatever it is used for, and the test fails on one that
+   is (by its origin, or by its writer line calling a pod-address source
+   such as `gethostname`, `POD_IP` or `get_actual_tcp_rpc_address`). A
+   hash of the pod's name (an instance or connection ID) is the restored
+   process's own identity, which it keeps, and is copied.
+   - `addr`, a network address the worker serves at (an endpoint's
+     `transport/tcp`, an event channel's `transport/config/endpoint`, the
+     KV routing hint's `runtime_data/router_hint_source_control_endpoints`): parsed
+     strictly as `[scheme://]host:port[/path]`, no userinfo, query, fragment
+     or white space. The host must be one of the captured pod's addresses
+     (any form of it, an IPv4-mapped one too) or names (its hostname,
+     `<hostname>.<subdomain>[.<namespace>.svc…]`, its pod DNS name
+     `10-0-0-5.<ns>.pod.<domain>`), and becomes the placeholder's of the
+     same family or kind; the path is the server's and is kept. A host of
+     another member of the pod's group (the ranks restored as one, such
+     as an SGLang multi-node instance whose every rank names its leader)
+     becomes that member's placeholder's, through one map of the group
+     built once per restore from every rank, registered or not (a lone
+     restore's group is the pod alone). The capture keeps the map once,
+     in its first registered rank's record (`rankRegistrations.Group`);
+     a record whose map does not match its ranks refuses.
+     Any other host refuses the capture, and the restore of a record that
+     holds one.
+   - `file`, a model card file's `path`: an `http(s)://` URL (the worker
+     serving the file itself) is an `addr`, its port the scheme's default
+     when it has none (Dynamo's URLs drop port 80 and 443), and keeps its
+     shape; an absolute path on the
+     worker's disk or an `hf://` URL is copied; anything else refuses.
+   - `host`, an SGLang prefill worker's bootstrap host
+     (`runtime_config/disaggregated_endpoint/bootstrap_host`): as `addr`,
+     and the host may also stand alone, with no port.
+   - `embedded_addr`, an `addr` behind a fixed prefix: SGLang's
+     multi-node group ID `dist_init:tcp://<leader's address>:<port>`
+     (`runtime_data/sglang_worker_group_id`); the address moves, the
+     prefix stays, any other shape refuses.
+   - `host_tag`, `<host>:<number>`: SGLang's gateway engine
+     `<hostname>:<pid>` (`runtime_data/dynamo.sglang.gateway_engine`);
+     the host moves as an `addr`'s, the number is kept.
+   - `own_name`, the stable routing ID (`runtime_config/stable_routing_id`,
+     the pod's name, `metadata.name`, by Dynamo's recipe): the pod's
+     name becomes the restored pod's name, and one of its hostname's
+     names (a custom `spec.hostname` differs from the name) moves as an
+     `addr`'s name does; a group member's name or hostname becomes that
+     member's restored pod's. The capture keeps both the pod's name and
+     its hostname, for each member of the group. Any other value is the
+     deployment's and is copied.
+   - `dynns`, the Dynamo namespace (an instance's `namespace`, the keys
+     of the registration maps, and the NATS subjects that hold it): copied
+     unchanged. A value that holds the
+     captured pod's Kubernetes namespace refuses a restore into another
+     namespace, where the restored process would answer under the old
+     one; in the capture's own namespace (the identity restore's only
+     target) it holds and is copied.
+   - `service`, another service's address (the Mooncake master's KV
+     events endpoint, a ZMQ broker's endpoints): a host that is the pod's
+     or a group member's own address or name (its FQDN included) moves as
+     an `addr`'s; any other name of the captured pod's namespace is
+     named in the restored pod's namespace; the address of any other pod
+     of the captured namespace (a companion outside the group, every
+     capture records them: `rankRegistrations.NamespaceIPs`) refuses with
+     `REGISTRATION_CAPTURED_POD_ADDRESS`, in place or not, since that pod
+     is gone or the source namespace's; in a namespace restore into
+     another namespace, a captured Service's cluster address names its
+     counterpart's there (`serviceAddrMoves`), as the restore leads the
+     Services; anything else (a bare
+     `<service>`, which the pod's resolver looks up in its own
+     namespace, another namespace's name, an address of no pod of the
+     namespace) is copied. A name of a
+     namespace is every form a pod's resolver expands to it through its
+     search path: `<name>.<namespace>`, `<name>.<namespace>.svc` and
+     `<name>.<namespace>.svc.<domain>`, `<name>` one or more labels (a
+     headless service's pod, `<host>.<subdomain>.<namespace>`, too),
+     as a whole host (`sourceServiceAt`), and only at the host's
+     namespace label: never inside an IP address, nor in the domain
+     after another namespace's `svc` (`namespaceLabelAt`).
+   - `placement`, a runtime_config's `topology_domains` and its
+     `dynamo.topology/<domain>=<value>` taints: Dynamo builds them from
+     the pod's own labels, which the operator's topology label
+     controller copies from its node (`nvidia.com/dynamo-topology.<domain>`,
+     or one node label named by the pod's `nvidia.com/topology-label-key`
+     annotation). The restored process keeps the captured placement in
+     memory, so a restore never rewrites it: it is a precondition
+     (`checkPlacement`). A registration with topology domains is restored,
+     and copied as captured, only when the restored pod's labels give
+     exactly those domains (values stripped, an empty label no domain),
+     whatever container runs the runtime; a changed, missing or extra
+     domain refuses with `REGISTRATION_PLACEMENT_CHANGED` and the pod
+     starts cold. A registration without topology is restored as before.
+     The cost: a worker restored onto another zone or rack (or before the
+     controller copied its labels) gets no restore and pays a full cold
+     start (model load and warm-up) rather than the restore's.
+   Every kind with a host part (`addr`, `host`, `embedded_addr`,
+   `host_tag`, `service`) parses the value once into its parts, by its
+   shape (`parseEndpoint`: `[scheme://]host:port[/path]`, `host:tag` or
+   the host alone), and takes a host only when it is an IP address
+   without a zone or a DNS name: a value of one of those shapes with any
+   other host refuses, whatever its kind. It moves
+   the host as captured, by the group's map first (`moveHost`); the
+   namespace label is renamed only for a host of no member, so a rename
+   never hides a member's name from its move.
+   - `data`, everything else (names, numbers, checksums, flags, a card's
+     `user_data` as a whole): copied unchanged. In a restore into another
+     namespace, a `data` value naming a name of the captured pod's
+     namespace (any of the forms above, alone or in a URL) refuses with
+     `REGISTRATION_SOURCE_NAMESPACE_SERVICE`: copied, it would point the
+     target namespace's workers at the source's service.
+   A `null` may stand at any listed object or map position, as Kubernetes
+   server-side apply writes an empty map back.
+   A field the schema does not list refuses the restore with
+   `REGISTRATION_SCHEMA_UNKNOWN` naming it: it could hold the pod's
+   address. A capture keeps such a registration and records it as not
+   restorable (`rankRegistrations.Unrestorable`); its restore refuses
+   before it runs and the pod starts cold. When Dynamo adds a field, its
+   restores start cold until the field is listed. Every registration is
+   written only once the restore succeeded (its instance IDs are claimed,
+   and its name checked, before): a placeholder can look ready before its
+   engine is restored. Every rank is moved and checked before any rank's
+   instance IDs are claimed, and the claims are all or none: a claim that
+   fails takes back those before it, and a restore that is not published
+   (refused, failed, or undone) releases them, the publication's undo
+   among them (`releaseClaimsOf`, `restorePublish.claims`; that undo runs
+   after the publication's other undos and before the restore's own end).
+   So a refused restore never leaves a claim that refuses a later one. A
+   claim is held by the restore attempt that took it, not by its pod: the
+   claim names the attempt (a group restore's attempt token, a lone
+   restore's own nonce, a namespace restore's record). A later attempt on
+   the same pod takes the claim over with a compare-and-swap update, and
+   an attempt's release deletes a claim only while it still names that
+   attempt, bound to the claim's UID and version, so an earlier attempt
+   that ends unpublished never frees a claim a later one holds
+   (`claimInstanceID`, `releaseInstanceID`). A write that still fails after 30 s fails the
+   restore (`internal/agent/kube_discovery.go` `writeRegistrations`,
    `writeRestoredRegistrations`, `unregisterRestored`).
-4. A restored GPU rank of a group of more than one pod is held at teardown:
+   A restore is restored only once its commit lands
+   (`internal/agent/restore_publish.go`): for a group restore the
+   compare-and-swap on the attempt's home record that its attempt still
+   owns, for a lone restore the restored mark bound to the pod's UID.
+   The group commit writes only that fence and its commit entry
+   (`committed.<hash of the attempt token>`), and is refused once the
+   attempt's lease lapsed: the pods it names for verification, its
+   history and its cleared counters are bookkeeping after it, on either
+   home, and never on a group record the leader may not act under. A
+   commit whose reply is lost is settled on the record
+   (`settleAttempt`), whatever its later attempts answer (a write that
+   may have landed is reported as such, `errRecordWriteUnknown`, never
+   as the last attempt's refusal): its entry there, the restore is committed; not
+   there, the attempt's entry is removed in the same compare-and-swap,
+   so the commit can never land after, and the restore is undone. One
+   that cannot be settled (the record not readable or writable for the
+   whole retry budget) is neither declared nor undone: its ranks keep
+   their `restoring` claims, and the claim sweep settles it the same way
+   once the attempt is not live. A lone restore names its pod
+   on the group record before its mark, as a provisional write keyed by
+   its own write token (`restoredPodsBy`, with what it replaced under
+   `restoredPodsPrev.<token>`): its undo takes back that write, never
+   whatever value it then sees, so restores undone in any order leave
+   the pods the last committed restore named.
+   Every write before it (watches, registrations, marks) first checks the
+   attempt still owns the restore and registers its undo; any exit
+   without the commit (an error, a NotFound, a takeover) runs the one
+   undo path, which deletes the registrations, disposes of the pods and
+   records the failure. Writes after the commit are bookkeeping: a
+   failure there is logged and the restore stands.
+4. A namespace capture restored into another namespace (namespace capture v2)
+   maps the captured namespace's Services to the new namespace's before
+   any member restores. A restored process keeps the names it built from
+   its namespace, and the captured instance still runs. The capture
+   records every Service of its namespace (`nscapture.RecordedServices`,
+   record key `namespaceServices`; a record without it restores only into
+   its own namespace). For each same-named Service of the new namespace:
+   - a Service with cluster addresses: no `/etc/hosts` line (pinned, it
+     would outlive a recreated Service and reach whatever gets its
+     address); its name goes to cluster DNS. Each captured address (both of a dual-stack Service) moves to the
+     counterpart's of its family in the inet address map, ahead of the
+     single-backend alias. CRIU applies it once, to the sockets the
+     capture had open; no NAT rule is installed for a Service's cluster
+     address (`instanceNATRules`), since what holds it can change after
+     the restore and a rule to one pod would pin a replicated Service;
+   - a headless Service: its names `<svc>.<captured ns>[.svc[.<domain>]]`
+     go into every restored pod's `/etc/hosts`, at the restore's own pods
+     that its counterpart selects, the way names follow pods.
+
+   The cluster domain is taken from the captured pod names or, failing
+   that, from the restored pod's resolver search list; it is never
+   guessed. The restore is refused, naming the reason, when:
+   - a captured Service has no counterpart in the new namespace;
+   - a headless counterpart selects a pod the restore does not restore
+     (its addresses change with a rollout, and `/etc/hosts` cannot follow
+     them);
+   - a captured address has no counterpart of its family;
+   - a captured address that moves is held by another Service anywhere in
+     the cluster (one in the new namespace got it, two there swapped
+     theirs, or a third namespace's got it once the captured Service was
+     gone). The one holder left out is a captured Service still in its
+     namespace at its own captured address. The check was made for a NAT
+     rule on the moved address, which is no longer installed, so it is
+     stricter than it must be: a cold start, never a wrong route;
+   - the namespace has an ExternalName Service (its name resolves only
+     through the captured namespace's DNS record).
+
+   Limits:
+   - a process that uses a captured-namespace-qualified ClusterIP Service
+     name (through cluster DNS) or a cached cluster address reaches the
+     source instance while it lives, or whatever holds that address;
+   - a Service created after the attempt's second read of the namespace,
+     while the members still run, is not recorded; the capture reads the
+     Services again after the dump, and a change (or a failed read) binds
+     it to its namespace;
+   - a headless Service's names are the restore's own pods it selects at
+     the restore; a pod it selects later (a scale-up, an endpoint added by
+     hand) is not among them.
+
+   Code: `internal/agent/restore_services.go`,
+   [design/NAMESPACE-CAPTURE-V2.md](design/NAMESPACE-CAPTURE-V2.md).
+5. A restored GPU rank of a group of more than one pod is held at teardown:
    its placeholder, once its own workload has exited, stays until every rank
    of the same restore has exited too, so no node's IMEX daemon leaves while a
    peer still holds fabric memory imported from it. The pod's grace period
@@ -554,7 +799,8 @@ policies, and enforces retention. An agent that restarts and finds an instance c
 with a rank on its node fails the capture and deletes the instance's pods, so
 their controllers replace them instead of leaving ranks suspended
 (`internal/agent/criu_group_recover.go` `recoverInterruptedCaptures`). A configuration is captured at most
-`criuGroupMaxCaptures` times (3), and gives up restoring after
+`criuGroupMaxCaptures` times (3) not counting captures abandoned with their namespace (at most 3,
+`criuGroupMaxAbandoned`), and gives up restoring after
 `criuGroupMaxStalls` restores that never ran or `criuGroupMaxReplacements`
 replacements (3 each), starting cold from then on (`criu_group.go`).
 
@@ -594,8 +840,8 @@ event's message read outside `tenant_text.go`.
 | A CRIU restore fails, or the restored engine dies | The pod is deleted. Its checkpoint is blocked, and the replacement starts cold, unless the capture is verified and has failures to spare (section 3); then the replacement restores from it again. A failure on a faulty GPU never blocks it ([GPU fault probe](design/GPU-FAULT-PROBE.md)). A pod no controller recreates (a bare pod, or one whose owner does not replace its pods) is kept and starts its workload cold in place instead (below) | `internal/agent/criu_auto_restore.go` `markFailed`, `disposeFailedPlaceholder`; `criu_group.go` `failedRestoreBlocks`, `recordGPUFault`; `restored_watch.go` `failRestored` |
 | The checkpoint could not be fetched | The placeholder is deleted so its replacement tries again; not blocked. A pod nothing recreates starts cold in place | `criu_auto_restore.go` (`errCheckpointUnavailable`) |
 | The node bundle version a placeholder mounts cannot be fetched | When no node has it (every peer says so, or has been down for ten minutes and does not serve it, confirmed two minutes later): the checkpoint is blocked, the restore recorded as not run, and the placeholder (an instance's placeholders) deleted; the replacement starts cold. When the fetch has no final answer for 30 minutes: the same, but the checkpoint is blocked only if no peer served the version and the capture record names it | `internal/agent/bundle_versions.go` `fetchBundle`, `bundleFetchFailed`, `restoreWithoutBundle` |
-| A group restore fails | The group's members are deleted. A restore that failed blocks the group's checkpoints and lets the next Ready instance capture anew, unless the capture is verified and has failures to spare (section 3); a restore that never ran keeps them | `criu_group.go` `failGroup`, `endGroup` (`TestFailGroup_RestoreFailureBlocksAndAllowsRecapture`, `TestFailGroup_StallKeepsCheckpointsAndDeletesEveryRank`) |
-| A capture's namespace is removed while it is being verified | Nothing can verify it. The agents' node sweep (every 10 minutes) finds a `verifying` record whose source namespace is gone or terminating and marks it `abandonedAt` with the reason; the record stays `verifying`, and the function status reports it `abandoned`. The one agent that marks it counts the `abandoned` capture outcome. Not done: the sweep runs only on an agent whose default method is CRIU (`criuIsDefault`), and is skipped in a round where the agent cannot list its node's pods; with no such agent, or until a round succeeds, the record stays `verifying` unmarked | `internal/agent/verify_abandoned.go` `resolveAbandonedVerifies`, `abandonVerify` (run by `gpushare_store_reaper.go` `reapNode`); `internal/fnstatus` `StateAbandoned` |
+| A group restore fails | Each restore of an instance records, when it starts, its leader's UID as the instance's current attempt on the group record (`attempt.<hash>`); a new restore takes the instance over only from a leader that is gone or being deleted, and waits while another live leader drives it. Every record write a failing restore makes (a stall or node refusal counted, a failure counted or the capture ended, a GPU fault counted, a replacement counted) is one compare-and-swap that also requires that restore to still be the current attempt; a superseded restore writes nothing and blocks no checkpoint. Whether a pod is a placeholder is told from the pod: each restore claims its ranks on the pods themselves (`nvsnap.io/criu-restore-claim`, `<phase> <attempt token>`, each write bound to the pod's UID and resourceVersion): `claimed` when it chooses them (never over the claim of another live attempt), and `restoring` only once every check before the restore passed, just before the restore runs; every exit before that releases the claims. A group's restored state is one fact, its commit: each rank keeps its `restoring` claim through its restored mark, and only once the commit lands are the claims released (the commit also writes `committed.<hash of the attempt token>` with its time and token on the attempt's home record, kept an hour and, past that, for as long as a pod still holds that attempt's claim or the pods cannot be listed; no record holding one it keeps is retired, by the attempt's end, the record sweep or the records' retirement, and a capture that takes the record over carries them into its new record). A mark is a step of the publication: a rank marked by an attempt that did not commit keeps its claim, so when the undo cannot end it (its reads failing), the sweep deletes it once the attempt is not live; a marked rank whose attempt committed (its `committed.` entry there) only has its claim released. The sweep decides which on the attempt's record (`settleAttempt`): with no commit entry there, it removes the attempt's entry in a compare-and-swap before it deletes, so a commit still being retried can no longer land; the commit and the delete of a rank it marked exclude each other. A commit entry exists only for a commit that landed. A `restoring` pod is never a restore target. An attempt is live only while its agent runs it or its lease on the group record (`lease.<hash>`, written with its attempt entry, a new value every 10 s, dropped when it ends or is superseded) is live as the reading agent sees it: that agent has seen the value change within 60 s, timed on its own clock (as client-go leader election does), never by the time the value names. No lease is not live, and no record is not live. Every attempt has a lease: when the instance has no group record, or one the leader may not act under, the attempt entry and the lease go on an attempt record of their own (`nvsnap-criu-attempt-<key>`, labelled `nvsnap.io/attempt-record`, written with the same compare-and-swap), so every agent, the follower's on another node included, judges every claim by the one lease rule. Every reader and writer of an attempt's entry and lease finds them on the record they were written to (`leaseRecordOf`). A running attempt whose entry is gone from that record (a new capture took it over) is not current, and ends (`attemptHeld`). Lease sightings are kept per record, and a sighting goes with its lease when the lease is pruned or dropped. The attempt record goes when its attempt ends, and the record sweep retires any whose leases are no longer live. The running attempt stops, publishing nothing more, once its last successful lease write, timed from before it was sent, is older than 45 s, before any reader can see its lease expire. A lapse is final: the lease is not renewed again. A pod being deleted is never marked restored, and a record a restore runs under (a recent attempt or lease renewal) is never retired as idle. A restore that ends superseded, or that cannot tell whether it is current, deletes by UID (with their routes) the pods it restored into (`restoring`, or marked restored by it; a marked one whose delete fails gets a `restoring` claim no attempt runs under), whoever else lists them, and releases the ones it only chose. Each agent checks a claimed pod on its events (at most every 30 s per pod), reading it again first: once its attempt is not live, a `restoring` pod is deleted by UID and resourceVersion and a `claimed` one is released; a pod started cold only loses its claim. The current attempt always records its failure, whether its pods are still there, terminating or gone. A restore that finishes after another one superseded it stops publishing: the record is read again just before each route and each restored mark (`attemptStillCurrent`). That read is a check, not a fence. A takeover between the read and the write can still let one route or mark land. Such a route is live, and a frontend can send requests to that rank, until the superseded restore's next check ends it. Its end withdraws its routes and deletes its restored ranks by UID; from then on none of them serves. When the record or the pod's tenant scope cannot be read or written, the restore cannot tell whether it is current: it records and blocks nothing, ends its ranks by their claims as above, and its leader's next event retries; a restore that cannot record its attempt when it starts does not start. The replicas of a Deployment (one ReplicaSet, each an instance of one pod) have an attempt each. A record full of running instances' attempts holds a new restore for at most the placeholder wait (10 minutes); the instance then ends as a node refusal and the configuration starts cold for the hold. Once the restore has chosen its ranks, only those pods are deleted, each by its UID; a restored rank whose engine died ends the pods its own watch entry names. Before it has chosen them, the instance's placeholders as listed then are deleted, but only while the leader is still there under its UID. Pods already being deleted are skipped. A restore that failed blocks the group's checkpoints and lets the next Ready instance capture anew, unless the capture is verified and has failures to spare (section 3); a restore that never ran keeps them | `criu_group.go` `beginAttempt`, `attemptCurrent`, `attemptStillCurrent`, `failGroup`, `failRanks`, `endGroup`, `replaceColliding` (`TestFailGroup_RestoreFailureBlocksAndAllowsRecapture`, `TestFailGroup_StallKeepsCheckpointsAndDeletesEveryRank`, `TestEndGroup_WritesOnlyForTheCurrentAttempt`, `TestFailRestored_TerminatingDeadPodStillRecordsAndEndsTheRestore`, `TestRestoreGroup_SupersededDuringTheFirstRouteCreatePublishesNothingMore`); `restore_claim.go` `claimRanks`, `releaseClaims`, `claimLive`, `renewLease`, `createAttemptRecord`, `retireAttemptRecords`, `heldCommits`, `considerRestoringClaim`, `settleAttempt`, `criu_group.go` `endClaims`, `commitGroupRestore` (`TestRestorePublish_TheCommitAndTheSweepExcludeEachOther`, `TestRestorePublish_AnAmbiguousCommitIsSettledOnItsRecord`, `TestRestoreClaim_EveryRetirementKeepsARecentCommit`, `TestCommitEntries_KeptWhileARankHoldsItsClaim`, `TestClaimGroupRecord_ARecaptureKeepsTheCommitOfARankStillClaimed`, `TestRestoreClaim_SupersededEndsAnUnmarkedRestoredRankTheNewAttemptListed`, `TestRestoreClaim_AnIdentityRefusalReleasesTheClaims`, `TestRestoreClaim_RestartMidRestoreIsEndedByTheLease`, `TestRestoreClaim_TheLeaseIsRenewedWhileTheRestoreRunsAndDroppedAfter`, `TestRestoreGroup_EveryExitBeforeTheRestoreReleasesTheClaims`, `TestRestoreClaim_NoRecordRestartBetweenTheMarksIsEndedByTheFollowersAgent`, `TestRestoreClaim_AnAttemptWithNoGroupRecordHasALeaseAndItsRecordIsRetired`, `TestRetireAttemptRecords_RetiresOnlyRecordsWithoutALiveLease`) |
+| A capture's namespace is removed while it is being verified | Nothing can verify it. The agents' node sweep (every 10 minutes) finds a `verifying` record whose source namespace is gone, terminating or created again under the same name, and makes it `abandoned` with the reason. The configuration's next instance captures it again; the abandoned capture does not spend an attempt, and at most 3 are abandoned. The one agent that marks it counts the `abandoned` capture outcome. Not done: the sweep runs only on an agent whose default method is CRIU (`criuIsDefault`), and is skipped in a round where the agent cannot list its node's pods; until a round succeeds the record stays `verifying`, but admission and the next capture already read it as ended (`verifyEnded`), and a claim of it abandons it first | `internal/agent/verify_abandoned.go` `resolveAbandonedVerifies`, `abandonVerify` (run by `gpushare_store_reaper.go` `reapNode`); `internal/fnstatus` `StateAbandoned` |
 | A member ends before the freeze, or a release is not taken | Every member's capture is aborted. Before gpushare's quiesce vote has passed, the instance runs on; after it, the instance's pods are deleted and their replacements start cold | `group_freeze.go` `driveGroupFreeze`; `criu_group.go` `checkpointInstance` (`stopped`), `captureGroup` |
 | A liveness probe would restart a pod during a capture | The webhook widens probes too tight to survive the freeze, on pods a capture may freeze; an instance with a tighter probe is not captured | `internal/webhook/liveness.go` `livenessBudgetPatches`; `criu_group_guard.go` `freezeTolerated` |
 | The captured pod's model volume is missing at restore | The instance starts cold | `internal/webhook/model_volume.go` `placeholderModelPatches` |

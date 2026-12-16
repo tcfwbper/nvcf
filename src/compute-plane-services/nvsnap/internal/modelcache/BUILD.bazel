@@ -3,9 +3,12 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "modelcache",
     srcs = [
+        "clone.go",
+        "complete.go",
         "live.go",
         "modelcache.go",
         "plan.go",
+        "sibling.go",
         "walk.go",
     ],
     importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelcache",
@@ -16,8 +19,14 @@ go_library(
 go_test(
     name = "modelcache_test",
     srcs = [
+        "clone_test.go",
+        "complete_test.go",
+        "complete_varies_test.go",
         "live_test.go",
         "modelcache_test.go",
+        "sibling_family_test.go",
+        "sibling_legacy_test.go",
+        "sibling_test.go",
     ],
     embed = [":modelcache"],
     deps = ["@org_golang_x_sys//unix"],

@@ -125,6 +125,7 @@ func (a *Agent) disposeFailedPlaceholderIn(ctx context.Context, ns, name string,
 		}
 		log.WithError(cerr).Error("CRIU auto-restore failed in a pod nothing would recreate, and it cannot start cold in place; deleting it")
 	}
+	a.placeholderDeleted(ctx, pod, "a placeholder's restore failed and it could not start cold in place", log)
 	if err := a.deletePodRetrying(ctx, ns, name, pod.UID); err != nil {
 		log.WithError(err).Error("CRIU auto-restore: could not delete the failed pod")
 		return false

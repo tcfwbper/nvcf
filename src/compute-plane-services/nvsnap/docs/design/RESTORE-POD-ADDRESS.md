@@ -20,6 +20,7 @@ Status: built, behind `agent.restoreCapturedAddress` (default off); section 7 li
 - [5. A with reuse guards](#5-a-with-reuse-guards)
 - [6. Verification](#6-verification)
 - [7. Before default on, and later](#7-before-default-on-and-later)
+- [8. Captured names follow the new pods](#8-captured-names-follow-the-new-pods)
 <!-- /toc -->
 
 ## 1. Problem
@@ -131,3 +132,59 @@ gets the same guards, except for the fallback above.
   same for IPv6; detection of such a conflict (logged with the pod).
 - The cause is upstream: NCCL binds lazily created listeners to the address it read at startup. Binding them to the
   wildcard, or re-reading the address, would remove the need for the alias.
+
+## 8. Captured names follow the new pods
+
+Scope: `internal/agent/restore_hostnames.go`. A group capture records each pod's own names (kubelet's `/etc/hosts`
+line for the pod address). A group restore writes every captured name, with the new address of the pod that holds its
+rank, into each placeholder's `/etc/hosts` as one marked block (`ensureHostAliases`), before the processes resume.
+kubelet rewrites the file whenever a container of the pod starts, which drops the block; the keeper
+(`runHostAliasKeeper`) checks the file every `hostAliasKeepInterval` (1 s) and appends the block again. That is how
+often it checks, not a bound on how long a lookup can miss the names: a check can fail, and a resolver may cache the
+file (Go's for up to 5 s). The keeper's records (`hostAliasRecords`) are recovery
+records: an agent restarted after a data root change, forward or back, takes up the keeping. Every read and append goes through
+one handle on `/proc/<pid>`, opened first and proven to be the placeholder by its start time (`openPlaceholderEtc`): a
+pid another process takes later cannot redirect a write into that process's `/etc/hosts`. The placeholder is gone, so
+nothing is written and the keeping ends, only on proof that its whole thread group is: its pid is free, it started at
+another time, or it is a zombie with no thread left. A leader thread that exited (`pthread_exit`) while other threads
+serve leaves `/proc/<pid>/root` ENOENT though the process runs; its root is opened through a live thread
+(`/proc/<pid>/task/<tid>/root`, looked up through the same handle, the thread's `Tgid` checked, and the start time
+proven again after the open). When liveness is not proven either way, the keeper tries again at its next check, for as
+long as the placeholder runs.
+
+The capture opens a workload's root through the same lookup (`openProcessRoot`, under `openWorkloadDir`): its
+`/etc/hosts` for the pod's names and its replay mounts (`tarMount`, `emptyDirOver`). On a missing root these helpers
+return an error, not an empty mount (the replay-mount snapshot logs that error and leaves the mount out). The capture does not take a workload whose main thread exited while other threads serve:
+CRIU refuses to dump such a process (`Zombies with threads are not supported`, upstream `criu/seize.c`), and many of
+the capture's other reads fail for it (the leader's `mountinfo`, `net/`, `ns/net` and `fd/` fail; its `maps` reads
+empty). Both captures
+refuse it first, before anything is frozen or any connection is closed (`mainThreadExited` in
+`internal/agent/capture_preflight.go`, over every process of the container): the group preflight blocks that capture
+(the instance falls back to the cachedir; the block is not recorded as a refusal, so the next instance is
+preflighted again), and the direct capture (`Checkpoint`) returns
+`the process's main thread exited; CRIU cannot dump it` after its rootfs redirect (which runs no CRIU). A container
+whose processes cannot be listed is refused too, not checked through its init alone. A process in exit_group(2) is
+not counted: its leader is a zombie with threads left until its last thread has torn it down, but each of those
+threads is in exit (`PF_EXITING`) or has the exit's SIGKILL pending, and the check looks twice, 50 ms apart.
+
+The block is only ever appended, never written over the file (`appendHostsFile`): a write over the file could drop a line
+a sidecar added after the agent read it. A block that is there but not as wanted is refused, not rewritten, and the file
+is read back after the append to check the block. A kubelet rewrite around the append (its truncate before it, its
+write at offset 0 after) can cut the block, leaving its tail after kubelet's lines; the block is appended again from a
+fresh read, in the same call or at the keeper's next check. The tail stays, as another writer's lines; a tail that names a
+restored name with another address is a collision, reported and left as it is.
+
+A name the plan cannot place fails the group restore before any member restores (`groupHostAliases` in
+`internal/agent/restore_hostnames.go`): a name two captured pods claim for different new addresses (the same name at
+the same address is kept once), or a member captured without names beside members with them.
+
+**Collision with the destination.** When a line the destination pod already has (kubelet's, a `hostAliases` entry,
+a sidecar's) gives a captured name another address, that member's restore fails. glibc's `gethostbyname` returns the
+first line naming it and `getaddrinfo` and Go every line's address, so no line the restore writes makes the restored
+peer the only answer. The restore writes nothing (no partial block), records nothing, and fails with the colliding names
+as its reason (`hostNameCollision`). The pod then falls back to its cachedir or a cold start. A name the destination
+gives the same address is no collision. Names are matched as both resolvers match them: without case and without a
+trailing dot (`hostNameKey`); the group plan matches them the same way.
+
+After a successful restore, a collision a sidecar adds is logged by the keeper, which then leaves the file as it is; it
+never writes a partial block.

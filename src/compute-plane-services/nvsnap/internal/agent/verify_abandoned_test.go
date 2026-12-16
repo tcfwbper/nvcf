@@ -15,10 +15,11 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/fnstatus"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
 
 // A capture being verified whose namespace is gone (deleted, or being
-// deleted) is marked abandoned once, and its outcome counted once, however
+// deleted) is abandoned once, and its outcome counted once, however
 // many sweeps and agents find it. Captures that can still be verified,
 // and records in other states, are left alone.
 func TestResolveAbandonedVerifies(t *testing.T) {
@@ -56,7 +57,7 @@ func TestResolveAbandonedVerifies(t *testing.T) {
 	c.resolveAbandonedVerifies(ctx, now.Add(10*time.Minute)) // the next sweep
 	other := &criuAutoRestorer{a: c.a}                       // another agent's
 	other.resolveAbandonedVerifies(ctx, now.Add(20*time.Minute))
-	other.abandonVerify(ctx, "gone", "deleted", now.Add(20*time.Minute))
+	other.abandonVerify(ctx, "gone", "deleted", started, now.Add(20*time.Minute))
 	if got := metricValue(t, metrics.CaptureOutcomes, labels) - before; got != 2 {
 		t.Fatalf("abandoned captures counted %v times, want 2 (once each)", got)
 	}
@@ -74,8 +75,8 @@ func TestResolveAbandonedVerifies(t *testing.T) {
 		if d[groupAbandonedKey] != now.UTC().Format(time.RFC3339) || !strings.HasPrefix(d["reason"], "RECORD_ABANDONED abandoned: namespace ") {
 			t.Errorf("%s: not marked abandoned at the first sweep: %v", key, d)
 		}
-		if d["state"] != criuGroupStateVerifying || d["sourceNamespace"] == "" {
-			t.Errorf("%s: the record's state changed: %v", key, d)
+		if d["state"] != criuGroupStateAbandoned || d[groupAbandonedCapturesKey] != "1" || d["sourceNamespace"] == "" {
+			t.Errorf("%s: not abandoned once: %v", key, d)
 		}
 	}
 	for _, key := range []string{"live", "done", "failed"} {
@@ -104,11 +105,59 @@ func TestResolveAbandonedVerifies(t *testing.T) {
 // The abandon reason says what happens next: captured again on the next
 // deployment within the attempts, cold until retirement past them.
 func TestAbandonReasonSaysWhatComesNext(t *testing.T) {
-	if r := abandonReason("ns", map[string]string{"captures": "1"}).String(); !strings.Contains(r, "next deployment captures it again") {
+	if r := abandonReason("ns", map[string]string{"captures": "3", groupAbandonedCapturesKey: "1"}).String(); !strings.Contains(r, "next deployment captures it again") {
 		t.Errorf("within the attempts: %q", r)
 	}
-	r := abandonReason("ns", map[string]string{"captures": strconv.Itoa(criuGroupMaxCaptures)}).String()
+	r := abandonReason("ns", map[string]string{"captures": "3", groupAbandonedCapturesKey: strconv.Itoa(criuGroupMaxAbandoned)}).String()
 	if strings.Contains(r, "captures it again") || !strings.Contains(r, "until this record is retired, 7 days") {
 		t.Errorf("past the attempts: %q", r)
+	}
+}
+
+// A complete namespace capture bound to its namespace restores only there.
+// Once that namespace has ended, nothing restores from it again (every
+// deployment runs in a new namespace). Recorded by another agent build,
+// whose rules may have bound what this build's do not, it is captured
+// again: once per build, within the older-rule budget. Seen on a
+// cluster: a Grove decode gang's capture bound by an earlier build's rule
+// left every later deployment cold on the build that no longer binds it.
+func TestBoundCaptureOfAnEndedNamespaceIsCapturedAgainByANewBuild(t *testing.T) {
+	c, _ := lifecycleAgent(t, "GB300-bound")
+	ctx := context.Background()
+	kc := c.a.kubeClient
+	if _, err := kc.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "live"}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now().Add(-30 * time.Minute).UTC().Format(time.RFC3339)
+	rec := func(mod func(d map[string]string)) map[string]string {
+		d := map[string]string{"schemaVersion": "2", "state": criuGroupStateComplete, "namespace": "gone", nscapture.ServicesKey: "none",
+			"boundNamespace": "gone", "captures": "1", "startedAt": started, groupAgentBundleKey: "v-older", "checkpoint.0": "c0"}
+		if mod != nil {
+			mod(d)
+		}
+		return d
+	}
+	if c.a.currentBundle() == "v-older" {
+		t.Fatal("test needs a current bundle other than v-older")
+	}
+	for name, tc := range map[string]struct {
+		d    map[string]string
+		want bool
+	}{
+		"bound, namespace gone, older build":       {rec(nil), true},
+		"bound by this build":                      {rec(func(d map[string]string) { d[groupAgentBundleKey] = c.a.currentBundle() }), false},
+		"bound namespace still runs":               {rec(func(d map[string]string) { d["boundNamespace"] = "live" }), false},
+		"not bound":                                {rec(func(d map[string]string) { delete(d, "boundNamespace") }), false},
+		"attempts spent past the older-rule bound": {rec(func(d map[string]string) { d["captures"] = strconv.Itoa(criuGroupMaxCaptures + 1) }), false},
+		"not complete":                             {rec(func(d map[string]string) { d["state"] = criuGroupStateFailed }), false},
+		"v1 record":                                {rec(func(d map[string]string) { delete(d, "schemaVersion") }), false},
+		"recorded by an unknown build":             {rec(func(d map[string]string) { d[groupAgentBundleKey] = "" }), false},
+	} {
+		if got := c.boundToEndedNamespace(ctx, tc.d); got != tc.want {
+			t.Errorf("%s: boundToEndedNamespace = %v, want %v", name, got, tc.want)
+		}
+	}
+	if again, err := c.groupRecaptures(ctx, rec(nil), ""); err != nil || !again {
+		t.Error("groupRecaptures does not capture a bound capture of an ended namespace again")
 	}
 }

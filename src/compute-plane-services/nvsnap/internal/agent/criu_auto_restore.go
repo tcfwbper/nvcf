@@ -56,6 +56,12 @@ func criuIsDefault() bool { return !RootfsIsDefault() }
 func criuRestoreTarget(pod *corev1.Pod) (checkpointID, container string, ready bool) {
 	checkpointID = pod.Annotations[webhook.CRIURestoreAnnotation]
 	container = pod.Annotations[webhook.CRIURestoreContainerAnnotation]
+	// A pod a restore runs or ran into (a restoring claim) is never a
+	// target, whoever's the claim: it may hold that restore's engine
+	// (restore_claim.go).
+	if phase, _ := podClaim(pod); phase == claimRestoring {
+		return checkpointID, container, false
+	}
 	if checkpointID == "" || container == "" || pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning ||
 		pod.Annotations[webhook.CRIURestoredAnnotation] != "" || coldStarted(pod) {
 		return checkpointID, container, false
@@ -87,6 +93,9 @@ type criuAutoRestorer struct {
 	// agentWaitSince: leader pod UID -> when its capture first found a
 	// node of the instance whose agent is not running yet.
 	agentWaitSince sync.Map
+	// attemptsFullSince: leader pod UID -> when its group restore first
+	// found the record's attempts full (errAttemptsFull).
+	attemptsFullSince sync.Map
 	// bundleMissSince: placeholder pod UID/version -> when a fetch first
 	// found that version on no peer, unbroken since; bundleFailingSince:
 	// -> when its fetch first failed, for any reason (bundle_versions.go).
@@ -98,10 +107,27 @@ type criuAutoRestorer struct {
 	// fetchBundle fetches a bundle version from a peer; nil: the agent's
 	// own (tests stub it).
 	fetchBundle func(ctx context.Context, id string) error
-	attempted   sync.Map // pod UID -> struct{}
-	goneSince   sync.Map // restored pod UID -> when its engine was first seen gone
-	verdicts    sync.Map // pod UID, checkpoint, group key -> why its restore is refused ("" admitted); restore_trust.go
-	seenReady   sync.Map // pod UID -> struct{}: seen Ready, so its failures are not a failed start (criu_fallback.go)
+	attempted   sync.Map // pod UID -> struct{} or *pendingLoneMark
+	// runningTokens: attempt token -> struct{}, for each group restore
+	// attempt this agent drives now (restoreGroup); claimSweptAt: pod UID
+	// -> when its restoring claim was last checked (restore_claim.go).
+	runningTokens sync.Map
+	claimSweptAt  sync.Map
+	// begun: attempt token -> attemptBegun, for each attempt this agent
+	// began (beginAttemptToken) and still runs.
+	begun sync.Map
+	// leaseSeen: group key and lease key -> leaseSighting, when this agent
+	// first read each lease value (leaseLive); leaseRenewed: leader UID ->
+	// leaseRenewal, the last lease write of the attempt the leader drives
+	// here (attemptStillCurrent). Both on this agent's monotonic clock.
+	leaseSeen    sync.Map
+	leaseRenewed sync.Map
+	goneSince    sync.Map // restored pod UID -> when its engine was first seen gone
+	verdicts     sync.Map // pod UID, checkpoint, group key -> why its restore is refused ("" admitted); restore_trust.go
+	seenReady    sync.Map // pod UID -> struct{}: seen Ready, so its failures are not a failed start (criu_fallback.go)
+	// pendingRefusals: group key -> a structural refusal whose commit
+	// failed, written again by the recovery sweep (retryRefusals).
+	pendingRefusals sync.Map
 	// captureDecided: leader pod UID -> struct{}: whether its instance is
 	// captured is settled (captured, failed or refused), so it is not
 	// held out of service for it (capture_hold.go).
@@ -117,6 +143,9 @@ type criuAutoRestorer struct {
 	mu        sync.Mutex
 	blocked   map[string]bool
 	blockedAt time.Time
+	// watchSweepCursor is the last watch entry the previous sweep read
+	// (sweepRestoredWatches), under mu.
+	watchSweepCursor string
 }
 
 func (a *Agent) startCRIUAutoRestore(ctx context.Context) error {
@@ -133,12 +162,39 @@ func (a *Agent) startCRIUAutoRestore(ctx context.Context) error {
 	factory := informers.NewSharedInformerFactoryWithOptions(a.kubeClient, 30*time.Second,
 		informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.FieldSelector = "spec.nodeName=" + a.config.NodeName }))
 	informer := factory.Core().V1().Pods().Informer()
+	if _, err := informer.AddEventHandler(c.podEvents(ctx)); err != nil {
+		return fmt.Errorf("CRIU auto-restore: %w", err)
+	}
+	go factory.Start(ctx.Done())
+	go func() {
+		// Records of pods deleted while no agent ran.
+		if cache.WaitForCacheSync(ctx.Done(), informer.HasSynced) {
+			onNode, names := map[types.UID]bool{}, map[string]bool{}
+			for _, obj := range informer.GetStore().List() {
+				if pod, ok := obj.(*corev1.Pod); ok {
+					onNode[pod.UID] = true
+					names[pod.Namespace+"/"+pod.Name] = true
+				}
+			}
+			c.sweepRestoreRecords(onNode)
+			c.sweepRestoredRoots(names)
+		}
+	}()
+	a.log.WithField("node", a.config.NodeName).Info("CRIU auto-restore: watching this node's pods")
+	return nil
+}
+
+// podEvents handles this node's pod events. An update is never filtered
+// for an unchanged object: the informer's periodic resync (old == new) is
+// the only event a pod waiting on a clock gets (a lapsed worker hold,
+// considerWorkerHoldLapse; an expired capture hold).
+func (c *criuAutoRestorer) podEvents(ctx context.Context) cache.ResourceEventHandlerFuncs {
 	handle := func(obj any) {
 		if pod, ok := obj.(*corev1.Pod); ok {
 			c.consider(ctx, pod)
 		}
 	}
-	if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+	return cache.ResourceEventHandlerFuncs{
 		AddFunc:    handle,
 		UpdateFunc: func(_, obj any) { handle(obj) },
 		DeleteFunc: func(obj any) {
@@ -149,24 +205,7 @@ func (a *Agent) startCRIUAutoRestore(ctx context.Context) error {
 				c.forgetPod(pod)
 			}
 		},
-	}); err != nil {
-		return fmt.Errorf("CRIU auto-restore: %w", err)
 	}
-	go factory.Start(ctx.Done())
-	go func() {
-		// Records of pods deleted while no agent ran.
-		if cache.WaitForCacheSync(ctx.Done(), informer.HasSynced) {
-			onNode := map[types.UID]bool{}
-			for _, obj := range informer.GetStore().List() {
-				if pod, ok := obj.(*corev1.Pod); ok {
-					onNode[pod.UID] = true
-				}
-			}
-			c.sweepRestoreRecords(onNode)
-		}
-	}()
-	a.log.WithField("node", a.config.NodeName).Info("CRIU auto-restore: watching this node's pods")
-	return nil
 }
 
 func (a *Agent) criuRestorer() *criuAutoRestorer {
@@ -178,8 +217,15 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 	c.ensurePlaceholderBundles(ctx, pod)
 	c.considerFallback(ctx, pod)
 	c.considerReservePIDs(ctx, pod)
-	c.considerCaptureHold(ctx, pod, c.considerGroupCapture(ctx, pod))
-	c.considerCompanionPlaceholder(ctx, pod)
+	// A function namespace under namespace capture (ns_capture.go) is
+	// captured and restored as one unit: none of the v1 instance paths
+	// act on its pods.
+	ns2 := c.considerNamespace(ctx, pod)
+	if !ns2 {
+		c.considerCaptureHold(ctx, pod, c.considerGroupCapture(ctx, pod))
+		c.considerCompanionPlaceholder(ctx, pod)
+	}
+	c.considerRestoringClaim(ctx, pod)
 	c.considerRestored(ctx, pod)
 	c.considerRestoredCondition(ctx, pod)
 	c.considerColdStart(ctx, pod)
@@ -187,6 +233,16 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 	c.considerRestoredStacks(ctx, pod)
 	c.considerTeardown(ctx, pod)
 	c.observePodReady(ctx, pod)
+	// Only this agent knows which publication was interrupted. A
+	// restart still takes the normal path to recover the identity.
+	if value, ok := c.attempted.Load(pod.UID); ok {
+		if mark, pending := value.(*pendingLoneMark); pending {
+			if c.attempted.CompareAndSwap(pod.UID, mark, struct{}{}) {
+				go c.retryLoneMark(ctx, pod.UID, mark)
+			}
+			return
+		}
+	}
 	if c.considerRefusing(ctx, pod) {
 		return
 	}
@@ -194,6 +250,9 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 		return
 	}
 	c.prefetch(ctx, pod)
+	if ns2 {
+		return // its namespace's restore driver restores it
+	}
 	if isGroupPlaceholder(pod) {
 		c.considerGroupRestore(ctx, pod)
 		return
@@ -268,16 +327,127 @@ func (c *criuAutoRestorer) prefetch(ctx context.Context, pod *corev1.Pod) {
 	}()
 }
 
+// pendingLoneMark identifies the last write of an already resumed
+// worker. Retain no keeper, registrations, contexts or undo callbacks.
+type pendingLoneMark struct {
+	record        restoreRecord
+	group, writer string
+	at            time.Time
+}
+
+// retryLoneMark finishes that mark and its original provisional writer,
+// or only the disposal if the worker died before the mark. The reads
+// and patch share one timeout per informer event.
+// Keep the latch on any mismatch. A failed read or write can be
+// retried on the next event unless forgetPod removed the latch.
+func (c *criuAutoRestorer) retryLoneMark(ctx context.Context, uid types.UID, m *pendingLoneMark) {
+	ctx, cancel := context.WithTimeout(ctx, markRestoredRetry.total)
+	defer cancel()
+	revisit := func() { c.attempted.CompareAndSwap(uid, struct{}{}, m) }
+	rec, ok := c.restoredRecordOf(uid)
+	if !ok {
+		revisit()
+		return
+	}
+	if rec != m.record || rec.Failed && !rec.UnmarkedFailure {
+		return
+	}
+	p, err := c.a.kubeClient.CoreV1().Pods(rec.Namespace).Get(ctx, rec.Pod, metav1.GetOptions{})
+	if err != nil {
+		revisit()
+		return
+	}
+	ann := p.Annotations
+	if p.UID != uid || p.DeletionTimestamp != nil || coldStarted(p) ||
+		ann[webhook.CRIURestoreAnnotation] != rec.Checkpoint || ann[webhook.CRIURestoreContainerAnnotation] != rec.Container ||
+		ann[webhook.CRIUGroupAnnotation] != m.group || ann[restoreClaimAnnotation] != "" {
+		return
+	}
+	if p.Status.Phase != corev1.PodRunning {
+		if p.Status.Phase != corev1.PodFailed && p.Status.Phase != corev1.PodSucceeded {
+			revisit()
+		}
+		return
+	}
+	stamp := m.at.UTC().Format(time.RFC3339)
+	if marked := ann[webhook.CRIURestoredAnnotation]; marked == "" {
+		// A new idle container on this same pod has no restored
+		// engine. A marked pod is checked by considerRestored.
+		if rec.Failed || restartedAfter(p, rec.Container, m.at) {
+			c.failRestored(ctx, p, restoredRef{container: rec.Container, checkpoint: rec.Checkpoint, failed: rec.Failed, unmarked: true},
+				fmt.Errorf("container %s restarted after the restore", rec.Container))
+			// A failed disposal retains this record. The unmarked pod
+			// gets no engine watch, so retry only that disposal here.
+			rec.Failed, rec.UnmarkedFailure = true, true
+			if failed, ok := c.restoredRecordOf(uid); ok && failed == rec {
+				c.attempted.CompareAndSwap(uid, struct{}{}, &pendingLoneMark{record: rec, group: m.group})
+			}
+			return
+		}
+		// A changed pod, including a different mark, must win the race.
+		patch := map[string]any{"metadata": map[string]any{"resourceVersion": p.ResourceVersion,
+			"annotations": map[string]string{webhook.CRIURestoredAnnotation: stamp}}}
+		found, _, patchErr := c.a.patchPodUIDFound(ctx, rec.Namespace, rec.Pod, uid, types.MergePatchType, patch, "")
+		if patchErr != nil || !found {
+			revisit()
+			return
+		}
+	} else if rec.Failed || marked != stamp {
+		return
+	}
+	if !restoredConditionTrue(p) {
+		if err = c.a.setRestoredCondition(ctx, rec.Namespace, rec.Pod, uid); err != nil {
+			c.a.log.WithError(err).Warn("CRIU restore: the restored condition will be retried on the next event")
+		}
+	}
+	if m.writer != "" {
+		if err = c.updateGroupRecord(ctx, m.group, func(d map[string]string) bool {
+			return recordOf(d, rec.Checkpoint) && commitProvisionalRestoredPods(d, m.writer)
+		}); err != nil && !apierrors.IsNotFound(err) {
+			revisit()
+		}
+	}
+}
+
 func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid types.UID, id, container, groupKey string, kube bool) {
 	defer metrics.Active("restore")()
 	a := c.a
 	log := a.log.WithFields(logrus.Fields{"pod": ns + "/" + pod, "checkpoint": id, "container": container})
 	rctx, cancel := context.WithTimeout(ctx, criuAutoRestoreTimeout)
 	defer cancel()
+	// A pod event that predates an unconfirmed mark can still show
+	// the placeholder. A recorded restore is revisited only if the
+	// live pod still needs publication, as after an agent restart.
+	if rec, recorded := c.restoredRecordOf(uid); recorded {
+		// Only an unmarked disposal bypasses normal startup recovery.
+		// Never replay restore or publication for that UID.
+		if rec.Failed && rec.UnmarkedFailure {
+			if rec.Namespace == ns && rec.Pod == pod && rec.Container == container && rec.Checkpoint == id {
+				c.retryLoneMark(rctx, uid, &pendingLoneMark{record: rec, group: groupKey})
+			}
+			return
+		}
+		cur, readErr := a.kubeClient.CoreV1().Pods(ns).Get(rctx, pod, metav1.GetOptions{})
+		if readErr != nil {
+			c.attempted.Delete(uid)
+			return
+		}
+		if cur.UID != uid || cur.DeletionTimestamp != nil || coldStarted(cur) || cur.Annotations[webhook.CRIURestoredAnnotation] != "" {
+			return
+		}
+	}
 	t0 := time.Now()
 	ref := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: pod, UID: uid}}
 	// Registrations left for after the restore (kube_discovery.go).
 	var laterRegs []pendingRegistration
+	// Their instance claims are released unless the publication took them
+	// over (restorePublish.claims).
+	routed := false
+	defer func() {
+		if !routed {
+			a.releaseClaimsOf(context.WithoutCancel(ctx), laterRegs)
+		}
+	}()
 	var refusedPod *corev1.Pod
 	// When the restore returned: the restored mark's time.
 	var finished time.Time
@@ -301,7 +471,10 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			if gerr != nil {
 				return fmt.Errorf("%w: placeholder: %w", errCheckpointUnavailable, gerr)
 			}
-			later, werr := c.writeGroupRegistrations(rctx, groupKey, []*corev1.Pod{p})
+			// A lone restore has no attempt token of its own (a group's is
+			// beginAttemptToken's): this call's nonce names the attempt that
+			// holds the instance claims (claimInstanceID).
+			later, werr := c.writeGroupRegistrations(rctx, newGroupWriteToken(), groupKey, []*corev1.Pod{p})
 			if werr != nil {
 				return fmt.Errorf("%w: registrations: %w", errCheckpointUnavailable, werr)
 			}
@@ -343,19 +516,9 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		// agent that restarted after the restore resumed the worker and
 		// before it wrote the registration and marked the pod (a pod
 		// named for a restore and not cold-started runs the placeholder
-		// until restored: criuRestoreTarget). Its registration is written
-		// now, as for a restore that just ran (applyRegistration updates
-		// one written already), before the pod is marked restored, which
-		// ends every retry.
-		if err != nil && !errors.Is(err, errNotPlaceholder) {
-			return err
-		}
-		// Restored, with no route to it when this fails: the pod is
-		// deleted and its replacement restores again; the capture is not
-		// at fault.
-		if werr := a.writeRestoredRegistrations(context.WithoutCancel(rctx), laterRegs); werr != nil {
-			return fmt.Errorf("%w: registrations: %w", errCheckpointUnavailable, werr)
-		}
+		// until restored: criuRestoreTarget). It is published now, as a
+		// restore that just ran is (applyRegistration updates a
+		// registration written already).
 		return err
 	}()
 	record := func(change func(map[string]string) bool) {
@@ -365,21 +528,131 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			}
 		}
 	}
-	if err == nil {
-		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU auto-restore: restored")
-		c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, time.Since(t0), log)
-		c.recordLoneRestore(ctx, ns, pod, id, container, log)
-		// The group record before the mark, which ends every retry: an
-		// agent that stops between them retries and names the pod there.
-		// A write that fails or times out (groupRecordWriteTimeout) is
-		// logged and the pod marked all the same: it runs its restored
-		// engine, and only its capture's verification waits on the record.
-		took, now := time.Since(t0), time.Now()
-		record(func(d map[string]string) bool {
-			changed := recordRestored(d, id, string(uid)+"/"+container)
-			return recordRestoreHistory(d, id, now, took, uid) || changed
+	if err == nil || errors.Is(err, errNotPlaceholder) {
+		// Restored, or found restored by an earlier agent (errNotPlaceholder),
+		// whose record, when it wrote one, says when.
+		found := err != nil
+		if found {
+			log.WithError(err).Warn("CRIU auto-restore: the pod already runs its workload; publishing it, not restoring it again")
+		}
+		var rec restoreRecord
+		recorded := false
+		at, took := finished, time.Since(t0)
+		if found {
+			rec, recorded = c.restoredRecordOf(uid)
+			took = 0 // not known
+			if recorded {
+				at = rec.At
+			}
+		}
+		// Observed once: by the agent that first records the restore.
+		observe := !found || !recorded
+		// Restored only once its commit lands: the pod's restored mark,
+		// bound to its UID (restore_publish.go). Any failure before it
+		// (a route not written, the mark refused, the pod replaced or
+		// gone) undoes it all in one place: its routes are withdrawn, and
+		// the pod, the one this restore ran in only, is disposed of so its
+		// replacement restores again; the capture is not at fault.
+		pub := c.beginPublish(ctx, publishEnd{
+			failed: func(cause error) {
+				if observe {
+					c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreNotRun, cause, 0, log)
+				}
+				log.WithError(cause).Warn("CRIU auto-restore: restored, not published; disposing of the pod so its replacement restores again")
+				record(func(d map[string]string) bool { return recordFailure(d, id, false, cause) })
+				a.disposeFailedPlaceholder(context.WithoutCancel(ctx), ns, pod, uid, container, log)
+			},
+			restored: func() {
+				if observe {
+					log.WithField("duration", took.Round(time.Millisecond).String()).Info("CRIU auto-restore: restored")
+					c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, took, log)
+				}
+			},
+		}, log)
+		defer pub.undoUnlessCommitted()
+		pub.claims(laterRegs)
+		routed = true // the publication's undo releases the claims
+		if werr := pub.routes(laterRegs); werr != nil {
+			return
+		}
+		// Before the commit, each a step with its undo: the agent's record
+		// of the restore, which the restored-pod watch acts on, and the
+		// group record naming the pod, which verification reads. Written
+		// first, an agent that stops after the mark leaves both behind
+		// for its successor; the commit is the mark alone. A record that
+		// exists is the earlier agent's, kept as it is (and not undone);
+		// a restore recorded failed does not verify the capture.
+		if !recorded {
+			rec = restoreRecord{Checkpoint: id, Container: container, Namespace: ns, Pod: pod, At: time.Now().UTC()}
+			if pub.step(func() error { return writeLoneRestoreRecord(c, uid, rec) }, func() {
+				if derr := dropLoneRestoreRecord(c, uid); derr != nil {
+					log.WithError(derr).Warn("CRIU auto-restore: cannot drop the record of a restore that was undone")
+				}
+			}) != nil {
+				return
+			}
+		}
+		// Before the commit, only what its undo puts back exactly: the
+		// group record's naming of the pod. The history and the cleared
+		// counters, which nothing puts back, come after it.
+		entry, now := string(uid)+"/"+container, time.Now()
+		var writer string
+		if groupKey != "" && !rec.Failed {
+			// The write's token keys what it replaced: the undo takes back
+			// this write, not whatever value the record holds then.
+			w := newGroupWriteToken()
+			wrote := false
+			if pub.step(func() error {
+				err := c.updateGroupRecord(context.WithoutCancel(ctx), groupKey, func(d map[string]string) bool {
+					wrote = provisionalRestoredPods(d, id, entry, w, now)
+					return wrote
+				})
+				if apierrors.IsNotFound(err) {
+					return nil // no group record to name the pod in
+				}
+				return err
+			}, func() {
+				if !wrote {
+					return
+				}
+				if uerr := c.updateGroupRecord(context.WithoutCancel(ctx), groupKey, func(d map[string]string) bool {
+					return undoProvisionalRestoredPods(d, w)
+				}); uerr != nil && !apierrors.IsNotFound(uerr) {
+					log.WithError(uerr).Warn("CRIU auto-restore: cannot take the undone restore's pod off the group record")
+				}
+			}) != nil {
+				return
+			}
+			if wrote {
+				writer = w
+			}
+		}
+		_ = pub.commit(func() error {
+			markErr := a.markRestoredConfirmed(context.WithoutCancel(ctx), ns, pod, uid, at, log)
+			if errors.Is(markErr, errMarkUnsettled) {
+				// Keep the restore latched. Running it again could
+				// adopt and revoke the serving worker's own lease.
+				c.attempted.CompareAndSwap(uid, struct{}{}, &pendingLoneMark{
+					record: rec, group: groupKey, writer: writer, at: at,
+				})
+				return fmt.Errorf("%w: %w", errCommitUnsettled, markErr)
+			}
+			return markErr
+		}, func() {
+			// Bookkeeping, after the commit: the restore's history and the
+			// capture's counters cleared. A failure is logged.
+			if groupKey == "" || rec.Failed {
+				return
+			}
+			record(func(d map[string]string) bool {
+				changed := writer != "" && commitProvisionalRestoredPods(d, writer)
+				changed = clearRestoreCounters(d, id) || changed
+				if found {
+					return changed
+				}
+				return recordRestoreHistory(d, id, now, took, uid) || changed
+			})
 		})
-		a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, finished, log)
 		return
 	}
 	if ctx.Err() != nil {
@@ -392,39 +665,6 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 				Annotations: map[string]string{webhook.CRIURestoreAnnotation: id, webhook.CRIURestoreContainerAnnotation: container}}}
 		}
 		c.identityRefused(context.WithoutCancel(ctx), groupKey, id, []*corev1.Pod{refusedPod}, err, func() { c.attempted.Delete(uid) }, log)
-		return
-	}
-	if errors.Is(err, errNotPlaceholder) {
-		// Restored already (by this agent before a restart, which kept its
-		// record), or a pod that runs its own workload: leave it be.
-		log.WithError(err).Warn("CRIU auto-restore: the pod already runs its workload; not restoring, not deleting")
-		// Restored by an agent that stopped before it recorded the restore
-		// (its registration is written above): recorded now as the first
-		// try records it, so the restored-pod watch acts on the engine's
-		// death and removes its route (restored_watch.go). A record that
-		// exists is the earlier agent's, kept as it is. The restore's
-		// duration is not known: none is observed.
-		rec, recorded := c.restoredRecordOf(uid)
-		if !recorded {
-			c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, 0, log)
-			if rerr := c.recordRestore(uid, restoreRecord{Checkpoint: id, Container: container, Namespace: ns, Pod: pod, At: time.Now().UTC()}); rerr != nil {
-				log.WithError(rerr).Warn("CRIU auto-restore: cannot record the restore; its engine is not watched")
-			}
-		}
-		// The group record names the pod whether or not the node's record
-		// exists: an agent that stopped after it wrote that record and
-		// before the group record leaves the capture unverified otherwise
-		// (restored_verify.go). Not for a restore recorded failed: its
-		// engine died, and it does not verify the capture.
-		if !rec.Failed {
-			record(func(d map[string]string) bool { return recordRestored(d, id, string(uid)+"/"+container) })
-		}
-		// The earlier agent's restore finished before its record.
-		at := finished
-		if recorded {
-			at = rec.At
-		}
-		a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, at, log)
 		return
 	}
 	outcome := metrics.RestoreFailed
@@ -618,52 +858,145 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 	log.WithFields(logrus.Fields{"hash": checkpointstore.ShortHash(hash), "checkpoint": checkpointID}).Info("CRIU capture recorded for restore")
 }
 
-// recordLoneRestore keeps the agent's record of a lone restore into pod,
-// which the restored-pod watch acts on (restore_trust.go).
-func (c *criuAutoRestorer) recordLoneRestore(ctx context.Context, ns, pod, id, container string, log *logrus.Entry) {
-	p, err := c.a.kubeClient.CoreV1().Pods(ns).Get(context.WithoutCancel(ctx), pod, metav1.GetOptions{})
-	if err == nil {
-		err = c.recordRestore(p.UID, restoreRecord{Checkpoint: id, Container: container, Namespace: ns, Pod: pod, At: time.Now().UTC()})
-	}
-	if err != nil {
-		log.WithError(err).Warn("CRIU auto-restore: cannot record the restore; its engine is not watched")
-	}
-}
+// writeLoneRestoreRecord and dropLoneRestoreRecord write and drop the
+// agent's record of a lone restore into pod uid (restore_trust.go); tests
+// fail them.
+var (
+	writeLoneRestoreRecord = func(c *criuAutoRestorer, uid types.UID, rec restoreRecord) error { return c.recordRestore(uid, rec) }
+	dropLoneRestoreRecord  = func(c *criuAutoRestorer, uid types.UID) error { return c.dropRestoreRecordErr(uid) }
+)
+
+// markRestoredRetry bounds the retries of markRestored's annotation write:
+// as long as a group record write (groupRecordRetry).
+var markRestoredRetry = struct{ first, most, total time.Duration }{time.Second, 4 * time.Second, time.Minute}
 
 // markRestored annotates restored placeholder ns/pod, pod uid, so a
 // restarted agent does not restore into it again (and, refused, delete
 // it), and lets its readiness pass (restored_condition.go). The annotation
-// comes first: the condition makes the pod Ready, and the pod's start is
-// recorded from the first event that shows it Ready (observePodReady),
-// which must already say the pod was restored. A condition that fails
-// here is set on the pod's next event, from the annotation. Both writes
-// name uid (metadata.uid cannot change, so the API server refuses a patch
-// that names another): a pod replaced since the restore ran is not
-// marked, and is left to its own restore. The annotation holds at, when
-// the restore finished, which the restored-pod watch compares a container
-// restart with (restoredEngineGone): a restart while the restore's
-// bookkeeping ran is after the restore.
-func (a *Agent) markRestored(ctx context.Context, ns, pod string, uid types.UID, at time.Time, log *logrus.Entry) {
-	meta := map[string]any{"annotations": map[string]string{webhook.CRIURestoredAnnotation: at.UTC().Format(time.RFC3339)}}
-	if uid != "" {
-		meta["uid"] = uid
+// comes first, and the condition only once it landed: the condition makes
+// the pod Ready, the pod's start is recorded from the first event that
+// shows it Ready (observePodReady), which must already say the pod was
+// restored, and the condition reconciler sets the condition from the
+// annotation alone. A write that may pass (retriableAPIError) is tried
+// again within markRestoredRetry. One that never lands is returned, with
+// the condition not set: the pod never serves unmarked, and the caller
+// disposes of it as a restore that failed. A condition that fails after
+// the annotation is set on the pod's next event, from the annotation.
+// Both writes are bound to uid (patchPodUID): a pod replaced since the
+// restore ran is not marked, and is left to its own restore (nil). The
+// annotation holds at, when the restore finished, which the restored-pod
+// watch compares a container restart with (restoredEngineGone): a restart
+// while the restore's bookkeeping ran is after the restore.
+func (a *Agent) markRestored(ctx context.Context, ns, pod string, uid types.UID, at time.Time, log *logrus.Entry) error {
+	if err := a.markRestoredConfirmed(ctx, ns, pod, uid, at, log); !errors.Is(err, errRankNotMarked) {
+		return err
 	}
-	patch, err := json.Marshal(map[string]any{"metadata": meta})
-	if err == nil {
-		_, err = a.kubeClient.CoreV1().Pods(ns).Patch(ctx, pod, types.MergePatchType, patch, metav1.PatchOptions{})
+	return nil
+}
+
+var errMarkUnsettled = errors.New("cannot confirm the restored mark")
+
+// restoredMarkLanded checks the mark after a PATCH may have landed.
+// A terminal response can be the reply to a retry. Check the actual
+// UID and stamp before deciding whether publication must be undone.
+// A read outage has a separate, bounded budget.
+func (a *Agent) restoredMarkLanded(ctx context.Context, ns, name string, uid types.UID, stamp string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, markRestoredRetry.total)
+	defer cancel()
+	var cur *corev1.Pod
+	err := retryUntil(ctx, markRestoredRetry.first, markRestoredRetry.most, markRestoredRetry.total, func() (bool, error) {
+		var readErr error
+		pods := a.kubeClient.CoreV1().Pods(ns)
+		cur, readErr = pods.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(readErr) {
+			// Confirm absence independently before undoing a possible commit.
+			cur, readErr = pods.Get(ctx, name, metav1.GetOptions{})
+		}
+		return readErr == nil || apierrors.IsNotFound(readErr), readErr
+	})
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", errMarkUnsettled, err)
+	}
+	if cur == nil || cur.UID != uid || cur.DeletionTimestamp != nil {
+		return false, errRankNotMarked
+	}
+	return cur.Annotations[webhook.CRIURestoredAnnotation] == stamp, nil
+}
+
+// errRankNotMarked: the pod restored into was replaced or is gone, so it
+// was not marked restored (markRestoredConfirmed).
+var errRankNotMarked = errors.New("the pod restored into was replaced or is gone; it is not marked restored")
+
+// markRestoredConfirmed is markRestored that reports a pod replaced or
+// gone as errRankNotMarked: nil only when the pod of UID uid carries the
+// mark. A group restore is restored only when every rank is.
+func (a *Agent) markRestoredConfirmed(ctx context.Context, ns, pod string, uid types.UID, at time.Time, log *logrus.Entry) error {
+	return a.markRestoredWith(ctx, ns, pod, uid, at, false, log)
+}
+
+// markRankRestored is markRestoredConfirmed for a rank of a group restore:
+// the mark keeps the rank's restoring claim, which only the group's
+// commit releases (restoreGroup). A mark is a step of the publication,
+// not its commit: until the commit lands, the claim is what lets the
+// sweep end the rank when the undo cannot (considerRestoringClaim).
+func (a *Agent) markRankRestored(ctx context.Context, ns, pod string, uid types.UID, at time.Time, log *logrus.Entry) error {
+	return a.markRestoredWith(ctx, ns, pod, uid, at, true, log)
+}
+
+// markRestoredWith is markRestoredConfirmed; keepClaim keeps the pod's
+// restore claim, which the mark otherwise replaces.
+func (a *Agent) markRestoredWith(ctx context.Context, ns, pod string, uid types.UID, at time.Time, keepClaim bool, log *logrus.Entry) error {
+	stamp := at.UTC().Format(time.RFC3339)
+	var err error
+	var found, sent bool
+	writeCtx, cancel := context.WithTimeout(ctx, markRestoredRetry.total)
+	defer cancel()
+	rerr := retryUntil(writeCtx, markRestoredRetry.first, markRestoredRetry.most, markRestoredRetry.total, func() (bool, error) {
+		// The mark replaces the restore claim (restore_claim.go), but a
+		// group rank's, which only its group's commit releases.
+		ann := map[string]any{webhook.CRIURestoredAnnotation: stamp}
+		if !keepClaim {
+			ann[restoreClaimAnnotation] = nil
+		}
+		patch := map[string]any{"metadata": map[string]any{"annotations": ann}}
+		var tried bool
+		found, tried, err = a.patchPodUIDFound(writeCtx, ns, pod, uid, types.MergePatchType, patch, "")
+		sent = sent || tried
+		if err != nil && retriableAPIError(err) && !errors.Is(err, errPlaceholderReplaced) && !apierrors.IsConflict(err) {
+			log.WithError(err).Info("CRIU restore: cannot mark the pod restored yet; trying again")
+			return false, err
+		}
+		return true, nil
+	})
+	if rerr != nil {
+		err = rerr
+	}
+	if sent && uid != "" && (err != nil || !found) {
+		landed, checkErr := a.restoredMarkLanded(ctx, ns, pod, uid, stamp)
+		if checkErr != nil {
+			return fmt.Errorf("mark pod %s/%s restored: %w", ns, pod, checkErr)
+		}
+		if landed {
+			found, err = true, nil
+		} else if err == nil {
+			return fmt.Errorf("pod %s/%s does not carry the restored mark", ns, pod)
+		}
 	}
 	switch {
-	case apierrors.IsNotFound(err):
-		return
-	case apierrors.IsConflict(err) || apierrors.IsInvalid(err):
-		log.WithError(err).Warn("CRIU restore: the pod was replaced since the restore ran; not marking its replacement restored")
-		return
+	case errors.Is(err, errPlaceholderReplaced):
+		log.WithError(err).WithField("uid", uid).Info("CRIU restore: the pod restored into was replaced; its replacement is not marked restored")
+		return fmt.Errorf("pod %s/%s: %w", ns, pod, errRankNotMarked)
 	case err != nil:
-		log.WithError(err).Warn("CRIU restore: could not mark the pod restored; an agent restart may try it again")
+		log.WithError(err).Error("CRIU restore: could not mark the pod restored; its restored condition is not set")
+		return fmt.Errorf("mark pod %s/%s restored: %w", ns, pod, err)
+	case !found:
+		log.WithField("uid", uid).Info("CRIU restore: the pod restored into is gone; nothing is marked restored")
+		return fmt.Errorf("pod %s/%s: %w", ns, pod, errRankNotMarked)
 	}
 	if err := a.setRestoredCondition(ctx, ns, pod, uid); err != nil {
 		log.WithError(err).Warn("CRIU restore: could not set the pod's restored condition; the agent sets it on the pod's next event")
 	}
+	return nil
 }
 
 // considerReservePIDs raises the next pid of a restore placeholder's pid

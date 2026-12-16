@@ -391,3 +391,44 @@ func TestShareKey_Layout(t *testing.T) {
 		t.Errorf("NIM cache: key %q", r.ShareKey())
 	}
 }
+
+// The NGC CLI writes an artifact org/team/<name>:<version> into
+// <dest>/<name>_v<version>: a ShareKey for an NGC download names that
+// directory, relative to the volume. Other downloaders name none.
+func TestModelDir(t *testing.T) {
+	ngc := func(name, mount, dest string) *corev1.Pod {
+		return &corev1.Pod{Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{{Name: "fetch", Command: []string{"/bin/bash", "-c"},
+				Args:         []string{`ngc registry model download-version --dest "${NGC_MODEL_MOUNT}" "${NGC_MODEL_NAME}"`},
+				Env:          []corev1.EnvVar{{Name: "NGC_MODEL_NAME", Value: name}, {Name: "NGC_MODEL_MOUNT", Value: dest}},
+				VolumeMounts: []corev1.VolumeMount{{Name: "m", MountPath: mount}}}},
+			Containers: []corev1.Container{{Args: []string{"vllm serve /config/models/x"}, VolumeMounts: []corev1.VolumeMount{{Name: "m", MountPath: mount}}}},
+			Volumes:    []corev1.Volume{emptyDir("m")},
+		}}
+	}
+	for _, tc := range []struct {
+		name, mount, dest, want string
+	}{
+		{"org/team/deepseek:hf-1bae", "/config/models", "/config/models", "deepseek_vhf-1bae"},
+		{"org/model:1", "/config/models", "/config/models", "model_v1"},
+		{"org/model", "/config/models", "/config/models", "model"},
+		{"org/team/model:1", "/config", "/config/models", "models/model_v1"},
+	} {
+		r, ok := Resolve(ngc(tc.name, tc.mount, tc.dest), 0)
+		if !ok {
+			t.Fatalf("%s: must resolve", tc.name)
+		}
+		if got := r.ModelDir(); got != tc.want {
+			t.Errorf("%s at %s in %s: model dir %q, want %q (share key %q)", tc.name, tc.dest, tc.mount, got, tc.want, r.ShareKey())
+		}
+	}
+	hf := &corev1.Pod{Spec: corev1.PodSpec{
+		InitContainers: []corev1.Container{{Name: "fetch", Args: []string{"hf download org/m --local-dir /models/x"},
+			VolumeMounts: []corev1.VolumeMount{{Name: "m", MountPath: "/models"}}}},
+		Containers: []corev1.Container{{Args: []string{"vllm serve /models/x"}, VolumeMounts: []corev1.VolumeMount{{Name: "m", MountPath: "/models"}}}},
+		Volumes:    []corev1.Volume{emptyDir("m")},
+	}}
+	if r, _ := Resolve(hf, 0); r.ModelDir() != "" {
+		t.Errorf("hf download: model dir %q, want none", r.ModelDir())
+	}
+}

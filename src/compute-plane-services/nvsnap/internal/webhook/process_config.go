@@ -26,6 +26,8 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
 
 const (
@@ -40,7 +42,7 @@ const (
 	// processConfigNamespace stands for the pod's namespace in an env
 	// value: every instance has its own, and an instance's restore runs in
 	// a new one, which NamesOwnInstance and the Dynamo profile handle.
-	processConfigNamespace = "$(namespace)"
+	processConfigNamespace = nscapture.NamespaceToken
 	// processConfigWhole is the field of a container recorded as one
 	// digest of all its fields (compactContainer).
 	processConfigWhole = "*"
@@ -96,7 +98,7 @@ func ProcessConfig(pod *corev1.Pod) string {
 	kube := kubeDiscoveryComponent(pod)
 	var ns *regexp.Regexp
 	if pod.Namespace != "" {
-		ns = regexp.MustCompile(`(^|[^a-z0-9])` + regexp.QuoteMeta(pod.Namespace) + `([^a-z0-9]|$)`)
+		ns = nscapture.NamespacePattern(pod.Namespace)
 	}
 	byContainer := map[string][]string{}
 	for i := range pod.Spec.Containers {

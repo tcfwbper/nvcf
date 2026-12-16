@@ -1,0 +1,709 @@
+{
+ "apiVersion": "v1",
+ "kind": "Pod",
+ "metadata": {
+  "annotations": {
+   "FUNCTION_NAME": "redacted",
+   "checksum/config-inputs": "redacted",
+   "function-name": "redacted",
+   "icms-cluster-group": "redacted",
+   "icms-request-id": "redacted",
+   "instance-count": "redacted",
+   "nca-id": "redacted",
+   "nvca.nvcf.nvidia.io/storage-sharedstorage-kns-ro-pvc-name": "redacted",
+   "nvca.nvcf.nvidia.io/storage-sharedstorage-secrets-ro-pvc-name": "redacted",
+   "nvcf.nvidia.io/backend": "redacted",
+   "nvcf.nvidia.io/environment": "redacted",
+   "nvcf.nvidia.io/instance-type-name": "redacted",
+   "nvcf.nvidia.io/instance-type-value": "redacted",
+   "nvcf.nvidia.io/region": "redacted",
+   "pod-group-name": "pg-grafana-alloy-00000000-0000-0000-0000-000000000006",
+   "received-resource-type": "Regular"
+  },
+  "generateName": "grafana-alloy-665b47f798-",
+  "labels": {
+   "ENVIRONMENT": "prod",
+   "FUNCTION_ID": "00000000-0000-0000-0000-000000000002",
+   "FUNCTION_VERSION_ID": "00000000-0000-0000-0000-000000000003",
+   "GPU_COUNT": "16",
+   "NCA_ID": "nca-redacted",
+   "app": "grafana-alloy",
+   "dra.nvcf.nvidia.io/nvlink-domain-partition": "xe106e828e4584f0c74x",
+   "environment": "prod",
+   "function-id": "redacted",
+   "function-version-id": "fv-1",
+   "gpu-name": "GB300",
+   "icms-request-id": "redacted",
+   "kai.scheduler/queue": "default-queue",
+   "nca-id": "redacted",
+   "nvca.nvcf.nvidia.io/gxcache-client-inject": "redacted",
+   "nvca.nvcf.nvidia.io/miniservice-name": "redacted",
+   "nvcf.nvidia.io/deployment-id": "redacted",
+   "nvcf.nvidia.io/gpu-specification-id": "redacted",
+   "nvcf.nvidia.io/message-batch-id": "redacted",
+   "performance_class": "GPU.GB300",
+   "pod-template-hash": "665b47f798"
+  },
+  "namespace": "sr-00000000-0000-0000-0000-000000000001",
+  "ownerReferences": [
+   {
+    "apiVersion": "apps/v1",
+    "blockOwnerDeletion": true,
+    "controller": true,
+    "kind": "ReplicaSet",
+    "name": "grafana-alloy-665b47f798",
+    "uid": "redacted"
+   }
+  ]
+ },
+ "spec": {
+  "affinity": {
+   "nodeAffinity": {
+    "requiredDuringSchedulingIgnoredDuringExecution": {
+     "nodeSelectorTerms": [
+      {
+       "matchExpressions": [
+        {
+         "key": "nvidia.com/gpu.clique",
+         "operator": "Exists"
+        },
+        {
+         "key": "nvca.nvcf.nvidia.io/instance-type",
+         "operator": "In",
+         "values": [
+          "GPU.GB300"
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "podAffinity": {
+    "preferredDuringSchedulingIgnoredDuringExecution": [
+     {
+      "podAffinityTerm": {
+       "labelSelector": {
+        "matchExpressions": [
+         {
+          "key": "dra.nvcf.nvidia.io/nvlink-domain-partition",
+          "operator": "Exists"
+         },
+         {
+          "key": "dra.nvcf.nvidia.io/nvlink-domain-partition",
+          "operator": "In",
+          "values": [
+           "xe106e828e4584f0c74x"
+          ]
+         }
+        ]
+       },
+       "topologyKey": "nvidia.com/gpu.clique"
+      },
+      "weight": 100
+     }
+    ]
+   }
+  },
+  "containers": [
+   {
+    "args": [
+     "echo \"=== Grafana Alloy Startup - Environment Variables ===\"\necho \"OTEL_EXPORTER_OTLP_METRICS_PROTOCOL: ${OTEL_EXPORTER_OTLP_METRICS_PROTOCOL}\"\necho \"OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: ${OTEL_EXPORTER_OTLP_METRICS_ENDPOINT}\"\necho \"=======================================================\"\n# otelcol.exporter.otlphttp appends /v1/metrics automatically.\n# Strip any trailing /v1/metrics path from the injected endpoint\n# so the exporter posts to the correct URL without doubling the path.\nOTEL_OTLP_BASE_ENDPOINT=$(echo \"${OTEL_EXPORTER_OTLP_METRICS_ENDPOINT:-}\" | sed 's|/v1/metrics/*$||')\nexport OTEL_OTLP_BASE_ENDPOINT\necho \"OTEL_OTLP_BASE_ENDPOINT (stripped): ${OTEL_OTLP_BASE_ENDPOINT}\"\nexec /bin/alloy run --server.http.listen-addr=0.0.0.0:12345 --storage.path=/var/lib/alloy/data /etc/alloy/config.alloy\n"
+    ],
+    "command": [
+     "/bin/sh",
+     "-c"
+    ],
+    "env": [
+     {
+      "name": "REQUESTS_CA_BUNDLE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "SSL_CERT_FILE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "AWS_CA_BUNDLE",
+      "value": "/etc/ssl/certs/ca-certificates.crt"
+     },
+     {
+      "name": "NIM_SDK_USE_NATIVE_TLS",
+      "value": "1"
+     },
+     {
+      "name": "NIM_SDK_DOWNLOAD_MAX_RETRY_COUNT",
+      "value": "8"
+     },
+     {
+      "name": "NIM_SDK_DOWNLOAD_BACKOFF_INTERVAL_MS",
+      "value": "500"
+     },
+     {
+      "name": "NVCF_REGION",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/region']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCETYPE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/instance-type-name']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCETYPE_VALUE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/instance-type-value']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_BACKEND",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/backend']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_ENV",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/environment']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_NCA_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nca-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['function-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_VERSION_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['function-version-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_NAME",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['function-name']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCE_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['nvca.nvcf.nvidia.io/miniservice-name']"
+       }
+      }
+     }
+    ],
+    "image": "registry.example/alloy:b8ec653c",
+    "imagePullPolicy": "IfNotPresent",
+    "name": "grafana-alloy",
+    "ports": [
+     {
+      "containerPort": 12345,
+      "name": "http",
+      "protocol": "TCP"
+     }
+    ],
+    "resources": {
+     "limits": {
+      "cpu": "500m",
+      "memory": "512Mi"
+     },
+     "requests": {
+      "cpu": "250m",
+      "memory": "256Mi"
+     }
+    },
+    "volumeMounts": [
+     {
+      "mountPath": "/etc/ssl/certs",
+      "name": "merged-certs",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/etc/alloy/config.alloy",
+      "name": "grafana-alloy-config",
+      "readOnly": true,
+      "subPath": "config.alloy"
+     },
+     {
+      "mountPath": "/var/lib/alloy/data",
+      "name": "alloy-data"
+     },
+     {
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "name": "kube-api-access-mqtph",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/run/nvcf/info",
+      "name": "kns-data",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/secrets",
+      "name": "secrets-data",
+      "readOnly": true
+     }
+    ]
+   }
+  ],
+  "dnsPolicy": "None",
+  "enableServiceLinks": true,
+  "imagePullSecrets": [
+   {
+    "name": "worker-sr-00000000-0000-0000-0000-000000000001-regcred-0"
+   },
+   {
+    "name": "workload-sr-00000000-0000-0000-0000-000000000001-regcred-0"
+   }
+  ],
+  "initContainers": [
+   {
+    "command": [
+     "sh",
+     "-c",
+     "# Copy busybox for other containers\ncp /bin/busybox /tools/busybox && chmod +x /tools/busybox\n\n# Simple copy of NVCF certificates (already merged)\ncp -r /etc/ssl/certs/* /merged-certs/\n"
+    ],
+    "env": [
+     {
+      "name": "NVCF_REGION",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/region']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCETYPE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/instance-type-name']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCETYPE_VALUE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/instance-type-value']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_BACKEND",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/backend']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_ENV",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/environment']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_NCA_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nca-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['function-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_VERSION_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['function-version-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_NAME",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['function-name']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCE_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['nvca.nvcf.nvidia.io/miniservice-name']"
+       }
+      }
+     }
+    ],
+    "image": "registry.example/nvcf-proxy-tls-certs:v1.2.14",
+    "imagePullPolicy": "IfNotPresent",
+    "name": "a-toolbox",
+    "resources": {
+     "limits": {
+      "cpu": "50m",
+      "memory": "128Mi"
+     },
+     "requests": {
+      "cpu": "50m",
+      "memory": "128Mi"
+     }
+    },
+    "securityContext": {
+     "allowPrivilegeEscalation": false,
+     "capabilities": {
+      "drop": [
+       "ALL"
+      ]
+     },
+     "readOnlyRootFilesystem": true,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "volumeMounts": [
+     {
+      "mountPath": "/tools",
+      "name": "tools"
+     },
+     {
+      "mountPath": "/merged-certs",
+      "name": "merged-certs"
+     },
+     {
+      "mountPath": "/var/run/nvcf/info",
+      "name": "kns-data",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/secrets",
+      "name": "secrets-data",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "name": "kube-api-access-mqtph",
+      "readOnly": true
+     }
+    ]
+   },
+   {
+    "command": [
+     "sh",
+     "-c",
+     "set -e\necho \"[FAST-MERGE] Starting fast certificate merge operation...\"\n\n# Step 1: Check if inference certificates exist\nINFERENCE_CERTS_FOUND=false\necho \"[FAST-MERGE] Step 1: Checking for inference certificates...\"\nif [ -d \"/extracted/inference\" ]; then\n  CERT_COUNT=$(find /extracted/inference -name \"*.crt\" -o -name \"*.pem\" -o -name \"*.key\" 2>/dev/null | wc -l || echo 0)\n  if [ \"$CERT_COUNT\" -gt 0 ]; then\n    echo \"[FAST-MERGE] Found $CERT_COUNT certificate files from inference container\"\n    INFERENCE_CERTS_FOUND=true\n  fi\nfi\n\nif [ \"$INFERENCE_CERTS_FOUND\" = \"false\" ]; then\n  echo \"[FAST-MERGE] No inference certificates found - NVCF certificates already available from toolbox\"\nelse\n  echo \"[FAST-MERGE] Inference certificates found - merging with NVCF certificates...\"\n\n  # Inference certificate processing  \n  if [ -d \"/extracted/inference\" ]; then\n    echo \"[FAST-MERGE] Processing inference certificates...\"\n    \n    # Copy all inference certificate files (including server.crt/server.key)\n    find \"/extracted/inference\" \\( -name \"*.crt\" -o -name \"*.pem\" -o -name \"*.key\" -o -name \"*.0\" \\) | while read cert_file; do\n      if [ -f \"$cert_file\" ]; then\n        cert_basename=$(basename \"$cert_file\")\n        echo \"[FAST-MERGE] Adding inference cert: $cert_basename\"\n        cp \"$cert_file\" \"/merged-certs/$cert_basename\" 2>/dev/null || true\n        \n        # If it's a CA certificate, also append to bundle (but not server.crt)\n        if grep -q \"BEGIN CERTIFICATE\" \"$cert_file\" 2>/dev/null && [ \"$cert_basename\" != \"ca-certificates.crt\" ] && [ \"$cert_basename\" != \"server.crt\" ]; then\n          cat \"$cert_file\" >> /merged-certs/ca-certificates.crt 2>/dev/null || true\n        fi\n      fi\n    done\n    echo \"[FAST-MERGE] Inference certificates processed\"\n  fi\n\n  # Ensure NVCF certs are in the bundle\n  echo \"[FAST-MERGE] Ensuring NVCF certificates are in bundle...\"\n  find /etc/ssl/certs \\( -name \"*.crt\" -o -name \"*.pem\" \\) ! -name \"ca-certificates.crt\" | while read cert_path; do\n    if [ -f \"$cert_path\" ]; then\n      cert_name=$(basename \"$cert_path\")\n      echo \"[FAST-MERGE] Merging NVCF cert: $cert_name\"\n      cat \"$cert_path\" >> /merged-certs/ca-certificates.crt 2>/dev/null || true\n    fi\n  done\nfi\n\nFINAL_SIZE=$(wc -c < /merged-certs/ca-certificates.crt 2>/dev/null || echo 0)\nCERT_COUNT=$(grep -c \"BEGIN CERTIFICATE\" /merged-certs/ca-certificates.crt 2>/dev/null || echo 0)\necho \"[FAST-MERGE] *** MERGE COMPLETE *** Size: $FINAL_SIZE bytes, Certs: $CERT_COUNT\"\n"
+    ],
+    "env": [
+     {
+      "name": "NVCF_REGION",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/region']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCETYPE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/instance-type-name']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCETYPE_VALUE",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/instance-type-value']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_BACKEND",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/backend']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_ENV",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nvcf.nvidia.io/environment']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_NCA_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['nca-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['function-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_VERSION_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['function-version-id']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_FUNCTION_NAME",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.annotations['function-name']"
+       }
+      }
+     },
+     {
+      "name": "NVCF_INSTANCE_ID",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.labels['nvca.nvcf.nvidia.io/miniservice-name']"
+       }
+      }
+     }
+    ],
+    "image": "registry.example/nvcf-proxy-tls-certs:v1.2.14",
+    "imagePullPolicy": "IfNotPresent",
+    "name": "fast-merge-certs",
+    "resources": {
+     "limits": {
+      "cpu": "100m",
+      "memory": "128Mi"
+     },
+     "requests": {
+      "cpu": "100m",
+      "memory": "128Mi"
+     }
+    },
+    "securityContext": {
+     "allowPrivilegeEscalation": false,
+     "capabilities": {
+      "drop": [
+       "ALL"
+      ]
+     },
+     "readOnlyRootFilesystem": true,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "volumeMounts": [
+     {
+      "mountPath": "/merged-certs",
+      "name": "merged-certs"
+     },
+     {
+      "mountPath": "/extracted",
+      "name": "extracted"
+     },
+     {
+      "mountPath": "/var/run/nvcf/info",
+      "name": "kns-data",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/secrets",
+      "name": "secrets-data",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "name": "kube-api-access-mqtph",
+      "readOnly": true
+     }
+    ]
+   }
+  ],
+  "preemptionPolicy": "PreemptLowerPriority",
+  "priority": 0,
+  "restartPolicy": "Always",
+  "schedulerName": "kai-scheduler",
+  "securityContext": {},
+  "serviceAccount": "miniservice-instance-permissions",
+  "serviceAccountName": "miniservice-instance-permissions",
+  "terminationGracePeriodSeconds": 30,
+  "tolerations": [
+   {
+    "effect": "NoExecute",
+    "key": "node.kubernetes.io/not-ready",
+    "operator": "Exists",
+    "tolerationSeconds": 300
+   },
+   {
+    "effect": "NoExecute",
+    "key": "node.kubernetes.io/unreachable",
+    "operator": "Exists",
+    "tolerationSeconds": 300
+   },
+   {
+    "effect": "NoSchedule",
+    "key": "nvidia.com/gpu",
+    "operator": "Exists"
+   }
+  ],
+  "volumes": [
+   {
+    "emptyDir": {
+     "medium": "Memory",
+     "sizeLimit": "25Mi"
+    },
+    "name": "tools"
+   },
+   {
+    "emptyDir": {
+     "medium": "Memory",
+     "sizeLimit": "25Mi"
+    },
+    "name": "extracted"
+   },
+   {
+    "emptyDir": {
+     "medium": "Memory",
+     "sizeLimit": "25Mi"
+    },
+    "name": "merged-certs"
+   },
+   {
+    "configMap": {
+     "defaultMode": 420,
+     "name": "grafana-alloy-config"
+    },
+    "name": "grafana-alloy-config"
+   },
+   {
+    "emptyDir": {},
+    "name": "alloy-data"
+   },
+   {
+    "name": "kube-api-access-mqtph",
+    "projected": {
+     "defaultMode": 420,
+     "sources": [
+      {
+       "serviceAccountToken": {
+        "expirationSeconds": 3607,
+        "path": "token"
+       }
+      },
+      {
+       "configMap": {
+        "items": [
+         {
+          "key": "ca.crt",
+          "path": "ca.crt"
+         }
+        ],
+        "name": "kube-root-ca.crt"
+       }
+      },
+      {
+       "downwardAPI": {
+        "items": [
+         {
+          "fieldRef": {
+           "apiVersion": "v1",
+           "fieldPath": "metadata.namespace"
+          },
+          "path": "namespace"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "kns-data",
+    "persistentVolumeClaim": {
+     "claimName": "nvcf-kns-data-ro"
+    }
+   },
+   {
+    "name": "secrets-data",
+    "persistentVolumeClaim": {
+     "claimName": "nvcf-secrets-data-ro"
+    }
+   }
+  ]
+ }
+}

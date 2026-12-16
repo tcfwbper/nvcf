@@ -113,7 +113,10 @@ static void up(void)
     keep(fd0, 1);
     keep(ev0, 1);
 }
-__attribute__((constructor)) static void init(void) { up(); }
+/* LATE: NCCL has no context yet when the scan's first look at its list
+ * comes; it opens its first one (device file, mapping, event file) during
+ * the scan, after that look. */
+__attribute__((constructor)) static void init(void) { if (!getenv("LATE")) up(); }
 
 /* FENCE_REFUSE: the fence refuses with that reply (a context it could not
  * record, say: "err not capturable: shim_oom ..."). */
@@ -162,7 +165,8 @@ int nvsnap_ibv_doom_if_fenced(void) { shim_doom_calls++; return 1; }
 #ifndef OLD
 int nvsnap_ibv_fds(int *fds, int max)
 {
-    static int calls;
+    static int calls, late;
+    if (getenv("LATE") && !late++) { up(); return 0; }  /* the list as it was before the open */
     /* FLIP: every other call finds no device, as if NCCL had just closed
      * one, and its number might have gone to another user. */
     if (fd0 < 0 || (getenv("FLIP") && calls++ % 2)) return 0;
@@ -459,11 +463,12 @@ int main(int argc, char **argv)
     printf("scanned=%d pause_open=%d pause_mapped=%d\n", scanned, o, m);
     char rep[GPUSHARE_REPLY_MAX];
     do_py(rep, sizeof(rep), mx_py, sizeof(mx_py), "mx", "pause", "");
-    printf("mx_pause_ok=%d\n", !strncmp(rep, "ok", 2));
+    printf("mx_pause_ok=%d mx_pause_busy=%d mx_pause_rdma=%d\n", !strncmp(rep, "ok", 2), !strncmp(rep, "err busy", 8),
+           strstr(rep, "RDMA device file(s) still open") != NULL);
     do_quiesce(rep, sizeof(rep));
     int q = !strcmp(rep, "ok quiesced");
-    printf("quiesce_ok=%d quiesce_shim_oom=%d quiesce_busy=%d\n", q, strstr(rep, "shim_oom") != NULL,
-           !strncmp(rep, "err busy", 8));
+    printf("quiesce_ok=%d quiesce_shim_oom=%d quiesce_busy=%d quiesce_rdma=%d\n", q, strstr(rep, "shim_oom") != NULL,
+           !strncmp(rep, "err busy", 8), strstr(rep, "RDMA device file(s) open") != NULL);
     /* After a quiesce, the paths that let the app run without a release. */
     int *opens = dlsym(RTLD_DEFAULT, "shim_opens");
     void *h = strcmp(c, "noshim") ? dlopen(argv[2], RTLD_NOW | RTLD_NOLOAD) : NULL;
@@ -857,6 +862,39 @@ class RdmaNCCL(unittest.TestCase):
     def test_a_list_that_changes_during_the_check_leaves_nothing_out(self):
         out = self.probe("owned", FLIP="1")
         self.assertEqual((out["pause_open"], out["pause_mapped"]), ("2", "1"), out)
+
+    def test_a_list_that_changes_during_the_quiesce_is_busy_not_named(self):
+        # NCCL opening or closing a device while "quiesce" scans: the
+        # count of every file is no finding about what the code holds,
+        # only a moment's. The quiesce refuses busy (the tool tries again,
+        # the agent reads it transient), never with the named RDMA reply
+        # the agent reads as structural.
+        out = self.probe("owned", FLIP="1")
+        self.assertEqual((out["quiesce_ok"], out["quiesce_busy"], out["quiesce_rdma"]), ("0", "1", "0"), out)
+        out = self.probe("foreignfd")
+        self.assertEqual((out["quiesce_ok"], out["quiesce_busy"], out["quiesce_rdma"]), ("0", "0", "1"), out)
+
+    def test_a_list_that_changes_during_the_pause_check_is_busy_not_named(self):
+        # Review: the pause's check of the process's files read the count
+        # of a scan that never held still as RDMA held, and failed the
+        # pause with the named reply. As quiesce: busy, never named.
+        out = self.probe("owned", FLIP="1")
+        self.assertEqual((out["mx_pause_ok"], out["mx_pause_busy"], out["mx_pause_rdma"]), ("0", "1", "0"), out)
+        out = self.probe("foreignfd")
+        self.assertEqual((out["mx_pause_ok"], out["mx_pause_busy"], out["mx_pause_rdma"]), ("0", "0", "1"), out)
+
+    def test_nccls_first_context_opened_during_the_scan_is_not_foreign(self):
+        # NCCL had no RDMA when the scan first looked at its list, and
+        # opened its first context (a device file, its mapping, an event
+        # file) during the scan. An empty first look is no reason not to
+        # look again: the list changed, so the scan is taken again until
+        # the list holds still, and NCCL's files are left out. Counted as
+        # another user's, they made the quiesce refuse with the named RDMA
+        # reply, which the agent records as a property of the workload.
+        out = self.probe("owned", LATE="1")
+        self.assertEqual((out["scanned"], out["pause_open"], out["pause_mapped"]), ("1", "0", "0"),
+                         "NCCL's first context, opened during the scan, was counted as another user's: %s" % out)
+        self.assertEqual((out["quiesce_ok"], out["quiesce_rdma"]), ("1", "0"), out)
 
     def test_a_mapping_of_nccls_device_without_its_file_is_not_seen(self):
         # rdma-core unmaps at close, so another user leaves none; if one is

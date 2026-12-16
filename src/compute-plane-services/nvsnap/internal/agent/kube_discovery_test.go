@@ -62,7 +62,7 @@ func workerSpec(ip string) map[string]any {
 		}},
 		"model_cards": map[string]any{"qwen/backend/generate/1c4c": map[string]any{
 			"card_json": map[string]any{
-				"display_name": "Qwen 1.2.3.4",
+				"display_name": "Qwen 1.2.3",
 				"extra_files":  []any{map[string]any{"path": "http://" + ip + ":9090/v1/metadata/qwen/tokenizer.json"}},
 			},
 		}},
@@ -79,87 +79,65 @@ func workerCR(ns, name, ownerName, ownerUID string, controller bool, spec map[st
 	return u
 }
 
+// noServices is a Kubernetes client with no objects.
+func noServices() *k8sfake.Clientset { return k8sfake.NewSimpleClientset() }
+
 func fakeDyn(objs ...runtime.Object) *dynamicfake.FakeDynamicClient {
 	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{dynamoWorkerMetadata: "DynamoWorkerMetadataList"}, objs...)
 }
 
-// moveIn moves old to new in the string s, as movePodAddresses moves a
-// registration's strings.
-func moveIn(t *testing.T, s string, old, new []string) string {
-	t.Helper()
-	raw, _ := json.Marshal(map[string]any{"transport": map[string]any{"k": s}})
-	v, err := movePodAddresses(raw, old, new)
-	if err != nil {
-		t.Fatalf("movePodAddresses(%q): %v", s, err)
-	}
-	return v["transport"].(map[string]any)["k"].(string)
+// movePodAddresses moves spec by registrationSchema from a pod with
+// addresses old to one with addresses new, in one namespace.
+func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, error) {
+	return moveRegistration(spec, podIdentity{IPs: old, Namespace: "a"}, podIdentity{IPs: new, Namespace: "a"})
 }
 
+// withTransport is workerSpec(ip) with its endpoint's transport s.
+func withTransport(ip, s string) json.RawMessage {
+	spec := workerSpec(ip)
+	spec["data"].(map[string]any)["endpoints"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["transport"] = map[string]any{"tcp": s}
+	raw, _ := json.Marshal(spec)
+	return raw
+}
+
+// transportOf is the endpoint's transport of a moved workerSpec.
+func transportOf(v map[string]any) string {
+	return v["data"].(map[string]any)["endpoints"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["transport"].(map[string]any)["tcp"].(string)
+}
+
+// An addr leaf's host moves when it is the captured pod's address, in
+// any of its forms; the path after it is the server's and is kept.
+// Anything else in an addr leaf refuses the restore: another address, a
+// host that only contains the pod's address, a query, a second endpoint
+// in the same string.
 func TestMovePodAddressesWholeAddressOnly(t *testing.T) {
+	old, nw := []string{"10.0.0.1", "fd00::5"}, []string{"10.9.9.9", "fd00:1::7"}
 	for _, tc := range []struct{ in, want string }{
 		{"10.0.0.1:80/x", "10.9.9.9:80/x"},
 		{"tcp://10.0.0.1:5", "tcp://10.9.9.9:5"},
-		{"10.0.0.12:80", "10.0.0.12:80"},                     // a longer address
-		{"110.0.0.1:80", "110.0.0.1:80"},                     // a longer address
-		{"10.0.0.1.5", "10.0.0.1.5"},                         // not an address
-		{"a10.0.0.1", "a10.0.0.1"},                           // not a host
-		{"10.0.0.1:80/10.0.0.1/x", "10.9.9.9:80/10.0.0.1/x"}, // the host only, not the path
-		{"http://10.0.0.1:9/v1/10.0.0.1/t?h=10.0.0.1", "http://10.9.9.9:9/v1/10.0.0.1/t?h=10.0.0.1"},
+		{"10.0.0.1:80/v1/qwen", "10.9.9.9:80/v1/qwen"},
+		{"http://10.0.0.1:9/v1/qwen/t", "http://10.9.9.9:9/v1/qwen/t"},
+		{"10.0.0.1:80/10.0.0.1/x", "10.9.9.9:80/10.0.0.1/x"}, // a path is the server's
+		{"[fd00:0::5]:1/x", "[fd00:1::7]:1/x"},
+		{"[::ffff:10.0.0.1]:1/x", "[::ffff:10.9.9.9]:1/x"},
 	} {
-		// The other addresses are the destination's too: only what moves is
-		// at issue here, not what foreignAddress refuses.
-		if got := moveIn(t, tc.in, []string{"10.0.0.1"}, []string{"10.9.9.9", "10.0.0.12", "110.0.0.1"}); got != tc.want {
+		v, err := movePodAddresses(withTransport("10.0.0.1", tc.in), old, nw)
+		if err != nil {
+			t.Errorf("%q: %v", tc.in, err)
+			continue
+		}
+		if got := transportOf(v); got != tc.want {
 			t.Errorf("moved %q = %q, want %q", tc.in, got, tc.want)
 		}
 	}
-	if got := moveIn(t, "[fd00:0::5]:1/fd00::5", []string{"fd00::5"}, []string{"fd00:1::7"}); got != "[fd00:1::7]:1/fd00::5" {
-		t.Errorf("moved IPv6 = %q", got)
-	}
-}
-
-// The host a peer connects to is found in a URL (its host only) or at the
-// head of a transport string: an address in any of its forms, a name, or
-// a host that cannot be told (an IPv6 address with its port and no
-// brackets). Other text names none.
-func TestEndpointHost(t *testing.T) {
-	for _, tc := range []struct {
-		in        string
-		transport bool
-		want      string
-	}{
-		{"tcp://10.0.0.1:5/1.2.3/4.5.6.7.8", false, "10.0.0.1"},
-		{"http://10.0.0.5:9/v1/10.0.0.6/x?h=10.0.0.7", false, "10.0.0.5"},
-		{"http://u@10.0.0.5/x", false, "10.0.0.5"},
-		{"[fd00:0::5]:44325/x", true, "fd00::5"},
-		{"tcp://[fd00::5]:1", false, "fd00::5"},
-		{"fd00::5:44325/x", true, "unclear"},
-		{"at 12:34:56", true, "unclear"}, // text before a port: a host it cannot tell, refused
-		{"at 12h34", true, "none"},
-		{"10.0.0.5:9090", true, "10.0.0.5"},
-		{"10.0.0.5:9090", false, "none"},
-		{"::ffff:10.0.0.5", true, "mapped 10.0.0.5"},
-		{"[::ffff:a00:5]:1", true, "mapped 10.0.0.5"},
-		{"worker-old:44325/x", true, "name"},
-		{"http://worker-old/tokenizer.json", false, "name"},
-		{"Zmq", true, "none"},
-		{"Worker [fd00::5]", false, "none"},
+	for _, s := range []string{
+		"10.0.0.12:80", "110.0.0.1:80", "10.0.0.1.5:80", "a10.0.0.1:80", "10.0.0.1", "http://worker-old/tokenizer.json",
+		"http://10.0.0.1:9/t?h=10.0.0.1", "http://10.0.0.1:9/a http://10.0.0.1:10/b", "10.0.0.1:44325?reply=10.0.0.9:1",
+		"u@10.0.0.1:5", "fd00::5:44325/x", "10.0.0.1:080/x", "10.0.0.1:0/x", "[fe80::1%eth0]:1",
 	} {
-		h, ok := endpointHost(tc.in, tc.transport)
-		got := "none"
-		switch {
-		case !ok:
-		case h.kind == hostName:
-			got = "name"
-		case h.kind == hostUnclear:
-			got = "unclear"
-		case h.mapped:
-			got = "mapped " + h.addr.String()
-		default:
-			got = h.addr.String()
-		}
-		if got != tc.want {
-			t.Errorf("endpointHost(%q, %v) = %s, want %s", tc.in, tc.transport, got, tc.want)
+		if _, err := movePodAddresses(withTransport("10.0.0.1", s), old, nw); err == nil {
+			t.Errorf("%q: restored; want refused", s)
 		}
 	}
 }
@@ -175,7 +153,7 @@ func TestMovePodAddresses(t *testing.T) {
 	// The model card's files are fetched from the worker's system port by
 	// a frontend that has not loaded the model.
 	for _, want := range []string{`"tcp":"10.9.9.9:44325/1c4c47d2f1de51/generate"`, `"endpoint":"tcp://10.9.9.9:34203"`,
-		`"path":"http://10.9.9.9:9090/v1/metadata/qwen/tokenizer.json"`, `"display_name":"Qwen 1.2.3.4"`} {
+		`"path":"http://10.9.9.9:9090/v1/metadata/qwen/tokenizer.json"`, `"display_name":"Qwen 1.2.3"`} {
 		if !strings.Contains(s, want) {
 			t.Errorf("spec lacks %s: %s", want, s)
 		}
@@ -186,34 +164,32 @@ func TestMovePodAddresses(t *testing.T) {
 	}
 }
 
-// An IPv6 address written with its low 32 bits as a dotted quad moves as
-// the IPv6 address it is: its embedded IPv4 text is not moved first as
-// the captured pod's IPv4 address, which would leave an address neither
-// pod has and refuse the registration.
+// An IPv6 address written with its low 32 bits as a dotted quad is the
+// IPv6 address it is: captured as the pod's own, and moved whole.
 func TestMovePodAddressesMixedNotationIPv6(t *testing.T) {
-	raw, _ := json.Marshal(map[string]any{"transport": map[string]any{"tcp": "[2001:db8::10.0.0.1]:8000/path"}})
-	if other := foreignAddress(raw, []string{"10.0.0.1", "2001:db8::a00:1"}); other != "" {
-		t.Fatalf("the capture would refuse the registration (%s)", other)
+	raw := withTransport("10.0.0.1", "[2001:db8::10.0.0.1]:8000/path")
+	own := podIdentity{IPs: []string{"10.0.0.1", "2001:db8::a00:1"}, Namespace: "a"}
+	if _, err := moveRegistration(raw, own, own); err != nil {
+		t.Fatalf("the capture would refuse the registration: %v", err)
 	}
 	got, err := movePodAddresses(raw, []string{"10.0.0.1", "2001:db8::a00:1"}, []string{"10.0.0.2", "fd00::2"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ := json.Marshal(got)
-	if want := `"tcp":"[fd00::2]:8000/path"`; !strings.Contains(string(b), want) {
-		t.Errorf("spec lacks %s: %s", want, b)
+	if got := transportOf(got); got != "[fd00::2]:8000/path" {
+		t.Errorf("moved to %q, want [fd00::2]:8000/path", got)
 	}
 }
 
 func TestRegistrationsOf(t *testing.T) {
 	ctx := context.Background()
 	pod := kubeRank("a", "worker-x", "u1", "10.0.0.1", "kubernetes")
-	a := &Agent{dynClient: fakeDyn(
+	a := &Agent{kubeClient: noServices(), dynClient: fakeDyn(
 		workerCR("a", "worker-x", "worker-x", "u1", true, workerSpec("10.0.0.1")),
 		workerCR("a", "worker-x-sidecar", "worker-x", "u1", false, workerSpec("10.0.0.1")),
 		workerCR("a", "worker-y", "worker-y", "u2", true, workerSpec("10.0.0.2")), // another pod's
 	)}
-	got, err := a.registrationsOf(ctx, pod)
+	got, err := a.registrationsOf(ctx, pod, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,21 +217,21 @@ func TestRegistrationsOfFailsClosed(t *testing.T) {
 		want string
 	}{
 		{"no client", &Agent{}, kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "no client"},
-		{"not registered", &Agent{dynClient: fakeDyn()}, kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "has not registered"},
-		{"no address", &Agent{dynClient: fakeDyn()}, kubeRank("a", "w", "u1", "", "kubernetes"), "no IPv4"},
-		{"another address", &Agent{dynClient: fakeDyn(workerCR("a", "w", "w", "u1", true, workerSpec("10.0.0.7")))},
-			kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "serves at 10.0.0.7"},
-		{"a URL at another address", &Agent{dynClient: fakeDyn(workerCR("a", "w", "w", "u1", true, func() map[string]any {
+		{"not registered", &Agent{kubeClient: noServices(), dynClient: fakeDyn()}, kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "has not registered"},
+		{"no address", &Agent{kubeClient: noServices(), dynClient: fakeDyn()}, kubeRank("a", "w", "u1", "", "kubernetes"), "no IPv4"},
+		{"another address", &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w", "w", "u1", true, workerSpec("10.0.0.7")))},
+			kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "10.0.0.7 is not the captured pod's address"},
+		{"a URL at another address", &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w", "w", "u1", true, func() map[string]any {
 			s := workerSpec("10.0.0.1")
 			card := s["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
 			card["extra_files"] = []any{map[string]any{"path": "http://10.0.0.8:9090/x"}}
 			return s
-		}()))}, kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "serves at 10.0.0.8"},
-		{"misnamed", &Agent{dynClient: fakeDyn(workerCR("a", "other", "w", "u1", true, workerSpec("10.0.0.1")))},
+		}()))}, kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "10.0.0.8 is not the captured pod's address"},
+		{"misnamed", &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "other", "w", "u1", true, workerSpec("10.0.0.1")))},
 			kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "not named after it"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := tc.a.registrationsOf(ctx, tc.pod); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if _, err := tc.a.registrationsOf(ctx, tc.pod, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("err = %v, want %q", err, tc.want)
 			}
 		})
@@ -263,7 +239,7 @@ func TestRegistrationsOfFailsClosed(t *testing.T) {
 }
 
 func TestRecordRegistrationsSkipsOtherRanks(t *testing.T) {
-	a := &Agent{dynClient: fakeDyn(workerCR("a", "w1", "w1", "u1", true, workerSpec("10.0.0.1")))}
+	a := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w1", "w1", "u1", true, workerSpec("10.0.0.1")))}
 	data, err := a.recordRegistrations(context.Background(), []*corev1.Pod{
 		kubeRank("a", "w0", "u0", "10.0.0.0", "etcd"),
 		kubeRank("a", "w1", "u1", "10.0.0.1", "kubernetes"),
@@ -278,7 +254,7 @@ func TestRecordRegistrationsSkipsOtherRanks(t *testing.T) {
 
 func TestWriteRegistrations(t *testing.T) {
 	ctx := context.Background()
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
 	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes")})
 	if err != nil {
 		t.Fatal(err)
@@ -287,7 +263,7 @@ func TestWriteRegistrations(t *testing.T) {
 	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
 	placeholder := kubeRank("b", "w-new", "u-new", "10.0.0.2", "kubernetes")
 	write := func() error {
-		later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{placeholder})
+		later, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{placeholder})
 		if err != nil {
 			return err
 		}
@@ -316,7 +292,7 @@ func TestWriteRegistrations(t *testing.T) {
 
 func TestWriteRegistrationsFailsClosed(t *testing.T) {
 	ctx := context.Background()
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
 	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes")})
 	if err != nil {
 		t.Fatal(err)
@@ -324,27 +300,27 @@ func TestWriteRegistrationsFailsClosed(t *testing.T) {
 	placeholder := kubeRank("b", "w-new", "u-new", "10.0.0.2", "kubernetes")
 	// Another pod's object of that name.
 	taken := &Agent{dynClient: fakeDyn(workerCR("b", "w-new", "w-new", "u-other", true, workerSpec("10.0.0.3"))), kubeClient: k8sfake.NewSimpleClientset()}
-	if _, err := taken.writeRegistrations(ctx, record, []*corev1.Pod{placeholder}); err == nil {
+	if _, err := taken.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{placeholder}); err == nil {
 		t.Error("overwrote another pod's registration")
 	}
 	// A Kubernetes rank whose capture kept nothing.
-	if _, err := (&Agent{dynClient: fakeDyn()}).writeRegistrations(ctx, map[string]string{}, []*corev1.Pod{placeholder}); err == nil {
+	if _, err := (&Agent{kubeClient: noServices(), dynClient: fakeDyn()}).writeRegistrations(ctx, "attempt-1", map[string]string{}, []*corev1.Pod{placeholder}); err == nil {
 		t.Error("restored a Kubernetes rank without its registration")
 	}
 	// An etcd rank needs nothing.
-	if _, err := (&Agent{}).writeRegistrations(ctx, map[string]string{}, []*corev1.Pod{kubeRank("b", "e", "u", "10.0.0.4", "etcd")}); err != nil {
+	if _, err := (&Agent{}).writeRegistrations(ctx, "attempt-1", map[string]string{}, []*corev1.Pod{kubeRank("b", "e", "u", "10.0.0.4", "etcd")}); err != nil {
 		t.Errorf("etcd rank: %v", err)
 	}
 	// No address yet.
 	noIP := kubeRank("b", "w-new", "u-new", "", "kubernetes")
-	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset()}).writeRegistrations(ctx, record, []*corev1.Pod{noIP}); err == nil {
+	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset()}).writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{noIP}); err == nil {
 		t.Error("wrote a registration without the placeholder's address")
 	}
 }
 
 func TestWriteRegistrationsRefusesASecondReplica(t *testing.T) {
 	ctx := context.Background()
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
 	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes")})
 	if err != nil {
 		t.Fatal(err)
@@ -354,26 +330,26 @@ func TestWriteRegistrationsRefusesASecondReplica(t *testing.T) {
 	other := kubeRank("c", "w-3", "u-3", "10.0.0.4", "kubernetes")
 	kc := k8sfake.NewSimpleClientset(first, second, other)
 	a := &Agent{dynClient: fakeDyn(), kubeClient: kc}
-	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{first}); err != nil {
+	if _, err := a.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{first}); err != nil {
 		t.Fatal(err)
 	}
 	// Its own again: fine.
-	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{first}); err != nil {
+	if _, err := a.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{first}); err != nil {
 		t.Errorf("rewrite of its own: %v", err)
 	}
 	// Another replica of the same capture in the namespace: refused.
-	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{second}); err == nil || !strings.Contains(err.Error(), "7965170713353809") {
+	if _, err := a.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{second}); err == nil || !strings.Contains(err.Error(), "7965170713353809") {
 		t.Errorf("err = %v, want the shared instance ID refused", err)
 	}
 	// In another namespace the IDs are free: a frontend lists its own.
-	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{other}); err != nil {
+	if _, err := a.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{other}); err != nil {
 		t.Errorf("another namespace: %v", err)
 	}
 	// The first replica gone: its claim is taken over.
 	if err := kc.CoreV1().Pods("b").Delete(ctx, "w-1", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: kc}).writeRegistrations(ctx, record, []*corev1.Pod{second}); err != nil {
+	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: kc}).writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{second}); err != nil {
 		t.Errorf("after the holder went: %v", err)
 	}
 }
@@ -386,13 +362,13 @@ func TestClaimInstanceIDIsExclusive(t *testing.T) {
 	p2 := kubeRank("b", "w-2", "u-2", "10.0.0.3", "kubernetes")
 	kc := k8sfake.NewSimpleClientset(p1, p2)
 	a := &Agent{kubeClient: kc}
-	if err := a.claimInstanceID(ctx, p1, "42"); err != nil {
+	if err := a.claimInstanceID(ctx, "attempt-1", p1, "42"); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.claimInstanceID(ctx, p2, "42"); err == nil {
+	if err := a.claimInstanceID(ctx, "attempt-1", p2, "42"); err == nil {
 		t.Error("a second live pod claimed the same instance ID")
 	}
-	if err := a.claimInstanceID(ctx, p1, "42"); err != nil {
+	if err := a.claimInstanceID(ctx, "attempt-1", p1, "42"); err != nil {
 		t.Errorf("its own claim again: %v", err)
 	}
 }
@@ -405,19 +381,19 @@ func TestWriteRegistrationsIgnoresTheTerminatingSource(t *testing.T) {
 	now := metav1.Now()
 	srcPod.DeletionTimestamp = &now
 	cr := workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1"))
-	record, err := (&Agent{dynClient: fakeDyn(cr)}).recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes")})
+	record, err := (&Agent{kubeClient: noServices(), dynClient: fakeDyn(cr)}).recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ph := kubeRank("a", "w-new", "u-new", "10.0.0.2", "kubernetes")
 	a := &Agent{dynClient: fakeDyn(cr), kubeClient: k8sfake.NewSimpleClientset(srcPod, ph)}
-	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{ph}); err != nil {
+	if _, err := a.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{ph}); err != nil {
 		t.Errorf("refused by the terminating source's registration: %v", err)
 	}
 	// The source still running (not terminating): refused.
 	srcPod.DeletionTimestamp = nil
 	b := &Agent{dynClient: fakeDyn(cr), kubeClient: k8sfake.NewSimpleClientset(srcPod, ph)}
-	if _, err := b.writeRegistrations(ctx, record, []*corev1.Pod{ph}); err == nil {
+	if _, err := b.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{ph}); err == nil {
 		t.Error("restored beside the running pod that registers the same IDs")
 	}
 }
@@ -434,17 +410,18 @@ func TestDeleteRegistrations(t *testing.T) {
 	}
 }
 
+// A transport naming a host that is not the pod's own refuses the
+// capture: no restore could move it.
 func TestForeignAddressNamedHost(t *testing.T) {
+	pod := kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes")
 	spec := workerSpec("10.0.0.1")
 	spec["data"].(map[string]any)["endpoints"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["transport"] =
 		map[string]any{"tcp": "worker-0.svc.cluster.local:44325/1c4c/generate"}
-	raw, _ := json.Marshal(spec)
-	if got := foreignAddress(raw, []string{"10.0.0.1"}); got == "" {
-		t.Error("a transport naming a host passed: the restore cannot move it")
+	if _, err := registrationsIn(pod, []unstructured.Unstructured{*workerCR("a", "w-old", "w-old", "u-old", true, spec)}); err == nil {
+		t.Error("a transport naming another host was captured: the restore cannot move it")
 	}
-	raw, _ = json.Marshal(workerSpec("10.0.0.1"))
-	if got := foreignAddress(raw, []string{"10.0.0.1"}); got != "" {
-		t.Errorf("own address flagged: %s", got)
+	if _, err := registrationsIn(pod, []unstructured.Unstructured{*workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1"))}); err != nil {
+		t.Errorf("own address refused: %v", err)
 	}
 }
 
@@ -499,20 +476,6 @@ func TestDeleteRegistrationsPreconditionUID(t *testing.T) {
 	}
 }
 
-func TestForeignAddressURLHostWithoutPort(t *testing.T) {
-	spec := workerSpec("10.0.0.1")
-	spec["data"].(map[string]any)["model_card"] = map[string]any{"tokenizer": map[string]any{"hf_tokenizer_json": map[string]any{"path": "http://worker-old/tokenizer.json"}}}
-	raw, _ := json.Marshal(spec)
-	if got := foreignAddress(raw, []string{"10.0.0.1"}); got == "" {
-		t.Error("a URL naming another host without a port passed")
-	}
-	spec["data"].(map[string]any)["model_card"] = map[string]any{"tokenizer": map[string]any{"hf_tokenizer_json": map[string]any{"path": "http://10.0.0.1/tokenizer.json"}}}
-	raw, _ = json.Marshal(spec)
-	if got := foreignAddress(raw, []string{"10.0.0.1"}); got != "" {
-		t.Errorf("own address without a port flagged: %s", got)
-	}
-}
-
 // containerModeRank is a rank in container discovery mode whose GPU
 // container has no readiness probe: ready while it is a placeholder.
 func containerModeRank(ns, name, uid, ip string) *corev1.Pod {
@@ -527,7 +490,7 @@ func containerModeRank(ns, name, uid, ip string) *corev1.Pod {
 // still read, for its instance IDs too (identity pool).
 func TestRecordRegistrationsOneKey(t *testing.T) {
 	ctx := context.Background()
-	a := &Agent{dynClient: fakeDyn(
+	a := &Agent{kubeClient: noServices(), dynClient: fakeDyn(
 		workerCR("a", "w0", "w0", "u0", true, workerSpec("10.0.0.1")),
 		workerCR("a", "w1", "w1", "u1", true, workerSpec("10.0.0.2")),
 		workerCR("a", "w2", "w2", "u2", true, workerSpec("10.0.0.3")),
@@ -557,7 +520,7 @@ func TestRecordRegistrationsOneKey(t *testing.T) {
 // the restore, and written once the restore succeeded.
 func TestWriteRegistrationsClaimsBeforeWritesAfter(t *testing.T) {
 	ctx := context.Background()
-	src := &Agent{dynClient: fakeDyn(
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(
 		workerCR("a", "lead-old", "lead-old", "u-l", true, workerSpec("10.0.0.1")),
 		workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")),
 	)}
@@ -581,7 +544,7 @@ func TestWriteRegistrationsClaimsBeforeWritesAfter(t *testing.T) {
 	newLeader := containerModeRank("b", "lead-new", "u-L", "10.0.1.1")
 	newLeader.Spec.Containers[0].ReadinessProbe = &corev1.Probe{}
 	ph := []*corev1.Pod{newLeader, containerModeRank("b", "wkr-new", "u-W", "10.0.1.5")}
-	later, err := dst.writeRegistrations(ctx, record, ph)
+	later, err := dst.writeRegistrations(ctx, "attempt-1", record, ph)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -621,11 +584,12 @@ func dualStack(pod *corev1.Pod, v6 string) *corev1.Pod {
 	return pod
 }
 
-// workerSpecV6 is workerSpec that also serves at the IPv6 address v6.
+// workerSpecV6 is workerSpec whose event channel publishes at the IPv6
+// address v6.
 func workerSpecV6(ip, v6 string) map[string]any {
 	spec := workerSpec(ip)
-	for _, e := range spec["data"].(map[string]any)["endpoints"].(map[string]any) {
-		e.(map[string]any)["transport"].(map[string]any)["tcp6"] = "[" + v6 + "]:44325/1c4c47d2f1de51/generate"
+	for _, e := range spec["data"].(map[string]any)["event_channels"].(map[string]any) {
+		e.(map[string]any)["transport"].(map[string]any)["config"].(map[string]any)["endpoint"] = "tcp://[" + v6 + "]:34203"
 	}
 	return spec
 }
@@ -644,7 +608,7 @@ func TestWriteRegistrationsDeferredDualStackFollower(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpecV6("10.0.0.5", "fd00:0::5")))}
+			src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpecV6("10.0.0.5", "fd00:0::5")))}
 			record, err := src.recordRegistrations(ctx, []*corev1.Pod{dualStack(containerModeRank("a", "wkr-old", "u-w", "10.0.0.5"), "fd00::5")})
 			if err != nil {
 				t.Fatal(err)
@@ -655,7 +619,7 @@ func TestWriteRegistrationsDeferredDualStackFollower(t *testing.T) {
 			if tc.dstV6 != "" {
 				dualStack(ph, tc.dstV6)
 			}
-			later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{ph})
+			later, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{ph})
 			if err == nil {
 				err = dst.writeRestoredRegistrations(ctx, later)
 			}
@@ -670,7 +634,7 @@ func TestWriteRegistrationsDeferredDualStackFollower(t *testing.T) {
 				t.Fatalf("write: %v; get: %v", err, gerr)
 			}
 			sb, _ := json.Marshal(got.Object["spec"])
-			if !strings.Contains(string(sb), "[fd00:1::5]:44325") {
+			if !strings.Contains(string(sb), "[fd00:1::5]:34203") {
 				t.Errorf("the advertised IPv6 address is not the destination pod's: %s", sb)
 			}
 			if strings.Contains(string(sb), "fd00:0::5") || strings.Contains(string(sb), "fd00::5]") || strings.Contains(string(sb), "10.0.0.5") {
@@ -722,14 +686,14 @@ func TestWriteRegistrationsDecidesFromTheDestination(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")))}
+			src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")))}
 			record, err := src.recordRegistrations(ctx, []*corev1.Pod{tc.src()})
 			if err != nil {
 				t.Fatal(err)
 			}
 			dyn := fakeDyn()
 			dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
-			later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{tc.dst()})
+			later, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{tc.dst()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -746,49 +710,41 @@ func TestWriteRegistrationsDecidesFromTheDestination(t *testing.T) {
 	}
 }
 
-// A URL in a field a peer does not fetch from, such as a model name, is
-// left as it is: only transports and the model card's file paths move.
-func TestMovePodAddressesLeavesURLShapedNames(t *testing.T) {
+// A data leaf (a model's name) is the restored process's own: copied
+// unchanged, whatever it holds, while the addr leaves move.
+func TestMovePodAddressesURLShapedNamesAreData(t *testing.T) {
 	spec := workerSpec("10.0.0.5")
 	card := spec["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
-	card["display_name"] = "http://[fd00::5]/model"
+	card["display_name"] = "http://worker-old/model"
 	raw, _ := json.Marshal(spec)
-	got, err := movePodAddresses(raw, []string{"10.0.0.5", "fd00::5"}, []string{"10.0.1.5", "fd00::7"})
+	got, err := movePodAddresses(raw, []string{"10.0.0.5"}, []string{"10.0.1.5"})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("a URL-shaped model name stopped the restore: %v", err)
 	}
 	b, _ := json.Marshal(got)
-	if !strings.Contains(string(b), `"display_name":"http://[fd00::5]/model"`) {
-		t.Errorf("the model name changed: %s", b)
+	if !strings.Contains(string(b), `"display_name":"http://worker-old/model"`) {
+		t.Errorf("the model name moved: %s", b)
 	}
 	if !strings.Contains(string(b), `"path":"http://10.0.1.5:9090/`) {
 		t.Errorf("the model card's file did not move: %s", b)
 	}
-	// Nor does such a name stop the restore.
-	card["display_name"] = "http://worker-old/model"
-	raw, _ = json.Marshal(spec)
-	if _, err := movePodAddresses(raw, []string{"10.0.0.5"}, []string{"10.0.1.5"}); err != nil {
-		t.Errorf("a URL-shaped model name stopped the restore: %v", err)
-	}
 }
 
-// Text a peer does not connect to, such as a model card's display name,
-// is left as it is: only transports and URLs are moved.
-func TestMovePodAddressesLeavesOtherText(t *testing.T) {
+// A field the schema does not list, such as a note holding the captured
+// address, refuses the restore (REGISTRATION_SCHEMA_UNKNOWN), and the
+// capture records the registration as not restorable.
+func TestMovePodAddressesRefusesAnUnknownField(t *testing.T) {
 	spec := workerSpec("10.0.0.5")
 	card := spec["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
-	card["display_name"] = "Worker [fd00::5] 10.0.0.5"
+	card["note"] = "Worker [fd00::5] 10.0.0.5"
 	raw, _ := json.Marshal(spec)
-	got, err := movePodAddresses(raw, []string{"10.0.0.5", "fd00::5"}, []string{"10.0.1.5", "fd00::7"})
-	if err != nil {
-		t.Fatal(err)
+	if _, err := movePodAddresses(raw, []string{"10.0.0.5", "fd00::5"}, []string{"10.0.1.5", "fd00::7"}); !errors.Is(err, errRegistrationSchemaUnknown) {
+		t.Errorf("err %v; want REGISTRATION_SCHEMA_UNKNOWN", err)
 	}
-	b, _ := json.Marshal(got)
-	if !strings.Contains(string(b), `"display_name":"Worker [fd00::5] 10.0.0.5"`) {
-		t.Errorf("the display name changed: %s", b)
-	}
-	if !strings.Contains(string(b), `"tcp":"10.0.1.5:44325`) {
-		t.Errorf("the transport did not move: %s", b)
+	pod := kubeRank("a", "w-old", "u-old", "10.0.0.5", "kubernetes")
+	regs, err := registrationsIn(pod, []unstructured.Unstructured{*workerCR("a", "w-old", "w-old", "u-old", true, spec)})
+	if err != nil || !strings.Contains(regs.Unrestorable, "card_json/note") {
+		t.Errorf("capture: %v, unrestorable %q; want captured, not restorable, naming the field", err, regs.Unrestorable)
 	}
 }
 
@@ -799,7 +755,7 @@ func TestWriteRegistrationsAlwaysWaitsForTheRestore(t *testing.T) {
 	ctx := context.Background()
 	srcPod := containerModeRank("a", "wkr-old", "u-w", "10.0.0.5")
 	srcPod.Spec.Containers[0].ReadinessProbe = &corev1.Probe{}
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")))}
 	record, err := src.recordRegistrations(ctx, []*corev1.Pod{srcPod})
 	if err != nil {
 		t.Fatal(err)
@@ -811,7 +767,7 @@ func TestWriteRegistrationsAlwaysWaitsForTheRestore(t *testing.T) {
 	ph.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: ph.Spec.Containers[0].Name, Ready: true}}
 	dyn := fakeDyn()
 	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
-	later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{ph})
+	later, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{ph})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -826,14 +782,15 @@ func TestWriteRegistrationsAlwaysWaitsForTheRestore(t *testing.T) {
 	}
 }
 
-// A model card's tokenizer URL keeps its path: only its host moves. The
-// old address in the path (an opaque segment) is left as it is, and the
-// rewritten URL is fetched from the destination.
-func TestWriteRegistrationsMovesOnlyAURLHost(t *testing.T) {
+// A model card's tokenizer URL names the destination as its host, and
+// keeps its path, which the restored process serves as it was captured:
+// the rewritten URL is fetched from the destination.
+func TestWriteRegistrationsMovesTheURLHostOnly(t *testing.T) {
 	ctx := context.Background()
-	const path = "/v1/metadata/10.0.0.5/tokenizer.json"
+	// The restored process serves the path it was captured with.
+	const path, moved = "/v1/metadata/qwen/tokenizer.json", "/v1/metadata/qwen/tokenizer.json"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != path {
+		if r.URL.Path != moved {
 			http.NotFound(w, r)
 			return
 		}
@@ -844,14 +801,14 @@ func TestWriteRegistrationsMovesOnlyAURLHost(t *testing.T) {
 	spec := workerSpec("10.0.0.5")
 	card := spec["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
 	card["extra_files"] = []any{map[string]any{"path": fmt.Sprintf("http://10.0.0.5:%d%s", port, path)}}
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
 	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "wkr-old", "u-w", "10.0.0.5", "kubernetes")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	dyn := fakeDyn()
 	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
-	later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "127.0.0.1", "kubernetes")})
+	later, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "127.0.0.1", "kubernetes")})
 	if err == nil {
 		err = dst.writeRestoredRegistrations(ctx, later)
 	}
@@ -867,14 +824,14 @@ func TestWriteRegistrationsMovesOnlyAURLHost(t *testing.T) {
 		t.Fatalf("extra_files: %v", files)
 	}
 	u := files[0].(map[string]any)["path"].(string)
-	if want := fmt.Sprintf("http://127.0.0.1:%d%s", port, path); u != want {
+	if want := fmt.Sprintf("http://127.0.0.1:%d%s", port, moved); u != want {
 		t.Fatalf("tokenizer URL %q, want %q", u, want)
 	}
 	// The URL is the fixture's own (checked above): fetch that, with a
 	// deadline, never a host the code under test returned.
 	fctx, fcancel := context.WithTimeout(ctx, 5*time.Second)
 	defer fcancel()
-	req, err := http.NewRequestWithContext(fctx, http.MethodGet, srv.URL+path, http.NoBody)
+	req, err := http.NewRequestWithContext(fctx, http.MethodGet, srv.URL+moved, http.NoBody)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -895,16 +852,16 @@ func TestWriteRegistrationsMovesAnIPv4MappedAddress(t *testing.T) {
 	ctx := context.Background()
 	spec := workerSpec("10.0.0.5")
 	for _, e := range spec["data"].(map[string]any)["endpoints"].(map[string]any) {
-		e.(map[string]any)["transport"].(map[string]any)["tcp6"] = "[::ffff:a00:5]:44325/1c4c47d2f1de51/generate"
+		e.(map[string]any)["transport"].(map[string]any)["tcp"] = "[::ffff:a00:5]:44325/1c4c47d2f1de51/generate"
 	}
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
 	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "wkr-old", "u-w", "10.0.0.5", "kubernetes")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	dyn := fakeDyn()
 	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
-	later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")})
+	later, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")})
 	if err == nil {
 		err = dst.writeRestoredRegistrations(ctx, later)
 	}
@@ -928,11 +885,11 @@ func TestWriteRegistrationsMovesAnIPv4MappedAddress(t *testing.T) {
 // not its pod's: the restore could not move it.
 func TestRegistrationsOfRefusesAForeignIPv6Address(t *testing.T) {
 	ctx := context.Background()
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "w", "w", "u", true, workerSpecV6("10.0.0.5", "fd00::99")))}
-	if _, err := src.registrationsOf(ctx, dualStack(containerModeRank("a", "w", "u", "10.0.0.5"), "fd00::5")); err == nil {
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w", "w", "u", true, workerSpecV6("10.0.0.5", "fd00::99")))}
+	if _, err := src.registrationsOf(ctx, dualStack(containerModeRank("a", "w", "u", "10.0.0.5"), "fd00::5"), nil); err == nil {
 		t.Error("a registration serving at another pod's IPv6 address was captured")
 	}
-	if _, err := src.registrationsOf(ctx, containerModeRank("a", "w", "u", "10.0.0.5")); err == nil {
+	if _, err := src.registrationsOf(ctx, containerModeRank("a", "w", "u", "10.0.0.5"), nil); err == nil {
 		t.Error("a registration serving at an IPv6 address of an IPv4-only pod was captured")
 	}
 }
@@ -950,12 +907,12 @@ func TestWriteRegistrationsAfterRestoreKeyOnly(t *testing.T) {
 		}
 	}
 	ph := containerModeRank("b", "w", "u", "10.0.1.5")
-	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset()}).writeRegistrations(ctx, legacy, []*corev1.Pod{ph}); err == nil {
+	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset()}).writeRegistrations(ctx, "attempt-1", legacy, []*corev1.Pod{ph}); err == nil {
 		t.Error("a record read without the after-restore key restores the rank")
 	}
 	// Both keys for one rank: malformed.
 	both := map[string]string{fmt.Sprintf(kubeRegistrationKey, 0): "x", fmt.Sprintf(kubeRegistrationAfterRestoreKey, 0): "y"}
-	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset()}).writeRegistrations(ctx, both, []*corev1.Pod{ph}); err == nil || !strings.Contains(err.Error(), "twice") {
+	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset()}).writeRegistrations(ctx, "attempt-1", both, []*corev1.Pod{ph}); err == nil || !strings.Contains(err.Error(), "twice") {
 		t.Errorf("both keys: %v", err)
 	}
 }
@@ -1092,7 +1049,7 @@ func TestWriteRegistrationsBoundsThePreflight(t *testing.T) {
 	registrationAttemptTimeout = 20 * time.Millisecond
 	defer func() { registrationAttemptTimeout = old }()
 	ctx := context.Background()
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")))}
 	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "wkr-old", "u-w", "10.0.0.5", "kubernetes")})
 	if err != nil {
 		t.Fatal(err)
@@ -1100,7 +1057,7 @@ func TestWriteRegistrationsBoundsThePreflight(t *testing.T) {
 	dyn := &deadlineDyn{Interface: fakeDyn(), stallGet: "wkr-new"}
 	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
 	start := time.Now()
-	if _, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")}); err == nil {
+	if _, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")}); err == nil {
 		t.Error("a stalled check before the restore passed")
 	}
 	if d := time.Since(start); d > 5*time.Second {
@@ -1276,7 +1233,7 @@ func TestRestoreGroup_PublishesRegistrationsAfterTheRestore(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	data, err := (&Agent{dynClient: srcDyn}).recordRegistrations(ctx, sources)
+	data, err := (&Agent{kubeClient: noServices(), dynClient: srcDyn}).recordRegistrations(ctx, sources)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1406,7 +1363,7 @@ func TestEndGroupKeepsAClaimedCompanionsRegistration(t *testing.T) {
 	a := &Agent{kubeClient: kc, dynClient: dyn, log: logrus.New()}
 	a.config.CheckpointDir = t.TempDir()
 
-	a.criuRestorer().endGroup(ctx, r0, "k1", true, true, errors.New("the restored engine is gone"), logrus.NewEntry(logrus.New()))
+	a.criuRestorer().endGroup(ctx, r0, "k1", true, true, nil, errors.New("the restored engine is gone"), logrus.NewEntry(logrus.New()))
 
 	if !claimed {
 		t.Fatal("endGroup never listed the pods")
@@ -1451,7 +1408,7 @@ func TestCRIUAutoRestore_UnprobedContainerModeRegistersAfterRestore(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			src := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.5")))}
+			src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.5")))}
 			data, err := src.recordRegistrations(ctx, []*corev1.Pod{containerModeRank("a", "w-old", "u-old", "10.0.0.5")})
 			if err != nil {
 				t.Fatal(err)
@@ -1513,25 +1470,35 @@ func TestCRIUAutoRestore_UnprobedContainerModeRegistersAfterRestore(t *testing.T
 // restore before it restarted keeps that record as it is (a failure
 // recorded there stays recorded).
 func TestCRIUAutoRestore_RetryKeepsAnExistingRestoreRecord(t *testing.T) {
-	ctx := context.Background()
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-1", Name: "fn-0", UID: "u1",
-		Annotations: map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main"}},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning}}
-	a := &Agent{kubeClient: k8sfake.NewSimpleClientset(pod), log: logrus.New()}
-	a.config.CheckpointDir = t.TempDir()
-	c := a.criuRestorer()
-	want := restoreRecord{Checkpoint: "abc__20261008-101010", Container: "main", Namespace: "sr-1", Pod: "fn-0", Failed: true}
-	if err := c.recordRestore("u1", want); err != nil {
-		t.Fatal(err)
-	}
-	prev := restoreForRequest
-	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
-		return nil, fmt.Errorf("criu-v2: target pod is running a GPU workload (pid 7): %w", errNotPlaceholder)
-	}
-	t.Cleanup(func() { restoreForRequest = prev })
-	c.restore(ctx, "sr-1", "fn-0", "u1", "abc__20261008-101010", "main", "", false)
-	if got, ok := c.restoredRecordOf("u1"); !ok || !got.Failed {
-		t.Errorf("record = %+v, %v; want the existing record kept", got, ok)
+	for _, at := range []time.Time{{}, time.Unix(1700000000, 0).UTC()} {
+		t.Run(fmt.Sprintf("timestamp=%t", !at.IsZero()), func(t *testing.T) {
+			ctx := context.Background()
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-1", Name: "fn-0", UID: "u1",
+				Annotations: map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main"}},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+			kc := k8sfake.NewSimpleClientset(pod)
+			a := &Agent{kubeClient: kc, log: logrus.New()}
+			a.config.CheckpointDir = t.TempDir()
+			c := a.criuRestorer()
+			want := restoreRecord{Checkpoint: "abc__20261008-101010", Container: "main", Namespace: "sr-1", Pod: "fn-0", At: at, Failed: true}
+			if err := c.recordRestore("u1", want); err != nil {
+				t.Fatal(err)
+			}
+			prev := restoreForRequest
+			restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+				return nil, fmt.Errorf("criu-v2: target pod is running a GPU workload (pid 7): %w", errNotPlaceholder)
+			}
+			t.Cleanup(func() { restoreForRequest = prev })
+			c.restore(ctx, "sr-1", "fn-0", "u1", "abc__20261008-101010", "main", "", false)
+			if there, marked, deleting := podState(kc, "sr-1", "fn-0", "u1"); !there || deleting {
+				t.Error("disposed a running worker based only on the old failure bit")
+			} else if !marked {
+				t.Error("skipped recovery of the running worker")
+			}
+			if got, ok := c.restoredRecordOf("u1"); !ok || got != want {
+				t.Errorf("record = %+v, %v; want the existing record kept", got, ok)
+			}
+		})
 	}
 }
 
@@ -1658,10 +1625,11 @@ func (c stallingConfigMaps) Get(ctx context.Context, name string, o metav1.GetOp
 	return nil, ctx.Err()
 }
 
-// A group record write that stalls does not hold the restored pod's mark:
-// the write has a deadline though its caller's context has none, and the
-// pod is marked restored when it passes.
-func TestCRIUAutoRestore_StalledGroupRecordStillMarks(t *testing.T) {
+// A group record write that stalls does not hold the restore forever: the
+// write has a deadline though its caller's context has none. Naming the
+// pod there is a step before the commit (the mark), so a write that never
+// lands undoes the restore: the pod is not marked, and is disposed of.
+func TestCRIUAutoRestore_StalledGroupRecordUndoesTheRestore(t *testing.T) {
 	old, oldR := groupRecordWriteTimeout, groupRecordRetry
 	groupRecordWriteTimeout = time.Millisecond
 	groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total = time.Nanosecond, time.Nanosecond, 0 // one attempt
@@ -1690,15 +1658,15 @@ func TestCRIUAutoRestore_StalledGroupRecordStillMarks(t *testing.T) {
 		t.Errorf("%d group record reads with no deadline", kc.unbounded)
 	}
 	p, _ := kc.CoreV1().Pods("sr-1").Get(ctx, "fn-0", metav1.GetOptions{})
-	if p.Annotations[webhook.CRIURestoredAnnotation] == "" {
-		t.Error("the restored pod is not marked restored after the group record write stalled")
+	if p != nil && p.Annotations[webhook.CRIURestoredAnnotation] != "" {
+		t.Error("the pod was marked restored although the group record never named it")
 	}
 }
 
 // A group record write whose ConfigMap reads stall past their deadline is
 // tried again once the API server answers, so a slow API server does not
-// cost a restore its bookkeeping (restoredPods, which the restored-pod
-// watch reads). A record that is gone is not retried. The retries end on
+// cost a restore its bookkeeping (restoredPods, which verification
+// reads). A record that is gone is not retried. The retries end on
 // success, not on a time budget.
 func TestUpdateGroupRecordRetriesAStalledWrite(t *testing.T) {
 	oldT, oldR := groupRecordWriteTimeout, groupRecordRetry
@@ -2004,7 +1972,7 @@ func TestUpdateGroupRecordEndsWithinItsBudget(t *testing.T) {
 // a restore that did not run, and its registrations are removed.
 func TestCRIUAutoRestore_RestoredBeforeRestartRouteFailsClosed(t *testing.T) {
 	ctx := context.Background()
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.5")))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.5")))}
 	data, err := src.recordRegistrations(ctx, []*corev1.Pod{containerModeRank("a", "w-old", "u-old", "10.0.0.5")})
 	if err != nil {
 		t.Fatal(err)
@@ -2041,5 +2009,48 @@ func TestCRIUAutoRestore_RestoredBeforeRestartRouteFailsClosed(t *testing.T) {
 	}
 	if !apierrors.IsNotFound(gerr) {
 		t.Errorf("the unreachable worker's pod is left (get: %v), want it deleted", gerr)
+	}
+}
+
+// Past groupWriteCap tokens a record drops those older than any writer's
+// retry window, and never one a writer may still retry: the record stays
+// bounded under tens of workers without evicting a live token.
+func TestNoteGroupWriteCapsTokensOutsideTheRetryWindow(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	window := 2 * (groupRecordRetry.total + groupRecordWriteTimeout)
+	count := func(d map[string]string) int {
+		n := 0
+		for k := range d {
+			if strings.HasPrefix(k, groupWritePrefix) {
+				n++
+			}
+		}
+		return n
+	}
+	d := map[string]string{}
+	for i := 0; i < groupWriteCap; i++ {
+		d[fmt.Sprintf("%sold%04d", groupWritePrefix, i)] = strconv.FormatInt(now.Add(-window-time.Minute).Unix(), 10)
+	}
+	for i := 0; i < 100; i++ {
+		d[fmt.Sprintf("%slive%04d", groupWritePrefix, i)] = strconv.FormatInt(now.Add(-window+time.Second).Unix(), 10)
+	}
+	noteGroupWrite(d, "new", now)
+	if n := count(d); n != 101 {
+		t.Errorf("%d tokens kept past the cap, want the 100 in the retry window and the new one", n)
+	}
+	// Under the cap, a token past the window is kept for the clocks' skew.
+	d = map[string]string{groupWritePrefix + "skew": strconv.FormatInt(now.Add(-window-time.Minute).Unix(), 10)}
+	noteGroupWrite(d, "new", now)
+	if count(d) != 2 {
+		t.Errorf("under the cap a token within groupWriteTTL was dropped: %v", d)
+	}
+	// Every token in the window stays, however many.
+	d = map[string]string{}
+	for i := 0; i < 2*groupWriteCap; i++ {
+		d[fmt.Sprintf("%slive%04d", groupWritePrefix, i)] = strconv.FormatInt(now.Unix(), 10)
+	}
+	noteGroupWrite(d, "new", now)
+	if n := count(d); n != 2*groupWriteCap+1 {
+		t.Errorf("%d tokens kept, want every live one", n)
 	}
 }

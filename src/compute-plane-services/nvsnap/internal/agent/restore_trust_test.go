@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -238,8 +239,10 @@ func TestRestoreRefusal_Group(t *testing.T) {
 	}
 }
 
-// A group rank is watched only when its group record names it restored.
-func TestRestoredBy_GroupRankNeedsTheRecord(t *testing.T) {
+// A group rank is watched only when the agent wrote its watch entry
+// (restored_watch_entries.go): the capture's record naming it is not
+// enough, and is not needed.
+func TestRestoredBy_GroupRankNeedsItsWatchEntry(t *testing.T) {
 	c, kc, _ := groupFixture(t)
 	ctx := context.Background()
 	p, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{})
@@ -247,17 +250,49 @@ func TestRestoredBy_GroupRankNeedsTheRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Annotations[webhook.CRIUGroupOrdinalAnnotation], p.Annotations[webhook.CRIUGroupSizeAnnotation] = "1", "2"
-	if _, ok, rerr := c.restoredBy(ctx, p); rerr != nil || ok {
-		t.Fatalf("a rank the record does not name: ok=%v err=%v", ok, rerr)
-	}
+	p.Annotations[webhook.CRIURestoreContainerAnnotation] = "engine"
 	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
-	cm.Data[groupRestoredPodsKey] = "kimi-0/engine,kimi-1/engine"
+	cm.Data[groupRestoredPodsKey] = string(p.UID) + "/engine"
 	if _, uerr := kc.CoreV1().ConfigMaps("nvsnap-system").Update(ctx, cm, metav1.UpdateOptions{}); uerr != nil {
 		t.Fatal(uerr)
 	}
+	if _, ok, rerr := c.restoredBy(ctx, p); rerr != nil || ok {
+		t.Fatalf("a rank with no watch entry, named on the record: ok=%v err=%v", ok, rerr)
+	}
+	if err := c.recordRestoredWatches(ctx, "k1", []*corev1.Pod{p}); err != nil {
+		t.Fatal(err)
+	}
 	ref, ok, err := c.restoredBy(ctx, p)
-	if err != nil || !ok || ref.group != "k1" || ref.container != "engine" {
-		t.Errorf("a rank the record names: %+v ok=%v err=%v", ref, ok, err)
+	if err != nil || !ok || ref.group != "k1" || ref.container != "engine" || ref.instance != string(p.UID)+"/engine" {
+		t.Errorf("a rank with its entry: %+v ok=%v err=%v", ref, ok, err)
+	}
+	// An entry at the pod's name that names another pod, or no
+	// container, vouches for nothing.
+	cms := kc.CoreV1().ConfigMaps("nvsnap-system")
+	for _, bad := range []map[string]string{{"uid": "someone-else"}, {"container": ""}} {
+		e, err := cms.Get(ctx, restoredWatchName(p.UID), metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved := maps.Clone(e.Data)
+		maps.Copy(e.Data, bad)
+		if _, err := cms.Update(ctx, e, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, _ := c.restoredBy(ctx, p); ok {
+			t.Errorf("an entry with %v vouched for the pod", bad)
+		}
+		e, _ = cms.Get(ctx, restoredWatchName(p.UID), metav1.GetOptions{})
+		e.Data = saved
+		if _, err := cms.Update(ctx, e, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Another pod's entry does not vouch for this one.
+	other := p.DeepCopy()
+	other.UID = "someone-else"
+	if _, ok, _ := c.restoredBy(ctx, other); ok {
+		t.Error("a pod with no entry of its own was watched")
 	}
 }
 

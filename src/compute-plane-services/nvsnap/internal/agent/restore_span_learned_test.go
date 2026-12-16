@@ -254,7 +254,7 @@ func TestLearnedGroupSpan(t *testing.T) {
 		"ranks of two group sizes": {md(kimiGPU, 5, 100*gb), md(kimiGPU, 3, 100*gb)},
 		"a shape with no samples":  {md(kimiGPU, 3, 100*gb)},
 	} {
-		if got := a.learnedGroupSpan(ctx, metas, log); got != groupSpanUnknown {
+		if got := a.learnedGroupSpan(ctx, metas, log); got != noLearnedSpan {
 			t.Errorf("%s: span %d, want unknown (the estimate)", name, got)
 		}
 	}

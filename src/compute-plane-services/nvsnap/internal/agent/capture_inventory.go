@@ -8,8 +8,7 @@ package agent
 // the records' namespace, scans the capture records every
 // captureInventoryInterval and exports how many there are in each state
 // and from which agent bundle, the oldest in each state, and the verified
-// ones no restore has used. A capture being verified whose namespace went
-// first counts as state "abandoned". One agent exports it, so the numbers are not
+// ones no restore has used. One agent exports it, so the numbers are not
 // multiplied by the node count. docs/operate/METRICS.md lists the series.
 
 import (
@@ -34,9 +33,9 @@ const (
 	captureInventoryLeaseDuration = 60 * time.Second
 	captureInventoryRenewDeadline = 40 * time.Second
 	captureInventoryRetryPeriod   = 10 * time.Second
-	// captureRecordAbandoned is the inventory state of a capture being
-	// verified whose namespace went first; its record stays "verifying".
-	captureRecordAbandoned = "abandoned"
+	// captureRecordAbandoned is the inventory state of a capture whose
+	// verification ended with its namespace (criuGroupStateAbandoned).
+	captureRecordAbandoned = criuGroupStateAbandoned
 )
 
 // startCaptureInventory runs for the inventory Lease until ctx ends, and
@@ -132,10 +131,6 @@ func tallyCaptureRecords(cms []corev1.ConfigMap, now time.Time) recordTally {
 		switch {
 		case state == "":
 			state = "unknown"
-		case state == criuGroupStateVerifying && d[groupAbandonedKey] != "":
-			// Its namespace went before a restore of it served
-			// (verify_abandoned.go): nothing will verify it.
-			state = captureRecordAbandoned
 		}
 		bundle := d[groupAgentBundleKey]
 		if bundle == "" {

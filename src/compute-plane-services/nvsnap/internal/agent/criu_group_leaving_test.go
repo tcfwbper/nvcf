@@ -28,7 +28,7 @@ import (
 func capturedInstance(t *testing.T) (*criuAutoRestorer, *fake.Clientset, []*corev1.Pod) {
 	t.Helper()
 	ctx := context.Background()
-	kc := fake.NewSimpleClientset(parallelSTS())
+	kc := fake.NewSimpleClientset(parallelSTS(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn"}})
 	a := &Agent{kubeClient: kc, log: logrus.New()}
 	record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"},
 		Data: map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "fn", "size": "2", "captures": "1",

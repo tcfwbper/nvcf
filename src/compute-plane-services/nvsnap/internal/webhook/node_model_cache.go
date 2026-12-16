@@ -86,7 +86,7 @@ const PodUIDEnv = modelcache.PodUIDEnv
 // field reference, whose path, not value, is in the recipe.
 var orchestrationEnv = []string{"GROVE_", "NVCF_", "KUBERNETES_", "HOSTNAME", "OTEL_"}
 
-// nodeModelCachePatches wraps the pod's model download init, or returns
+// nodeModelCachePatches wraps a cold pod's model download init, or returns
 // nil when the pod has none the cache can serve.
 //
 // bundled says the pod already mounts the node's nvsnap bundle (the
@@ -94,8 +94,18 @@ var orchestrationEnv = []string{"GROVE_", "NVCF_", "KUBERNETES_", "HOSTNAME", "O
 // pod that did not depend on it before must not start to, or it could
 // wait for a directory its node never has.
 func (m *Mutator) nodeModelCachePatches(ctx context.Context, pod *corev1.Pod, bundled bool) []PatchOp {
+	if !bundled || gpuRequest(pod) == 0 {
+		return nil
+	}
+	return m.modelCacheWrapPatches(ctx, pod)
+}
+
+// modelCacheWrapPatches wraps the pod's model download init for a pod that
+// already depends on the node bundle, or returns nil when it has none the
+// cache can serve.
+func (m *Mutator) modelCacheWrapPatches(ctx context.Context, pod *corev1.Pod) []PatchOp {
 	c := m.NodeModelCache
-	if c == nil || c.Root == "" || m.ModelVolume != nil || !bundled || gpuRequest(pod) == 0 {
+	if c == nil || c.Root == "" || m.ModelVolume != nil {
 		return nil
 	}
 	// The pod's own volume under the helper's name would be mounted where
@@ -118,11 +128,17 @@ func (m *Mutator) nodeModelCachePatches(ctx context.Context, pod *corev1.Pod, bu
 	if wait <= 0 {
 		wait = 600
 	}
+	// Single flight for every download, one that varies by pod included:
+	// otherwise each pod of such a model downloads it from the registry.
+	// The agent judges each streamed tree for the key (VariesByPod) before
+	// it reports the volume filled; a pod whose stream is refused (a
+	// metadata-only holder, an unjudged tree) downloads on its own.
+	single := c.PlanWait > 0
 	argv := []string{HelperBin, "model-cache", "--cache", ModelCacheMount, "--to", to, "--wait", strconv.Itoa(wait)}
 	for _, w := range d.Watch {
 		argv = append(argv, "--watch", w)
 	}
-	if c.PlanWait > 0 {
+	if single {
 		for _, e := range init.Env {
 			if e.Name == PodUIDEnv {
 				log.WithField("init", init.Name).Info("node model cache: not wrapping; the init sets " + PodUIDEnv + " itself")
@@ -137,12 +153,12 @@ func (m *Mutator) nodeModelCachePatches(ctx context.Context, pod *corev1.Pod, bu
 	if init.Args != nil {
 		patches = append(patches, PatchOp{Op: "remove", Path: base + "/args"})
 	}
-	mounts, ok := cacheMounts(pod, init, c.PlanWait > 0)
+	mounts, ok := cacheMounts(pod, init, single)
 	if !ok {
 		log.WithField("init", init.Name).Info("node model cache: not wrapping; the init already uses a path or volume name the cache needs")
 		return nil
 	}
-	if c.PlanWait > 0 {
+	if single {
 		uid := corev1.EnvVar{Name: PodUIDEnv, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.uid"}}}
 		if init.Env == nil {
 			patches = append(patches, PatchOp{Op: "add", Path: base + "/env", Value: []corev1.EnvVar{uid}})
@@ -160,7 +176,7 @@ func (m *Mutator) nodeModelCachePatches(ctx context.Context, pod *corev1.Pod, bu
 	dir := corev1.HostPathDirectoryOrCreate
 	vols := []corev1.Volume{{Name: ModelCacheVolume, VolumeSource: corev1.VolumeSource{
 		HostPath: &corev1.HostPathVolumeSource{Path: path.Join(c.Root, key), Type: &dir}}}}
-	if c.PlanWait > 0 {
+	if single {
 		limit := resource.MustParse("1Mi")
 		vols = append(vols, corev1.Volume{Name: ModelCacheSignalVolume, VolumeSource: corev1.VolumeSource{
 			EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory, SizeLimit: &limit}}})
@@ -175,10 +191,10 @@ func (m *Mutator) nodeModelCachePatches(ctx context.Context, pod *corev1.Pod, bu
 	return patches
 }
 
-// placeholderModelCachePatches is nodeModelCachePatches for a CRIU
+// placeholderModelCachePatches is modelCacheWrapPatches for a CRIU
 // restore placeholder whose patches are cp. A placeholder that still runs
-// its model download (a lone one, or a group's whose download is kept: a
-// capture that found the model in use, or KeepInitsAnnotation) seeds it from the node's
+// its model download (every placeholder whose containers read the model
+// volume) seeds it from the node's
 // copy as a cold pod does, instead of downloading the whole model again
 // before its restore can start. A download cp skips stays skipped. The
 // cache is mounted into that init only: the restored container keeps the
@@ -197,14 +213,20 @@ func (m *Mutator) placeholderModelCachePatches(ctx context.Context, pod *corev1.
 			return nil
 		}
 	}
-	// The placeholder runs from the node bundle (cp mounts the helper).
-	return m.nodeModelCachePatches(ctx, pod, true)
+	// The placeholder runs from the node bundle whether or not it has GPUs:
+	// cp mounts the bundle's tools and the helper (criuPlaceholderPatches),
+	// so wrapping its download adds no dependency it did not have.
+	return m.modelCacheWrapPatches(ctx, pod)
 }
 
 // ModelCacheDownload is a pod's model download the node cache can serve.
 type ModelCacheDownload struct {
-	Key       string
-	ShareKey  string
+	Key      string
+	ShareKey string
+	// Family is the key's family (modelcache.Family): the tenant scope and
+	// ShareKey without the recipe. Keys of one family download one model
+	// version for one tenant.
+	Family    string
 	Landing   modelid.Landing
 	InitIndex int
 	// Download is the init's own download command, with the helper's
@@ -216,6 +238,20 @@ type ModelCacheDownload struct {
 	Watch []string
 	// Wrapped reports whether the init already runs under the helper.
 	Wrapped bool
+	// VariesByPod reports whether the download can read its pod's
+	// identity (variesByPod), and so write another tree for another pod
+	// of the key. The cache then shares only a tree the completeness rule
+	// proves complete (docs/design/node-model-cache.md).
+	VariesByPod bool
+	// ModelDir is the directory, relative to the volume, the key's
+	// ShareKey says the model lies in (modelid.Result.ModelDir); "" when
+	// it names none.
+	ModelDir string
+}
+
+// Sharing is what the completeness rule knows of d's download.
+func (d ModelCacheDownload) Sharing() modelcache.Sharing {
+	return modelcache.Sharing{VariesByPod: d.VariesByPod, ModelDir: d.ModelDir}
 }
 
 // modelCachePrefix starts a wrapped init's command.
@@ -267,8 +303,18 @@ func ResolveModelCacheDownload(ctx context.Context, tenants TenantScoper, pod *c
 	if tenants != nil {
 		scope = tenants.Scope(ctx, pod.Namespace)
 	}
-	d.Key = modelcache.Key(scope, res.ShareKey(), init.Image, downloadRecipe(pod, &init))
+	varies := variesByPod(pod, &init)
+	recipe := downloadRecipe(pod, &init)
+	if varies {
+		// The identity variables the recipe leaves out (GROVE_*, HOSTNAME)
+		// are not in the key: a pod that has them and one that does not
+		// would otherwise share a key whose trees one judges by identity.
+		recipe += "variesByPod\n"
+	}
+	d.Key = modelcache.Key(scope, res.ShareKey(), init.Image, recipe)
+	d.Family = modelcache.Family(scope, res.ShareKey())
 	d.ShareKey, d.Landing, d.InitIndex, d.Download, d.Watch, d.Wrapped = res.ShareKey(), land, idx, containerArgv(&init), watch, wrapped
+	d.VariesByPod, d.ModelDir = varies, res.ModelDir()
 	return d, true
 }
 
@@ -366,6 +412,78 @@ func readsLabelsOrAnnotations(pod *corev1.Pod, init *corev1.Container) bool {
 					}
 				}
 			}
+		}
+	}
+	return false
+}
+
+// identityEnv are env var names, or prefixes, that carry a pod's own
+// identity whatever their source: the runtime's host name (the pod name),
+// and the gang schedulers' per-pod indexes. Their values are not in the
+// recipe (orchestrationEnv), so a download that reads one can write
+// another tree per pod under one key.
+var identityEnv = []string{"HOSTNAME", "GROVE_", "DGD_"}
+
+// instanceEnv are the platform's per-instance variables: every function's
+// download init reads labels and annotations through them, and they name
+// the instance, not the pod.
+var instanceEnv = []string{"NVCF_", "KUBERNETES_", "OTEL_"}
+
+// variesByPod reports whether the download init can read its pod's own
+// identity, and so decide per pod what to download (a ModelExpress
+// replica fetches only metadata unless its ordinal or index makes it a
+// seed). It reads the spec only, so it cannot see a script that reads the
+// identity from a file it ships; the completeness rule covers those when
+// the tree has an index, safetensors files, or a model config with no
+// weight file left (modelcache.Judge), not a tree whose unindexed weight
+// files were only partly dropped. Any of these counts:
+//
+//   - an env var named in identityEnv, from any source;
+//   - an env field reference to anything but the pod's namespace, except
+//     the platform's per-instance variables (instanceEnv);
+//   - a downward-API volume it mounts, plain or projected, with a field
+//     reference to anything but the namespace;
+//   - its command naming the host name ($HOSTNAME, hostname,
+//     /etc/hostname), which the runtime sets to the pod's name.
+func variesByPod(pod *corev1.Pod, init *corev1.Container) bool {
+	perPod := func(f *corev1.ObjectFieldSelector) bool { return f != nil && f.FieldPath != "metadata.namespace" }
+	for _, e := range init.Env {
+		if hasAnyPrefix(e.Name, identityEnv) {
+			return true
+		}
+		if e.ValueFrom != nil && perPod(e.ValueFrom.FieldRef) && !hasAnyPrefix(e.Name, instanceEnv) {
+			return true
+		}
+	}
+	items := func(files []corev1.DownwardAPIVolumeFile) bool {
+		for _, f := range files {
+			if perPod(f.FieldRef) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, vm := range init.VolumeMounts {
+		for i := range pod.Spec.Volumes {
+			v := &pod.Spec.Volumes[i]
+			if v.Name != vm.Name {
+				continue
+			}
+			if v.DownwardAPI != nil && items(v.DownwardAPI.Items) {
+				return true
+			}
+			if v.Projected != nil {
+				for _, src := range v.Projected.Sources {
+					if src.DownwardAPI != nil && items(src.DownwardAPI.Items) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	for _, a := range containerArgv(init) {
+		if strings.Contains(strings.ToLower(a), "hostname") {
+			return true
 		}
 	}
 	return false

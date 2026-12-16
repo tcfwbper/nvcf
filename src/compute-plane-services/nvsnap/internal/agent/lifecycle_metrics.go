@@ -249,10 +249,18 @@ func recordRestoreHistory(d map[string]string, id string, at time.Time, took tim
 		return false
 	}
 	stamp := at.UTC().Format(time.RFC3339) + "=" + strconv.FormatFloat(took.Seconds(), 'f', 1, 64)
+	entries := strings.Fields(d[groupRestoresKey])
 	if leader != "" {
 		stamp += "=" + string(leader)
+		// One entry per restore: a namespace restore is recorded by any
+		// driver, possibly more than once.
+		for _, e := range entries {
+			if strings.HasSuffix(e, "="+string(leader)) {
+				return false
+			}
+		}
 	}
-	entries := append(strings.Fields(d[groupRestoresKey]), stamp)
+	entries = append(entries, stamp)
 	if len(entries) > groupRestoresMax {
 		entries = entries[len(entries)-groupRestoresMax:]
 	}

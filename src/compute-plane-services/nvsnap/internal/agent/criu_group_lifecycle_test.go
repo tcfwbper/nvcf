@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
@@ -481,7 +482,9 @@ func TestReplaceColliding(t *testing.T) {
 		}
 		return cm.Data
 	}
-	c.replaceColliding(ctx, leader, "k1", &addressCollision{Pods: []string{"fn/kimi-1"}}, log)
+	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
+	token := begunAttempt(t, c, kc, leader)
+	c.replaceColliding(ctx, leader, "k1", token, ranks, &addressCollision{Pods: []string{"fn/kimi-1"}}, log)
 	if got := remainingPods(t, kc); !slices.Contains(got, "kimi-0") || slices.Contains(got, "kimi-1") {
 		t.Fatalf("pods left = %v, want the leader without kimi-1", got)
 	}
@@ -489,7 +492,7 @@ func TestReplaceColliding(t *testing.T) {
 		t.Fatalf("record = %v, want one replacement and the capture still complete", d)
 	}
 	for i := 0; i < criuGroupMaxReplacements; i++ {
-		c.replaceColliding(ctx, leader, "k1", &addressCollision{Pods: []string{"fn/kimi-0"}}, log)
+		c.replaceColliding(ctx, leader, "k1", token, ranks, &addressCollision{Pods: []string{"fn/kimi-0"}}, log)
 	}
 	if got := remainingPods(t, kc); slices.Contains(got, "kimi-0") {
 		t.Errorf("pods left = %v after the bound, want the instance gone", got)
@@ -507,7 +510,7 @@ func TestReplaceColliding(t *testing.T) {
 func TestReplaceCollidingReleasesTheCompanionsSlot(t *testing.T) {
 	c, kc, leader := groupFixture(t)
 	ctx := context.Background()
-	fe := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "frontend-a", Namespace: "fn", Annotations: map[string]string{
+	fe := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "frontend-a", Namespace: "fn", UID: "uid-frontend-a", Annotations: map[string]string{
 		webhook.CRIUGroupAnnotation: "k1", webhook.CRIUGroupCompanionAnnotation: "true", webhook.CRIUGroupOrdinalAnnotation: "4"}}}
 	if _, err := kc.CoreV1().Pods("fn").Create(ctx, fe, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -521,7 +524,8 @@ func TestReplaceCollidingReleasesTheCompanionsSlot(t *testing.T) {
 	if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	c.replaceColliding(ctx, leader, "k1", &addressCollision{Pods: []string{"fn/frontend-a"}}, logrus.NewEntry(logrus.New()))
+	token := begunAttempt(t, c, kc, leader)
+	c.replaceColliding(ctx, leader, "k1", token, namedPods(t, kc, "fn", "kimi-0", "kimi-1", "frontend-a"), &addressCollision{Pods: []string{"fn/frontend-a"}}, logrus.NewEntry(logrus.New()))
 	cm, _ = kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
 	if _, held := cm.Data[claimKey("fn", 4)]; held {
 		t.Error("the replaced companion's slot is still claimed")
@@ -658,8 +662,9 @@ func TestMemberFailureLeadsWithTheCode(t *testing.T) {
 // A capture being verified restores only into its own namespace. Once that
 // namespace is gone (the function undeployed, or scaled to zero, before a
 // restore of it served), the configuration is captured again by the next
-// Ready instance instead of starting cold for good. While the namespace
-// exists, or the attempts are spent, the record stands.
+// Ready instance instead of starting cold for good, even at its last
+// attempt: an abandoned capture spends none. While the namespace exists,
+// or the abandoned captures are at their bound, the record stands.
 func TestGroupRecaptures_VerifyingWithoutItsNamespace(t *testing.T) {
 	ctx := context.Background()
 	terminating := metav1.Now()
@@ -679,7 +684,9 @@ func TestGroupRecaptures_VerifyingWithoutItsNamespace(t *testing.T) {
 		{"its namespace exists", verifying("fn", "1"), false},
 		{"its namespace is gone", verifying("gone", "1"), true},
 		{"its namespace is being deleted", verifying("leaving", "1"), true},
-		{"its namespace is gone, attempts spent", verifying("gone", strconv.Itoa(criuGroupMaxCaptures)), false},
+		{"its namespace is gone, at the last attempt", verifying("gone", strconv.Itoa(criuGroupMaxCaptures)), true},
+		{"its namespace is gone, abandoned at the bound", map[string]string{"state": criuGroupStateVerifying, "captures": "3",
+			"sourceNamespace": "gone", groupAbandonedCapturesKey: strconv.Itoa(criuGroupMaxAbandoned - 1)}, false},
 		{"complete, whatever the namespace", map[string]string{"state": criuGroupStateComplete, "captures": "1", "sourceNamespace": "gone"}, false},
 		{"capturing, whatever the namespace", map[string]string{"state": criuGroupStateCapturing, "captures": "1", "startedAt": time.Now().UTC().Format(time.RFC3339), "sourceNamespace": "gone"}, false},
 	} {
@@ -854,6 +861,62 @@ func TestFailGroup_NIXLNodeRefusalsAreBounded(t *testing.T) {
 	}
 	if !recordRestored(cm.Data, "c0", "u/c") || cm.Data[groupNodeRefusalsKey] != "" || cm.Data[groupLastNodeRefusalAtKey] != "" {
 		t.Errorf("record = %v: a restore that ran left the node refusals", cm.Data)
+	}
+}
+
+// Share the reason among the failed members. Each part starts with its
+// code, even if the rest of its safe detail exceeds one member's share.
+func TestMembersFailedFitsTensOfMembers(t *testing.T) {
+	const n = 40
+	long := report.Join(slices.Repeat([]report.Safe{report.Msg("é")}, 2000)...)
+	var failed []memberFailed
+	for i := range n {
+		name := report.NamespacedName("fn", fmt.Sprintf("decode-%02d", i))
+		failed = append(failed, memberFailed{name, report.Fail(codeRestoreFailed, long)})
+	}
+	err := membersFailed(report.Msg("group restore"), "s1", n, failed)
+	reason := "its verify restore ended cold: the restore failed: " + report.SafeOf(err, codeInternal).String()
+	if len(reason) > groupReasonMax || !utf8.ValidString(reason) {
+		t.Fatalf("reason of %d bytes, valid UTF-8 %v", len(reason), utf8.ValidString(reason))
+	}
+	for i := range n {
+		if !strings.Contains(reason, fmt.Sprintf("fn/decode-%02d failed: RESTORE_FAILED", i)) {
+			t.Fatalf("member %d lost", i)
+		}
+	}
+	if memberErrorBound(3) != groupMemberErrorMax || memberErrorBound(10000) != groupMemberErrorMin {
+		t.Fatalf("bounds %d %d", memberErrorBound(3), memberErrorBound(10000))
+	}
+}
+
+// When even the smallest shares overflow the reason, count omitted
+// members. Their codes and tool logs must still be in the error chain.
+func TestMembersFailedSaysHowManyMembersItOmits(t *testing.T) {
+	const n = 160
+	long := report.Join(slices.Repeat([]report.Safe{report.Msg("detail")}, 80)...)
+	var failed []memberFailed
+	for i := range n {
+		name := report.NamespacedName("fn", fmt.Sprintf("w-%07d", i))
+		failed = append(failed, memberFailed{name, report.Fail(codeRestoreFailed, long)})
+	}
+	ref, ok := report.NewLogRef("node", "checkpoint", "restore")
+	if !ok {
+		t.Fatal("invalid log reference")
+	}
+	failed[n-1].f = report.Fail(codeGroupAborted, long)
+	failed[n-1].f.Refs = []report.LogRef{ref}
+	err := membersFailed(report.Msg("group restore"), "s1", n, failed)
+	reason := "its verify restore ended cold: the restore failed: " + report.SafeOf(err, codeInternal).String()
+	if len(reason) > groupReasonMax {
+		t.Fatalf("reason of %d bytes, over the record's bound %d", len(reason), groupReasonMax)
+	}
+	listed := strings.Count(reason, " failed: RESTORE_FAILED")
+	if listed == 0 || listed == n || !strings.Contains(reason, fmt.Sprintf("%d more members failed", n-listed)) {
+		t.Fatalf("%d of %d members listed whole, wrong omission count in %q", listed, n, reason[max(0, len(reason)-120):])
+	}
+	if strings.Contains(reason, "GROUP_RESTORE_ABORTED") || !report.HasCode(err, codeGroupAborted) ||
+		!errors.Is(err, report.Sentinel(codeGroupAborted)) || !slices.Equal(report.RefsOf(err), []report.LogRef{ref}) {
+		t.Fatal("the last failure must be omitted from the reason but retained in the chain")
 	}
 }
 

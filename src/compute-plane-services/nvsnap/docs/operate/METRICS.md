@@ -73,9 +73,19 @@ percentiles there.
 | `nvsnap_gpu_probes_total` | `gpu`, `result`, `error` | GPU probes after a failure: `healthy`, `faulty` (not counted against nvsnap), `unknown` |
 | `nvsnap_build_info` | `version` | 1 per agent, for its bundle version |
 | `nvsnap_model_cache_inits_total` | `result` | Model downloads: `seeded` (from the cache), `downloaded`, `failed` |
-| `nvsnap_model_cache_operations_total`, `nvsnap_model_cache_bytes_total` | `op`, `result` | `harvest`, `fetch`, `evict` |
+| `nvsnap_model_cache_operations_total` | `op`, `result` | `harvest`, `fetch`, `link` (a sibling key's copy), `evict` |
+| `nvsnap_model_cache_bytes_total` | `op` | Bytes written by `harvest` and `fetch`; a `link` writes none |
+| `nvsnap_model_cache_source_inits_total`, `nvsnap_model_cache_source_bytes_total` | `model`, `source` | Per model (`ShareKey`): where an init's volume came from, `ngc` (its own download), `peer` (another node) or `node` (this node's cache), and the bytes; peer fetches into the cache add to `peer` bytes. `sum by (model) (nvsnap_model_cache_source_inits_total{source="ngc"}) > 1` is a model downloaded twice. Each init that succeeds also logs `model cache: the model download init finished` with `source` and `bytes`; a failed init logs neither and counts in `nvsnap_model_cache_inits_total{result="failed"}` |
 | `nvsnap_identity_restore_decisions_total` | `decision` | Identity restore ([IDENTITY-RESTORE.md](../design/IDENTITY-RESTORE.md), off by default): `captured`, `capture_refused`, `peers_reset`, `peers_reset_failed`, `refused_live_lease`, `refused_held`, `refused_error`, `refused_disabled`, `regranted`, `keepalive_handoff`, `keepalive_handoff_timeout`, `keepalive_lease_lost`, `keys_write_failed`, `restore_aborted`, `keeper_agent_stopped` |
+| `nvsnap_restored_watch_writes_total` | `result` | Restored-pod watch entries written by group and namespace restores: `ok`, `failed` (the restore ends before its routes) |
+| `nvsnap_restored_watch_removals_total` | `result` | Watch entries of pods proven gone removed by the sweeps: `removed`, `failed` |
+| `nvsnap_restored_watch_entries` | | Watch entries of this node's pods at the agent's last sweep |
 | `nvsnap_records_retired_total` | `reason` | Records retired: `idle` (7 days unused), `disk` (a node short of checkpoint space) |
+| `nvsnap_namespace_capture_hold_mode_total` | `mode`, `outcome` | Decided namespace capture attempts (v2) by how invocations were kept away: `worker` (every NVCF worker held) or `edge` (the edge hold fallback); see [NAMESPACE-CAPTURE-V2.md](../design/NAMESPACE-CAPTURE-V2.md#worker-hold) |
+| `nvsnap_nscold_capture_skips_total` | `reason` | Cold namespace captures that published nothing: `engine-unknown` (the engine's identity could not be read), `still-changing`, `source-changed` (changed while copied), `oversize`, `empty` (no compile cache yet). Alerting on it is an open question for SRE |
+| `nvsnap_nscold_seed_skips_total` | `reason` | Cold namespace pods given no seed although their rank has a capture: `target-unknown` (the pod's identity is not known from its spec). Alerting on it is an open question for SRE |
+| `nvsnap_nscold_rank_releases_total` | `reason` | Complete cold namespace ranks released so the next pod captures them again: `files-lost`, `node-gone`, `disk` |
+| `nvsnap_namespace_capture_rule_recapture_spent_total` | `class` | Rule recaptures of older-rule namespace records spent by refusals of the namespaces admission held for them (`structural`: one refusal; `transient`: 3 held namespaces, `agents-unsettled` and `record-busy` refusals not counted); each leaves its configuration cold until its record is retired; see [NAMESPACE-CAPTURE-V2.md](../design/NAMESPACE-CAPTURE-V2.md) |
 | `nvsnap_agent_data_fs_check` | `result` | 1 on the agent's startup check result: `ok`, `shared_fs` (image and kubelet on one filesystem), `on_image_fs`, `unknown` or `private_dir_unsafe` (the agent is not running), `on_image_fs_allowed`, `unknown_allowed` ([Node data paths](INSTALL.md#node-data-paths)) |
 | `nvsnap_agent_data_fs_bytes` | `fs`, `kind` | Size and available bytes of the `data`, `image` and `kubelet` filesystems at agent start |
 | `nvsnap_agent_data_fs_smaller_than_image` | none | 1 when the data filesystem is smaller than a separate image filesystem |
@@ -110,7 +120,9 @@ Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as b
 | `gpu_xid`, `resume_stalled` | nvsnap | a leave-running capture broke its workload (in the error and log only, not in the capture outcomes) |
 
 `fallback` and `cold` admissions carry their reason: the configuration's state (`failed`, `restore-failed`,
-`gpushare-failed`), `driver`, `size-mismatch`, `not-restorable-as-group`, `checkpoint-blocked`, `own-instance`,
+`gpushare-failed`), `driver`, `ns-cold` (a GPU pod of a namespace-captured function admitted cold
+although its function version has a record; the label says the pod got the cold namespace cachedir, not that it was
+seeded), `size-mismatch`, `not-restorable-as-group`, `checkpoint-blocked`, `own-instance`,
 `config-changed`, `prepare-failed`, `model-unavailable`.
 
 **Health series start at zero.** `nvsnap_harm_events_total`, `nvsnap_not_capturable_total` and

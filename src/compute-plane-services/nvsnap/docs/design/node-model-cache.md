@@ -38,6 +38,7 @@ do not change, and any problem with the cache falls back to the pod's own downlo
 | Case | What fills the pod's volume |
 |---|---|
 | A complete copy of the same download on this node | The copy, every file checked against its manifest while it is copied |
+| A copy that lacks a shard its index names (a ModelExpress replica that downloaded metadata only) | Nothing: such a tree is never kept, served, fetched or streamed ([Complete trees only](#4-design)) |
 | A copy on another node | The agent fetches it while the init waits (at most `agent.nodeModelCache.wait`), then as above |
 | No copy anywhere, a corrupt copy, a failed fetch, no room | The pod's own download, unchanged; the agent then keeps a copy |
 
@@ -61,9 +62,10 @@ Without single flight, the first instance's pods still each download. With it (`
 - the download init's image;
 - its command and arguments;
 - its env in declared order, except the platform's per-instance metadata (`GROVE_*`, `NVCF_*`, `KUBERNETES_*`,
-  `HOSTNAME`, `OTEL_*`), which would split every redeploy's key. A field reference to the pod's own identity (its
-  name, namespace, uid, node or addresses) is keyed by its path, so it does not split the key: a download whose tree
-  depended on it could not be shared at all;
+  `HOSTNAME`, `OTEL_*`), which would split every redeploy's key. A field reference is keyed by its path, not its
+  value, so every replica of a recipe shares a key even when its download reads the pod's name or index;
+- whether the download can read its pod's identity (`variesByPod`, below). Only that it does is in the key, not
+  the value it reads;
 - its `envFrom` sources in order (the last one wins);
 - its volume mounts, each with its volume's full source;
 - the pod's and the init's security contexts (`fsGroup` and the users decide the owners a download leaves).
@@ -79,14 +81,98 @@ function's download init reads its labels and annotations through them, and they
 Admission and the agent both compute the key from the pod spec and the namespace (`ResolveModelCacheDownload`). The
 agent never takes it from the label admission sets: a pod that labels itself with another key is ignored.
 
+**Complete trees only.** Replicas of one key can download different trees. A Dynamo worker in ModelExpress mode
+downloads the whole checkpoint only when its identity makes it a seed (StatefulSet ordinal 0 by `POD_NAME`; DGD index
+0 by `DGD_SCALING_GROUP_INDEX`, `DGD_POD_INDEX` or `HOSTNAME`), and only the metadata otherwise
+(`MX_DGD_METADATA_ONLY_SCALE_OUT=1`), and whether a ready donor answers changes it too. A metadata-only replica
+finishes in seconds, so without a rule its tree is usually the one kept, and a full replica seeded from it starts
+without its weights while its init reports success. The rule (`modelcache.Judge`) is checked on the tree itself:
+
+| Tree | Verdict | Shared across pods of the key |
+|---|---|---|
+| Every shard named in each `*.safetensors.index.json` `weight_map`, and in any other `*.index.json` that has a `weight_map` (`pytorch_model.bin.index.json`), is present with a nonzero size (file symlinks inside the tree followed; a shard behind a directory symlink counts as missing); with no index, every `*.safetensors` file is nonzero | complete | yes, but for a download that varies by pod only when at least one index proves it and every model file lies in the key's model directory (below) |
+| An index names a shard that is missing or empty, an index cannot be read, or a `*.safetensors` file is empty | incomplete | never |
+| No index and no `*.safetensors` file, a `config.json`, and no nonzero weight file (`modelcache.WeightSuffixes`: the suffixes the NGC download init drops in metadata-only mode, plus `.engine` and `.plan`): a metadata-only copy of an unsharded model | incomplete | never |
+| No `*.safetensors` file and no index with a `weight_map`, and a weight file or no `config.json` (a TensorRT engine tree, a single unindexed `.bin`) | unjudged | only if the download does not vary by pod |
+
+The verdict is recorded in the generation's `MANIFEST` (`complete` or `unjudged`) when a harvest or a peer fetch builds
+it, from the files just written (an index's bytes are checked against their sha256). A fetch judges the fetched tree
+again and ignores the peer's verdict. A harvest judges the pod's volume before it reserves room, so a tree it will not
+keep evicts nothing and is not copied, and judges its copy again. Only a generation with a verdict of the current rule
+version (`Manifest.Rule`, `modelcache.RuleVersion`) is seeded or served (`Latest`, `LatestIn`, `Seed`). A generation
+built before the rule has none, and one an earlier rule version judged has an old one: when a pod of its key is on
+the node, the agent judges it once in place (`Restamp`) and records the verdict if the rule lets it be shared, so an
+upgrade does not make every node download again. Judging that hits an I/O error (a full or failing disk) is tried
+again on a later tick; one the rule refuses is removed (renamed out of view, then deleted). A copy the judging lets
+be shared is offered to peers at once (the node registers as a source).
+
+The agent records each key's sharing parameters (`variesByPod`, the model directory) in `<key>/.sharing`, with the
+record's own schema version (`modelcache.SharingSchema`, independent of the rule version: the record beside a
+manifest an earlier rule judged was written by that rule's build), once the key has a generation. At start, before it reconciles the sources, it judges
+every key with no servable generation whose parameters are recorded, exactly as a pod of the key would
+(`restampAtStart`), and registers the node for each key that then has one: no pod of the key needs to run on the node
+before peers can fetch it (`TestModelCacheOffersAnEarlierRulesCopiesAtStartWithoutAPod`). A judging at start that hits an I/O
+error is tried again on every tick until one ends without it (`TestModelCacheRetriesAStartJudgingAfterAnIOError`). A key with no recorded
+parameters (a copy from a build that recorded none) waits for a pod of its key: judging it as varying by pod without
+its model directory would pass a tree whose model lies elsewhere, and the written verdict is never judged again
+(`TestModelCacheLeavesACopyWithoutRecordedParametersForItsPod`). A
+streamed copy (single flight) is judged when its stream ends, before the done marker: if it fails, the stream ends
+without it and the pod downloads on its own.
+
+A download **varies by pod** (`variesByPod`) when, by its spec, its init can read the pod's identity: an env var named
+`HOSTNAME` or `GROVE_*` or `DGD_*`, from any source; an env field reference to anything but `metadata.namespace`,
+except the platform's per-instance variables (`NVCF_*`, `KUBERNETES_*`, `OTEL_*`); a mounted downward-API volume with
+such a field; or a command that names the host name (`$HOSTNAME`, `hostname`, `/etc/hostname`). Such a download is
+still wrapped, without single flight: its streaming pods would copy a tree that may not be theirs and then download
+anyway. Its unjudged trees are not kept, and of its complete trees only those the rule proves by an index
+(`modelcache.Shareable`, rule version 2): one pod's tree says what another pod needs only when an index names every
+shard the model has. A tree complete with no index counts as unjudged (`ErrVariesByPod`): a TensorRT-LLM checkpoint
+fetched per rank (`config.json` and `rank0.safetensors`), or a metadata-only download that kept one unindexed weight
+file (`NGC_MODEL_METADATA_KEEP`). When the key's `ShareKey` names the model's directory (an NGC download: the NGC CLI
+writes `org/team/<name>:<version>` to `<dest>/<name>_v<version>`, `modelid.Result.ModelDir`), every model file
+(weights, indexes, `config.json`) must lie in it: a ModelExpress target replica that switches its download to
+another artifact (`MX_TARGET_NGC_MODEL_NAME`) writes that artifact's directory, and its tree is not shared. This holds
+on every path that shares a tree: stream, harvest, fetch, link, and seed (through the rule version). Every refusal
+leaves the pod to its own download (`TestShareableNeedsAnIndexForADownloadThatVariesByPod`,
+`TestShareableRefusesAnotherArtifactsModelDirectory`, `TestShareableKeepsAnIndexedTreeThatVariesByPod`,
+`TestSingleFlightFollowersFallBackFromATreeThatVariesByPodWithoutProof`,
+`TestModelCacheDoesNotKeepATreeThatVariesByPodWithoutProof`, `TestModelCacheKeepsAnIndexedTreeThatVariesByPod`). A download whose own variable
+reads a label or an annotation (the DGD form, `DGD_POD_INDEX` from a pod label) is not wrapped at all, as above.
+
+Trade-offs:
+
+- Folding the identity value into the key was not chosen: labels can be added after admission, a generated pod name
+  is not known at admission, and a ModelExpress seed's choice also depends on whether a donor answers at run time.
+  Judging the tree covers all of these for safetensors checkpoints.
+- The spec check cannot see a script that reads the identity some other way (a file it ships, `uname -n`). For
+  sharded safetensors or `.bin` trees, and for a model config left without any weight file, the rule still holds; an
+  unjudged tree from such a download that keeps some weight files and drops others no index names can be kept and
+  shared. None is known in the Dynamo charts checked.
+- `GROVE_*` counts whole, including per-deployment names such as `GROVE_HEADLESS_SERVICE`: a Grove pod also carries
+  its per-pod index, so narrowing the prefix would change nothing for it.
+- A replica that would have downloaded only metadata is seeded with a complete tree when its node has one: the copy
+  takes longer than its metadata download, and fills its volume with the whole checkpoint. This was already so before
+  the rule.
+- Every download gets single flight, one detected as varying by pod included: without it each pod of such a model
+  downloads it from the registry (int15u gave these none; on one cluster 12 DeepSeek pods on 9 nodes each
+  downloaded 475 GiB). Each streamed tree is judged for the key before the volume is reported filled, so a
+  metadata-only holder's streaming pods, or pods of a key that varies by pod whose holder left a tree the rule cannot
+  judge, each fall back to their own download after the stream ends (section 5)
+  (`TestNodeModelCacheGivesSingleFlightToADownloadThatVariesByPod`,
+  `TestSingleFlightFollowersOfACompleteHolderStreamWhenTheDownloadVariesByPod`,
+  `TestSingleFlightFollowersOfAMetadataOnlyHolderFallBackWhenTheDownloadVariesByPod`).
+
 **Layout on the node.** One directory per key under `agent.nodeModelCache.root`:
 
 | Path | What it holds |
 |---|---|
 | `<key>/gen-<id>/tree/` | the files |
-| `<key>/gen-<id>/MANIFEST` | every entry's path, type (file, directory, relative symlink), mode, size and sha256 |
+| `<key>/gen-<id>/MANIFEST` | every entry's path, type (file, directory, relative symlink), mode, size and sha256, and the completeness verdict |
 | `<key>/gen-<id>/.complete` | written last, after the tree is synced |
 | `<key>/.attempt-<id>/` | a harvest or fetch in progress, mode 0700 |
+| `<key>/.family` | the key's family (below), written once the key has a generation |
+| `<key>/.sharing` | the key's sharing parameters, the record's schema version and the rule version of the build that wrote it, written once the key has a generation |
+| `<key>/.tmp-<name>-<random>` | a `.family` or `.sharing` being written (`os.CreateTemp`, then renamed over the file); removed at start |
 
 A generation is immutable once complete. A new copy is always built in an attempt directory and renamed into place,
 so no directory anyone has mounted is replaced.
@@ -95,12 +181,18 @@ so no directory anyone has mounted is replaced.
 `<root>/<key>` read-only into that init only, and labels and annotates the pod with the key, the volume and the init.
 It wraps an init only when all of these hold:
 
-- The pod is a cold pod: the restore and election branches of admission did not take it. A pod stamped with
+- The pod is a cold pod, or a CRIU restore placeholder (v2 namespace, v1 group, v1 single, a member with or
+  without GPUs) whose download init still runs (`placeholderModelCachePatches`). The election and model-volume
+  branches, and rootfs or cachedir restores, take their model from elsewhere. A pod stamped with
   `nvsnap.io/restore-from` whose hash restores nothing (no capture yet, or a CRIU capture not restored) is a cold
   pod too.
-- The pod already uses the node's nvsnap bundle, because the gpushare library is placed. The helper comes from the
-  same bundle, so a pod that did not depend on the bundle does not start to. A volume the pod declares under the
-  helper's name counts only if it is a `hostPath` to the bundle; from anything else, the init is left unwrapped.
+- The pod already uses the node's nvsnap bundle, because the helper comes from it. A cold pod qualifies when it
+  requests GPUs and the gpushare library is placed; a pod that did not depend on the bundle does not start to,
+  since admission cannot prove it lands on a node whose agent has staged the bundle (an agent placed there may be
+  pending or rolling, and a node pool may scale up later). A cold pod without GPUs is left as it was. A restore
+  placeholder, with GPUs or without (a Dynamo frontend), qualifies: it already mounts the bundle's tools and the
+  helper. A volume the pod declares under the helper's name counts only if it is a `hostPath` to the bundle; from
+  anything else, the init is left unwrapped.
 - The init mounts its download volume whole, with no `subPath`.
 - No restartable sidecar (an earlier init with `restartPolicy: Always`) mounts the download volume read-write. Such
   a sidecar runs beside the download and the engine, so the volume would not hold only the download's tree.
@@ -114,8 +206,13 @@ before and after the download; a download that changed one is not cached.
 1. If the volume already has content, a restarted init, it runs the download, which knows how to continue.
    Copies run 8 files at a time: a model of a terabyte and more, in shards of gigabytes, copies at disk or network
    speed only with several streams. The same holds for a peer fetch.
-2. If a complete generation exists, it copies it in, checking each file's size and sha256 as it copies. On any
-   mismatch it empties the volume and runs the download.
+2. If a complete generation exists, it fills the volume from it, then checks each file's size and sha256. On any
+   mismatch it empties the volume and runs the download. Each file goes through `copy_file_range`: where the cache
+   root and the volume share a filesystem that clones extents (XFS with `reflink=1`, btrfs), the kernel clones the
+   file, copy-on-write, so no byte of the model is copied and the workload's writes never reach the cache. On ext4
+   the kernel copies the bytes. The check still reads every byte: a 4 GiB shard on ext4 took 2.2 s, against 2.3 s
+   through user space, and allocated all 4 GiB (`TestSeedWallTimeOnALargeSparseShard`, this build, a developer
+   machine). Cloning on XFS or btrfs has not been measured.
 3. It waits only while the agent's fetch heartbeat (`<key>/.incoming`) is fresh, and never past `wait` seconds.
 4. Otherwise it runs the download unchanged, and passes its exit code through.
 
@@ -142,8 +239,8 @@ otherwise it refuses before writing and the pod downloads. The cache's own copie
   download; this is a limit of the shared peer resolver, not of the cache.
 - **Harvest.** For a pod whose init exited 0 and a key the node does not have, it copies the pod's `emptyDir` from
   the host into a new generation, hashing as it copies. It publishes the copy only if its fingerprint is the one the
-  init reported, so a file the engine removed, added or rewrote after starting is never cached. A download that
-  reported no fingerprint is not kept.
+  init reported, so a file the engine removed, added or rewrote after starting is never cached, and only if the
+  completeness rule lets it be shared. A download that reported no fingerprint is not kept.
   - The walk opens every file before copying any, then copies `Parallel` (8) files at a time from those
     descriptors. After each copy the file's size, mtime and change time must still be those the walk saw, so a
     shard rewritten in place, even with its mtime set back, is refused. Unlinking a file changes it too, so a pod
@@ -162,14 +259,140 @@ otherwise it refuses before writing and the pod downloads. The cache's own copie
   recently used keys first. A key used by a pending or running pod on the node, or busy with a fill, harvest or
   transfer, is never evicted. The node is removed from a key's sources before its files go.
 
+**Sibling keys.** Two downloads of one model version for one tenant whose recipes differ have two keys. A Dynamo
+frontend's download init and its workers' are such a pair: the workers' also carries the node-cache variables and
+the node name, so the frontend never found the workers' copy and downloaded the whole model again. Keys with the
+same tenant scope and `ShareKey` form a family (`modelcache.Family`), recorded in `<key>/.family`. A key with no
+generation on the node is given one whose files are hard links to a sibling's (`Store.Link`, `model_cache_sibling.go`):
+the pod seeds from it, every file checked against the manifest as it copies, and the node keeps one copy of the
+model. The agent links:
+
+- before the pod's init runs and before any single-flight plan, so the helper finds a copy and seeds; and
+- instead of harvesting a finished download that holds exactly a sibling's tree as a seed would leave it
+  (`TreeMatches`: the same entries, every file's sha256, and every entry's and the volume's owner and mode), so a
+  frontend that downloaded keeps no second copy. A download that left other owners or modes (another user's) is
+  kept as the key's own copy.
+
+It links only when all of these hold, and otherwise the pod downloads as before:
+
+- before the pod's own download has run, the sibling's tree holds exactly the content this key's recipe is known to
+  make (`Store.RecipeTreeOf`, `<key>/.recipe-tree`: the `ContentDigest` recorded when the key's own harvest or fetch
+  published, or its own download matched a sibling). The digest covers paths, types, sizes, sha256 and link targets,
+  not modes or owners: the seed leaves the sibling's modes (the link rule below requires them world-readable). Two
+  recipes can download identical weights while one also generates files (a `chat_template.jinja`); a seed skips the
+  recipe's init, so a weights-only sibling would start that pod without them. With no record, or another tree recorded,
+  the sibling is not linked (`TestModelCacheDoesNotSeedARecipeFromASiblingMissingItsGeneratedFiles`). This rule
+  governs only the sibling link: a generation of the key's own, harvested from its own recipe or fetched from a peer
+  that holds the same key (`Fetch`), still seeds the pod. The recipe's init runs when no such generation is on the
+  node. It also runs in two other cases (`seedFromCache`, `cmd/nvsnap-helper/modelcache.go`): when the seed from such
+  a generation fails (a file that does not match the manifest), the helper empties the volume and downloads; and an
+  init that restarts and finds the volume not empty downloads at once, onto what is there, without seeding (unless
+  its single-flight plan is still to wait for the agent's stream into it);
+- the download writes no other volume a later container reads (no `--watch` volume): a seed would not produce it;
+- every sibling generation on the node holds the same content (`ContentDigest`: paths, types, sizes, sha256,
+  link targets). A metadata-only download beside a full one leaves no way to tell which tree the pod's recipe
+  makes;
+- any user can read the tree (`WorldReadable`): another recipe wrote it, perhaps as another user;
+- before the pod's own download has run, the completeness rule proves the sibling's tree **complete**
+  (`modelcache.Complete`; `Limits.CompleteOnly`). An unjudged tree (no index and no `*.safetensors` file: a
+  frontend's tokenizer-only download, a single unindexed `.bin`) says nothing of what another recipe writes, so it
+  is never linked to a key whose download has not run: a worker would start without its weights. Incomplete trees
+  are never kept, so never a sibling. After the download, a sibling is linked only when it holds exactly the pod's
+  own tree, which harvest has already judged for the pod's key.
+
+Every path that publishes a generation (harvest, fetch, link) records the key's family before the generation is in
+view (`Limits.Family`), so a listed copy is always a sibling of its family: a link decided in between used to see
+one sibling fewer, and could link where two siblings disagree (`TestPublishRecordsTheFamilyBeforeTheCopyIsInView`).
+
+`Store.Link` does not take the sibling's verdict: it judges the linked tree again for the linking key (its
+`VariesByPod`), as a fetch does, and publishes nothing the rule refuses
+(`TestModelCacheNeverLinksAWorkerToAnIncompleteSibling`, `TestLinkJudgesTheTreeAgainForTheLinkingKey`).
+
+**Owners of a linked copy.** A linked generation is marked `linked` in its manifest; its owners are those the
+sibling's download gave the tree, perhaps as another user. A seed of it changes no owner
+(`modelcache.LinkedOwnersMatch`), whether the helper runs as root or not: every entry must be owned by the helper's
+effective user, in the volume's group when the volume is set-group-ID (the pod's `fsGroup`) and the helper's
+effective group otherwise, and the volume's own owner must be the one recorded. Those are the owners this key's
+download, run by the same helper, would have left. Otherwise the seed refuses before writing and the pod
+downloads; a root helper never chowns a frontend's volume to a worker's user. When a pod of a linked key
+downloads (its termination message reports a downloaded tree, not a seed), the agent keeps that download as the
+key's own generation and removes the link, so later pods of the key seed from it instead of downloading again
+(`TestModelCacheKeepsTheDownloadOfAPodItsLinkDidNotServe`, `TestSeedOfALinkedGenerationChangesNoOwner`). A
+frontend whose helper runs as another user than its workers' thus downloads once per node, as before linking.
+
+The agent never copies a linked copy into a pod's volume itself: a single-flight stream that falls back to a node's
+published copy treats a linked one as unavailable, and `streamer.finish` refuses any linked manifest before writing,
+since the agent runs as root and would give the volume the sibling download's owners
+(`TestSingleFlightAStreamDoesNotCopyALinkedPublishedCopy`, `TestStreamFinishRefusesALinkedManifest`).
+
+Links made by a build from before the `linked` field read as ordinary copies. At start the agent groups the
+generations whose regular files share inodes across keys and marks the links among them (`Store.MarkLinks`). The
+original is the oldest unmarked generation of the group (a link is made after the copy it links to) whose files were
+made in its own tree (statx birth time no earlier than the tree directory's); it stays as it is, and every other
+unmarked member is marked. A link's files are older than its tree, so when the original is gone (its key evicted) the
+oldest link left is not taken for it. On a file system that records no birth time, the oldest unmarked generation is
+the original only beside a marked link, and otherwise the whole group is marked
+(`TestMarkLinksMarksCopiesSharingFilesWithAnotherKey`, `TestMarkLinksLeavesTheOriginalOfAMarkedLink`,
+`TestMarkLinksMarksEveryLinkWhenTheOriginalIsGone`, and `TestModelCacheMarksAnEarlierBuildsLinksAtStart` through the
+agent's start).
+
+Each linked file must be the regular file of its recorded size, and the seed checks its bytes. A linked file
+shares its inode with the sibling's, so `Usage` counts it once and evicting either key leaves the other whole. A
+key whose family a pending or running pod on the node uses is not evicted: that pod's key may share its files or
+be linked from it next.
+
+**Restore placeholders without GPUs.** A CPU pod's download init (a Dynamo frontend's) is wrapped only when the pod
+is a restore placeholder (`placeholderModelCachePatches`); a cold CPU pod is admitted as before
+(`TestColdPodWithoutGPUsIsLeftAsItWas`). On a node that holds its workers' copy, the placeholder's key is linked to
+it (above) and seeds, instead of downloading the model again.
+
+Assumptions, and how each is checked:
+
+| Assumption | Status | How to verify |
+|---|---|---|
+| U: a download that varies by pod is downloaded from the registry once per cluster, its other pods streaming the holder's tree | verified in host tests only (this build); unverified on a cluster | count the model's `source="ngc"` inits (`ModelCacheSourceInits`) after a cold start of a multi-node DeepSeek function: 1 |
+| V: a cold CPU pod's spec is unchanged by admission | verified (host test `TestColdPodWithoutGPUsIsLeftAsItWas`, this build) | `go test ./internal/webhook -run TestColdPodWithoutGPUs` |
+| V: a CPU restore placeholder's init is wrapped and mounts the cache | verified (host tests in `internal/webhook/cpu_model_cache_test.go`, this build) | `go test ./internal/webhook -run SeedsItsDownloadFromTheNodeCache` |
+| V: a sibling link serves only a tree the rule proves complete | verified (host test `TestModelCacheNeverLinksAWorkerToAnIncompleteSibling`, this build) | `go test ./internal/agent -run NeverLinks` |
+| V (non-root), U (root): a seed of a linked copy changes no owner; a pod that could not seed from a link keeps its own download | verified as a non-root helper (host tests `TestSeedOfALinkedGenerationChangesNoOwner`, `TestModelCacheKeepsTheDownloadOfAPodItsLinkDidNotServe`, this build); unverified for a helper running as root (the host tests do not run as root) | `go test ./internal/modelcache -run LinkedGeneration`; on a node, a frontend placeholder's init log `cannot give the tree its recorded owners` is followed by agent log `removed its link to a sibling's copy` |
+| U: real frontends' and workers' download inits run as the same user, so a link seeds | unverified | compare the `uid` of a worker's cache `MANIFEST` entries with the frontend init's user |
+| U: a Dynamo frontend's download and its workers' resolve to one family (same tenant scope and `ShareKey`) | verified for the test fixtures only; unverified for the GLM vLLM and SGLang charts on a cluster | compare `modelcache.Family` of a frontend and a worker pod of one function (agent log `linked the key to a sibling's copy`) |
+| U: real frontends download a sharded safetensors tree with an index (so the rule calls the workers' copy complete) | unverified | list the workers' cache generation's `MANIFEST` (`"complete":true`) on a node after a cold start |
+| V: for a download that varies by pod, an unindexed tree (a per-rank subset, a metadata-only tree keeping one unindexed weight file) is not shared on any path; where the key names its model directory (an NGC download with a chart layout, `modelid.Result.ModelDir`), a tree in another artifact's directory is not shared either, and an indexed tree in the key's directory is. A download with no known directory (any other source) gets no directory check: its indexed tree is shared wherever it lies | V: host tests (this build) | `go test ./internal/modelcache -run 'Shareable\|VariesByPod\|EarlierRule'`; `go test ./internal/agent -run 'WithoutProof\|KeepsAnIndexedTree'` |
+| U: real ModelExpress charts write the model to `<NGC_MODEL_MOUNT>/<name>_v<version>` and point the engine there, and the target artifact (`MX_TARGET_NGC_MODEL_NAME`) is the only per-pod change to the directory | U: checked only against the captured pod specs in `internal/webhook/testdata/realpods` (the engine serves `/config/models/<name>_v<version>`); the chart template is not in this repo | on a node, a target replica's agent log `is not in the model directory` and the seed replica's `source="ngc"` init |
+| U: a target replica given the seed's full tree in the key's directory (the key's own `<name>_v<version>`) runs correctly | U: not tested; the rule only keeps the target's own artifact directory from being shared | start a target replica on a node holding the seed's copy and check the engine loads |
+| U: no indexed varies-by-pod download leaves an index naming every shard while its pods need different files beyond it | U | review new download recipes that read pod identity |
+| V: copies judged by an earlier rule version are judged again before any pod seeds from them | V: host test `TestAGenerationJudgedByAnEarlierRuleIsJudgedAgain` (this build); U: the cost of the one re-judge on a node after upgrade | `go test ./internal/modelcache -run EarlierRule` |
+| V: a stream never copies a linked published copy | V: host tests `TestSingleFlightAStreamDoesNotCopyALinkedPublishedCopy`, `TestStreamFinishRefusesALinkedManifest` (this build) | `go test ./internal/agent -run 'LinkedPublishedCopy\|RefusesALinkedManifest'` |
+| V: an earlier build's link sharing inodes with another key's copy is marked at start; a current link's original is not | V: host tests with the old manifest shape (this build) | `go test ./internal/modelcache -run MarkLinks` |
+| V: earlier build's links whose original was since evicted, two or more still sharing inodes, are all marked; the original of a group is left unmarked | V: host tests `TestMarkLinksMarksEveryLinkWhenTheOriginalIsGone`, `TestMarkLinksMarksCopiesSharingFilesWithAnotherKey` on ext4 (this build) | `go test ./internal/modelcache -run MarkLinks` |
+| U: a lone earlier build's link whose original was since evicted (its files no longer shared) is found | U: not found; it shares no inode, so it stays an ordinary copy | none in code; `find <root> -links 1` cannot tell it apart |
+| U: the cache file system on GPU nodes records a birth time (statx `STATX_BTIME`); without one, MarkLinks falls back to marking the whole group when no link is marked | U: ext4 on the build host records it; the nodes' cache file system is not checked | on a node, `stat -c %W <root>/<key>/gen-*/tree` is not `0` |
+| U: an earlier build made a link at least one file-system timestamp tick after the original's first file was made | U: holds when the original's harvest or fetch took longer than a tick (a model tree takes seconds); not checked | compare `stat -c %W` of a link's tree and its first file |
+| V: a key's sharing parameters depend on its key only (`variesByPod` is in the recipe the key hashes; the model directory comes from the `ShareKey`) | V: code, `internal/webhook/node_model_cache.go` `ResolveModelCacheDownload` (this build) | read `ResolveModelCacheDownload`: `recipe += "variesByPod\n"`, `d.ModelDir = res.ModelDir()` |
+| V: at start, a copy an earlier rule version judged, of a key whose parameters are recorded, is judged as a pod of the key would and offered to peers with no pod on the node; one the key's rule refuses is removed | V: host tests `TestModelCacheOffersAnEarlierRulesCopiesAtStartWithoutAPod`, `TestModelCacheJudgesAtStartByTheKeysRecordedRule` (this build) | `go test ./internal/agent -run 'AtStart'` |
+| V: a `.sharing` record an earlier rule version's build wrote is read by the next one | V: host tests `TestModelCacheOffersAnEarlierRulesCopiesAtStartWithoutAPod` (record rewritten to the earlier rule), `TestSharingRecordRoundTrips` (this build) | `go test ./internal/agent -run AtStart`; `go test ./internal/modelcache -run SharingRecord` |
+| V: no build in the field writes `.sharing` in another shape | V: `.sharing` first appears in this branch's local commits (`git log -S'".sharing"'`); ct4 runs int15t-trt2, which has none; int15v3 is deployed nowhere (per the coordinator, not checked on a cluster) | `git log -S'".sharing"' -- src/compute-plane-services/nvsnap` |
+| U: copies from builds before this one (no `.sharing`) cost one extra registry download per key that a peer needs before a pod of the key runs on the holding node | U: by design (left for a pod of the key); not measured on a cluster | after the upgrade, count `source="ngc"` inits per model (`ModelCacheSourceInits`) |
+| V: a zero statx birth time is taken as none, and with none MarkLinks marks the whole group unless a marked link is beside it | V: host tests `TestBirthTakesAZeroBirthTimeAsUnknown`, `TestMarkLinksWithoutBirthTimes*` (birth stubbed; this build) | `go test ./internal/modelcache -run 'Birth'` |
+| V: writers of a key's `.family` running at once never fail each other | V: host test `TestConcurrentFamilyWritersDoNotCollide` (this build) | `go test ./internal/modelcache -run ConcurrentFamily` |
+| U: the restore wait drops from ~10 min to the seed time | unverified (no cluster run of this build) | time the frontend placeholder's init on a restore with the workers' copy on the node |
+| U: seeds clone on XFS with reflink or btrfs | unverified | `filefrag -v` on a seeded shard and its cache copy (shared extents) |
+
 ## 5. Failure handling
 
 | Failure | Result |
 |---|---|
 | Corrupt or missing cached file | The helper's copy fails its checksum; the pod downloads |
+| Sibling keys on the node hold different trees, one not every user can read, or one the rule does not prove complete | No link (`link skipped`); the pod downloads |
+| A linked copy's owners are not those the pod's download would write | The seed refuses (`ErrOwner`) before writing; the pod downloads, and the agent keeps that download for the key and removes the link |
 | Peer serves bytes that do not match its manifest | The fetch is discarded; the next peer is tried; with none left, the key is not fetched again for 10 minutes |
 | Agent restarts during a fetch | The heartbeat goes stale; waiting inits download; the attempt is removed at the next start |
 | Download init fails | Nothing is harvested |
+| The download left a tree that lacks a shard its index names (metadata only), or an unjudged tree of a download that varies by pod | Nothing is harvested (`harvest skipped`); the next pod of the key downloads |
+| A peer serves a tree that lacks a shard | The fetch is discarded, as for a bad checksum |
+| A streamed copy (single flight) lacks a shard | The stream ends without the done marker; the pod's helper downloads |
+| A generation from before the completeness rule, or judged by an earlier rule version | Not seeded or served until judged again in place: at the agent's start when its key's parameters are recorded, otherwise when a pod of its key comes to the node; offered to peers once the rule lets it be shared, removed if the rule refuses it |
 | A file changes, or the pod is torn down, during a harvest | The harvest is discarded; the next cold start downloads and harvests again |
 | Disk short | The attempt is skipped; the pod downloads as before |
 | Feature off, or auth not required | The webhook does not wrap inits; the agent does not start the cache |
@@ -192,6 +415,10 @@ disk is too small for such a model; the agent then keeps nothing and says why (`
 budget`).
 
 ## 8. Not built
+
+- **A seed with no copy on ext4.** ext4 cannot clone a file, and a hard link or bind mount of the cache's files into
+  the pod's volume would let the workload change the cache, so a seed there copies (in the kernel). Putting `root`
+  and the kubelet's pods directory on XFS with reflink, or btrfs, makes seeds clones.
 
 - **Cross-node deduplication of the first download** is single flight, a separate design and switch
   ([model-cache-single-flight.md](model-cache-single-flight.md)).

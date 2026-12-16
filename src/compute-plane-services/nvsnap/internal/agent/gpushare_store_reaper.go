@@ -58,6 +58,9 @@ func (a *Agent) reapNode(ctx context.Context, now time.Time) {
 	a.syncCompanionTools()
 	if criuIsDefault() {
 		a.criuRestorer().resolveAbandonedVerifies(ctx, now)
+		// After the pod list: an entry past its grace whose pod is not in
+		// it is a pod gone (restored_watch_entries.go).
+		a.criuRestorer().sweepRestoredWatches(ctx, pods.Items, now)
 	}
 }
 

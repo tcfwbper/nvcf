@@ -48,6 +48,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelcache"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
@@ -782,6 +783,12 @@ func (s probeShape) String() string {
 	}
 	return fmt.Sprintf("%s %s initialDelay=%ds period=%ds timeout=%ds failureThreshold=%d",
 		s.Kind, h, s.InitialDelayS, s.PeriodS, s.TimeoutS, s.FailureThreshold)
+}
+
+// modelInitSeeded exposes only the presence of the model cache's
+// completion marker to the init outcome and source counters.
+func modelInitSeeded(t *corev1.ContainerStateTerminated) bool {
+	return strings.Contains(t.Message, modelcache.InitSeeded)
 }
 
 // terminationShape is what nvsnap keeps of a container's termination:

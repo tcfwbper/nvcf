@@ -389,6 +389,10 @@ type streamer struct {
 
 var errHelperDownloads = report.Sentinel(report.NewCode("HELPER_DOWNLOADS"), report.Msg("model cache: the pod downloads on its own"))
 
+// errLinkedCopy: the copy a stream would end with is linked to a sibling
+// key's, whose owners a stream may not apply (streamer.finish).
+var errLinkedCopy = errors.New("model cache: the copy is linked to a sibling key's, with that download's owners")
+
 type copied struct {
 	from  modelcache.LiveEntry // the source's file when it was copied
 	sum   string
@@ -675,7 +679,15 @@ func randHex() string {
 // it under another path), removes what the manifest does not list, makes
 // its directories and symlinks, and gives every entry its recorded owner,
 // mode and mtime.
+//
+// A linked manifest (a key's copy linked to a sibling's, Manifest.Linked)
+// is refused before anything is written: its owners are the sibling
+// download's, not those this key's download writes, and the agent, as
+// root, would give them to the pod's volume. The pod downloads instead.
 func (s *streamer) finish(ctx context.Context, root *os.Root, m modelcache.Manifest) error {
+	if m.Linked {
+		return errLinkedCopy
+	}
 	if err := m.Check(modelcache.Limits{MaxEntries: modelCacheMaxEntries}); err != nil {
 		return err
 	}

@@ -5,6 +5,7 @@ package agent
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -47,5 +48,44 @@ func TestInetAddrMapMoves(t *testing.T) {
 	}
 	if inetAddrMapMoves("", "10.1.48.132") {
 		t.Error("an empty map moves nothing")
+	}
+}
+
+// A Service's cluster address in the map gets no rule; the pods' moves
+// keep theirs.
+func TestInstanceNATRulesLeaveServiceAddressesOut(t *testing.T) {
+	v4, _ := instanceNATRules("10.96.0.10=10.96.1.10,10.0.0.6=10.1.0.6", "10.96.0.10")
+	if len(v4) != 1 || v4[0][5] != "10.0.0.6/32" {
+		t.Fatalf("rules %v, want only the pod's", v4)
+	}
+}
+
+// KNOWN LIMIT (pinned, decided on #3989): after a cross-namespace restore
+// no DNAT rule leads a Service cluster address anywhere, neither a moved
+// one (serviceMoves) nor a single-backend alias (ServiceAddrs). The
+// restored sockets are rewritten once (the inet address map), and names
+// follow the new instance; but a process that reconnects to a cached
+// single-backend VIP without resolving again reaches the source instance
+// while it lives. A rule would outlive its premise (the VIP may be
+// reassigned); the full fix needs a watcher, after the scope freeze. The
+// pod addresses keep their rules. Built as the group restore builds them.
+func TestKnownLimitNoNATOnServiceAddressesAfterACrossNamespaceRestore(t *testing.T) {
+	pods := "10.0.0.6=10.1.0.6,10.0.0.7=10.1.0.7"
+	moves := "10.96.0.10=10.96.1.10" // the Service moved to its counterpart's address
+	aliases := "10.96.0.20=10.0.0.7" // a single-backend Service of a restored pod
+	addrMap := aliasAddrMap(moveAddrs(pods, moves), aliases)
+	for _, vip := range []string{"10.96.0.10", "10.96.0.20"} {
+		if !inetAddrMapMoves(addrMap, vip) {
+			t.Fatalf("%s is not in the inet address map %q: its sockets are not rewritten", vip, addrMap)
+		}
+	}
+	req := RestoreRequest{InetAddrMap: addrMap, ServiceAddresses: serviceAddresses(moves, aliases)}
+	v4, v6 := memberNATRules(req)
+	var got []string
+	for _, r := range v4 {
+		got = append(got, r[5])
+	}
+	if want := []string{"10.0.0.6/32", "10.0.0.7/32"}; len(v6) != 0 || strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("NAT rules %v (v6 %v), want only the pods' %v: a Service address must have no rule", got, v6, want)
 	}
 }

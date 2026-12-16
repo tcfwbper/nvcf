@@ -142,6 +142,36 @@ func (r Result) ShareKey() string {
 	return r.Identity.URI() + "#" + r.Layout
 }
 
+// ModelDir is the directory, relative to the landing volume, the model of
+// a download whose layout the chart decides lies in, when the ShareKey
+// names one; "" otherwise. The NGC CLI's download-version writes an
+// artifact org/team/<name>:<version> into <dest>/<name>_v<version> (<name>
+// when no version is given), and dest is the layout's path in the volume.
+// A tree with the model anywhere else is another artifact's download.
+func (r Result) ModelDir() string {
+	if r.Identity.Scheme != "ngc" {
+		return ""
+	}
+	form, rel, ok := strings.Cut(r.Layout, ":")
+	if !ok || (form != "init-ngc" && form != "engine-ngc") {
+		return ""
+	}
+	ref := r.Identity.Ref
+	name, version, _ := strings.Cut(ref[strings.LastIndex(ref, "/")+1:], ":")
+	if name == "" || strings.ContainsAny(name+version, "/$") {
+		return ""
+	}
+	dir := name
+	if version != "" {
+		dir += "_v" + version
+	}
+	p := path.Join(rel, dir)
+	if path.IsAbs(p) || p == ".." || strings.HasPrefix(p, "../") {
+		return ""
+	}
+	return p
+}
+
 // layoutOf renders a downloader's form and where in its volume it writes.
 func layoutOf(form string, l Landing) string {
 	if l.MountPath == "" {

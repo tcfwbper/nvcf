@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -184,9 +185,12 @@ func TestPreflightRefusalSpendsNoAttempt(t *testing.T) {
 	}
 }
 
-// A refusal of an older bundle is over: it is dropped when another
-// namespace's refusal is recorded under the current one.
-func TestPreflightRefusalOfAnOlderBundleIsDropped(t *testing.T) {
+// A refusal of another bundle is kept when another namespace's refusal is
+// recorded under the current one: during a rollout, agents of both
+// bundles write the record, and neither wipes the other's refusals. The
+// namespace refused under the other bundle is preflighted again here
+// while attempts remain (refusalRetries).
+func TestPreflightRefusalOfAnotherBundleIsKept(t *testing.T) {
 	old := refusalRecord("1")
 	old.Data[refusalKeyPrefix+pfrOldUID] = "older-bundle"
 	old.Data[groupAgentBundleKey] = "older-bundle"
@@ -197,8 +201,11 @@ func TestPreflightRefusalOfAnOlderBundleIsDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := getRecord(t, a, criuGroupConfigMapName(key))
-	if _, kept := d[refusalKeyPrefix+pfrOldUID]; kept || !refusedIn(d, pfrNewUID, fbBundle) {
-		t.Errorf("record %v: want only pfr-new's refusal, under the current bundle", d)
+	if !refusedIn(d, pfrOldUID, "older-bundle") || !refusedIn(d, pfrNewUID, fbBundle) || d["captures"] != "1" {
+		t.Errorf("record %v: want pfr-old's refusal under the older bundle beside pfr-new's under the current one, no attempt spent", d)
+	}
+	if !refusalRetries(d, pfrOldUID, fbBundle) || refusalRetries(d, pfrNewUID, fbBundle) {
+		t.Errorf("record %v: pfr-old is preflighted again under a new bundle with attempts left, pfr-new is not", d)
 	}
 }
 
@@ -272,10 +279,15 @@ func TestCRIUFallbackReasonPreflightRefusal(t *testing.T) {
 		"refusal, its namespace recreated":           {refusal("preflight: x", a), "a-uid-2", ""},
 		"refusal, two namespaces":                    {refusal("preflight: x", map[string]string{"a-uid": fbBundle, "b-uid": fbBundle}), "b-uid", criuGroupStateFailed},
 		"refusal, its namespace under an old bundle": {refusal("preflight: x", map[string]string{"a-uid": "older"}), "a-uid", ""},
-		"refusal of no namespace UID":                {refusal("preflight: x", nil), "b-uid", ""},
-		"refusal, namespace unknown":                 {refusal("preflight: x", a), "", criuGroupStateFailed},
-		"capture failure, another namespace":         {refusal("criu dump exited 1", a), "b-uid", criuGroupStateFailed},
-		"reason only mentions preflight":             {refusal("group: preflight: x", a), "b-uid", criuGroupStateFailed},
+		"refusal, its namespace under an old bundle, no attempt left": {func() map[string]string {
+			d := refusal("preflight: x", map[string]string{"a-uid": "older"})
+			d["captures"] = strconv.Itoa(criuGroupMaxCaptures)
+			return d
+		}(), "a-uid", criuGroupStateFailed},
+		"refusal of no namespace UID":        {refusal("preflight: x", nil), "b-uid", ""},
+		"refusal, namespace unknown":         {refusal("preflight: x", a), "", criuGroupStateFailed},
+		"capture failure, another namespace": {refusal("criu dump exited 1", a), "b-uid", criuGroupStateFailed},
+		"reason only mentions preflight":     {refusal("group: preflight: x", a), "b-uid", criuGroupStateFailed},
 		"restore failed with a preflight reason": {map[string]string{"state": criuGroupStateRestoreFailed, "reason": "preflight: x", "captures": "3",
 			"source": "a/p", refusalKeyPrefix + "a-uid": fbBundle}, "b-uid", criuGroupStateRestoreFailed},
 	} {

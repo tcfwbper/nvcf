@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"sigs.k8s.io/yaml"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
 
 // agentPackages are the packages of the agent binary that call the
@@ -25,6 +27,7 @@ var agentPackages = []string{
 	"../checkpointstore",
 	"../election",
 	"../modelvolume",
+	"../nscapture",
 	"../rootfsonly",
 	"../tenant",
 	"../webhook",
@@ -251,5 +254,26 @@ func TestAgentRBACCoversItsClientCalls(t *testing.T) {
 	sort.Strings(missing)
 	for _, m := range missing {
 		t.Errorf("the agent ClusterRole does not allow %s", m)
+	}
+}
+
+// TestAgentRBACCoversNamespaceCaptureScale: namespace capture reads
+// /scale through the dynamic client, which the typed-call scan does not
+// see; every controller kind it reads must have its get rule, granted
+// unconditionally (namespace capture has no switch).
+func TestAgentRBACCoversNamespaceCaptureScale(t *testing.T) {
+	allowed := agentRules(t)
+	for gk, resource := range nscapture.DefaultConfig().ScaleResources {
+		group, _, _ := strings.Cut(gk, "/")
+		if !allowed[[2]string{group, resource + "/scale"}]["get"] {
+			t.Errorf("the agent ClusterRole does not allow get %s/%s/scale", group, resource)
+		}
+	}
+	raw, err := os.ReadFile(agentRBACTemplate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "namespaceCapture.enabled") {
+		t.Error("the agent ClusterRole still gates namespace capture on a switch")
 	}
 }

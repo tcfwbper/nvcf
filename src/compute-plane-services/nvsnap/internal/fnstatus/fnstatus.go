@@ -62,10 +62,11 @@ const (
 	// run MaxStalls times: admission starts its pods cold, keeping it.
 	StateStalled = "stalled"
 
-	// StateAbandoned is a capture being verified whose namespace went
-	// before a restore of it served (the agent marked its record
-	// AbandonedKey): nothing can verify it, and the configuration's next
-	// deployment captures it again.
+	// StateAbandoned is a capture whose verification ended with its
+	// namespace, before a restore of it served (the agent's
+	// criuGroupStateAbandoned; AbandonedKey says when): nothing can verify
+	// it, and the configuration's next deployment captures it again
+	// within its attempts.
 	StateAbandoned = "abandoned"
 	// AbandonedKey is the agent's groupAbandonedKey.
 	AbandonedKey = "abandonedAt"
@@ -238,8 +239,6 @@ func configuration(key string, d, c map[string]string) Configuration {
 		cfg.Cachedir = cachedirRanks(c, cfg.Ranks)
 	}
 	switch {
-	case cfg.State == StateVerifying && d[AbandonedKey] != "":
-		cfg.State = StateAbandoned
 	case Restorable(d):
 		cfg.Method = MethodCRIU
 	case cfg.State == StateComplete && cfg.Stalls >= MaxStalls:

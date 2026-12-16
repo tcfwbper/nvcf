@@ -154,8 +154,22 @@ func TestDriveTeardownRecordsItsOutcome(t *testing.T) {
 	self.UID = "killed-0"
 	peer = terminating(restoredRank(1, 2), time.Now().Add(-29*time.Second))
 	c = &criuAutoRestorer{a: &Agent{kubeClient: fake.NewSimpleClientset(self, peer), log: logrus.New()}}
-	dir := arm(self, true)
-	go func() { time.Sleep(200 * time.Millisecond); _ = os.RemoveAll(dir) }()
+	workDir := arm(self, true)
+	// The work dir goes at once (a rename, then its removal): the driver
+	// sees it held or gone, never the hold removed with the dir still
+	// there, which os.RemoveAll passes through (it removes the files
+	// first) and which the driver does not count as a deadline (reported
+	// separately as a product race, review of 2de5a983d). Racing
+	// RemoveAll against the poll failed this test about one run in 15.
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		gone := workDir + ".removed"
+		if err := os.Rename(workDir, gone); err != nil {
+			t.Errorf("remove the work dir: %v", err)
+			return
+		}
+		_ = os.RemoveAll(gone)
+	}()
 	c.driveTeardown(t.Context(), self, logrus.NewEntry(quietLog()))
 	if got := outcome(metrics.TeardownDeadline) - deadline; got != 1 {
 		t.Fatalf("a rank killed with its work dir removed: deadline teardowns +%v, want +1", got)
@@ -192,7 +206,7 @@ func TestDriveTeardownRecordsItsOutcome(t *testing.T) {
 	self.UID = "lift-retried-0"
 	peer = exitedRank(terminating(restoredRank(1, 2), time.Now().Add(time.Minute)))
 	c = &criuAutoRestorer{a: &Agent{kubeClient: fake.NewSimpleClientset(self, peer), log: logrus.New()}}
-	dir = arm(self, true)
+	dir := arm(self, true)
 	fails := 2
 	liftHold = func(d string) error {
 		if fails > 0 {
@@ -265,7 +279,7 @@ func TestTallyCaptureRecords(t *testing.T) {
 		// stuck verifying for a day; its age from startedAt
 		captureRecord(criuGroupConfigMapPrefix+"d", now, map[string]string{"state": "verifying", "agentBundle": "v1", "startedAt": ts(24 * time.Hour)}),
 		// its namespace went before it was verified
-		captureRecord(criuGroupConfigMapPrefix+"g", now, map[string]string{"state": "verifying", "agentBundle": "v1", "startedAt": ts(48 * time.Hour),
+		captureRecord(criuGroupConfigMapPrefix+"g", now, map[string]string{"state": criuGroupStateAbandoned, "agentBundle": "v1", "startedAt": ts(48 * time.Hour),
 			groupAbandonedKey: ts(47 * time.Hour)}),
 		// an alias: no bundle of its own; its age from its creation
 		captureRecord(criuGroupConfigMapPrefix+"e", now.Add(-3*time.Hour), map[string]string{"state": "alias", "alias": "a", "agentBundle": "v2"}),

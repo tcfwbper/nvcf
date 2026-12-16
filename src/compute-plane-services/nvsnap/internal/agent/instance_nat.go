@@ -25,8 +25,19 @@ import (
 
 // instanceNATRules returns, for an inet address map ("OLD=NEW,..."), the
 // iptables arguments of one DNAT rule per moved address, by address family.
-func instanceNATRules(inetAddrMap string) (v4, v6 [][]string) {
+// An address of noNAT (a Service's cluster address) gets no rule: a rule
+// lives as long as the pod, while what holds a cluster address can change
+// after the restore (the Service deleted and its address given to
+// another), and a rule to one pod would pin a replicated Service to it.
+// Its sockets from the capture are still moved by CRIU (the map); new
+// connections go by name or to the address, as kube-proxy serves it then.
+func instanceNATRules(inetAddrMap string, noNAT ...string) (v4, v6 [][]string) {
 	seen := map[string]bool{}
+	for _, ip := range noNAT {
+		if a := net.ParseIP(strings.TrimSpace(ip)); a != nil {
+			seen[a.String()] = true
+		}
+	}
 	for _, pair := range strings.Split(inetAddrMap, ",") {
 		o, n, ok := strings.Cut(strings.TrimSpace(pair), "=")
 		old, nw := net.ParseIP(strings.TrimSpace(o)), net.ParseIP(strings.TrimSpace(n))
@@ -62,10 +73,16 @@ func inetAddrMapMoves(inetAddrMap, ip string) bool {
 	return false
 }
 
-// natInstanceAddresses installs instanceNATRules in the network namespace of
-// host pid hostPID.
-func natInstanceAddresses(hostPID int, inetAddrMap string, log *logrus.Entry) error {
-	v4, v6 := instanceNATRules(inetAddrMap)
+// memberNATRules are the NAT rules member restore req installs: its inet
+// address map's, less the Service cluster addresses (req.ServiceAddresses).
+func memberNATRules(req RestoreRequest) (v4, v6 [][]string) {
+	return instanceNATRules(req.InetAddrMap, req.ServiceAddresses...)
+}
+
+// natInstanceAddresses installs instanceNATRules (with no rule for the
+// Service addresses noNAT) in the network namespace of host pid hostPID.
+func natInstanceAddresses(hostPID int, inetAddrMap string, noNAT []string, log *logrus.Entry) error {
+	v4, v6 := instanceNATRules(inetAddrMap, noNAT...)
 	netns := "--net=" + hostProcBase() + "/" + strconv.Itoa(hostPID) + "/ns/net"
 	for tool, rules := range map[string][][]string{"iptables": v4, "ip6tables": v6} {
 		for _, r := range rules {

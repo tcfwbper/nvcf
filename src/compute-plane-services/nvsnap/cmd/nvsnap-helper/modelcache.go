@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelcache"
@@ -52,42 +53,31 @@ func modelCacheCmd(args []string) (int, error) {
 	if *planWait > 0 {
 		w.uid, w.planWait, w.maxWait = os.Getenv(modelcache.PodUIDEnv), time.Duration(*planWait)*time.Second, time.Duration(*maxWait)*time.Second
 	}
-	switch seedFromCache(*cache, *to, w) {
+	source := waitForSource(*cache, *to, w)
+	if source != filled && (*planWait > 0 || *signal != "") {
+		writer, next, err := claimVolume(*signal, *cache, *to, w, source, time.Duration(*stopWait)*time.Second)
+		if err != nil {
+			return 1, err
+		}
+		defer func() { _ = writer.Close() }()
+		source = next
+	}
+	switch source {
 	case filled:
 		report(modelcache.InitSeeded)
 		return 0, nil
 	case streamStopped:
-		// The agent wrote part of a tree. Say the pod downloads, wait for
-		// the agent to stop writing, then start afresh in an empty volume.
-		// Until the stream has stopped, the volume is left as it is: a
-		// download over a copy still being written would mix the two.
-		if !stopStream(*signal, *cache, w.uid, w.stale, time.Duration(*stopWait)*time.Second, w.poll) {
-			return 1, errors.New("model-cache: the agent still writes into the volume after --stop-wait; the volume is left as it is, and the init's restart looks again")
-		}
 		emptyDir(*to)
+	case localCopy:
+		if seedLocal(*cache, *to) {
+			report(modelcache.InitSeeded)
+			return 0, nil
+		}
+		if *signal != "" {
+			writeSignal(*signal, modelcache.SignalDownloading)
+		}
 	}
 	fmt.Println("nvsnap: model cache: downloading")
-	if *signal != "" {
-		// Before the download writes anything: the agent never streams
-		// into this volume, nor empties it to take the download over,
-		// once it reads this.
-		writeSignal(*signal, modelcache.SignalDownloading)
-		// The agent reads the signal only between its writes, and its
-		// stream may have begun after this helper decided to download
-		// (before its plan arrived). Read after the signal is written,
-		// a fresh stream heartbeat means the agent may still write or
-		// empty the volume: wait for it to stop, then start afresh in an
-		// empty volume. A download plan is written only once the agent
-		// has emptied the volume and stopped writing into it.
-		if w.uid != "" && modelcache.ReadPlan(*cache, w.uid) != modelcache.PlanDownload &&
-			heartbeatFresh(filepath.Join(*cache, modelcache.StreamingFileOf(w.uid)), w.stale) {
-			fmt.Println("nvsnap: model cache: the agent still streams into the volume; waiting for it to stop")
-			if !stopStream(*signal, *cache, w.uid, w.stale, time.Duration(*stopWait)*time.Second, w.poll) {
-				return 1, errors.New("model-cache: the agent still writes into the volume after --stop-wait; the volume is left as it is, and the init's restart looks again")
-			}
-			emptyDir(*to)
-		}
-	}
 	before := treesOf(watch, *maxEntries)
 	code, err := run(argv)
 	if code == 0 {
@@ -160,17 +150,17 @@ type waitRules struct {
 	planWait, maxWait time.Duration
 }
 
-// outcome is how seedFromCache ended.
+// outcome is how waitForSource ended.
 type outcome int
 
 const (
 	mustDownload  outcome = iota // the volume is as it was; download
 	filled                       // the volume holds the model
+	localCopy                    // attempt the local generation under the writer lock
 	streamStopped                // the agent wrote part of a tree; empty, then download
 )
 
-// seedFromCache fills to from the cache, or waits for the agent to fill
-// it, and says how it ended.
+// waitForSource selects a source without writing to the volume.
 //
 // With single flight the agent plans each pod. "download" runs the
 // download at once. "wait" waits while the agent streams into the volume
@@ -179,7 +169,7 @@ const (
 // within planWait, or no pod uid, the rules without single flight apply:
 // seed a complete generation, waiting only while a fetch's heartbeat is
 // fresh, and never past wait.
-func seedFromCache(cache, to string, w waitRules) outcome {
+func waitForSource(cache, to string, w waitRules) outcome {
 	start := time.Now()
 	waiting := false
 	if ents, err := os.ReadDir(to); err != nil || len(ents) > 0 {
@@ -234,16 +224,8 @@ func seedFromCache(cache, to string, w waitRules) outcome {
 			// The agent has not planned this pod yet. A node with a copy
 			// gets no plan: the default rule seeds from it at once.
 		default:
-			if gen, m, ok := modelcache.LatestIn(cache); ok {
-				began := time.Now()
-				err := modelcache.Seed(gen, m, to)
-				if err == nil {
-					fmt.Printf("nvsnap: model cache: seeded %d bytes from %s in %s\n", m.Bytes, filepath.Base(gen), time.Since(began).Round(time.Millisecond))
-					return filled
-				}
-				fmt.Println("nvsnap: model cache: the cached copy is unusable:", err)
-				emptyDir(to)
-				return mustDownload
+			if hasCopy(cache) {
+				return localCopy
 			}
 			if !heartbeatFresh(filepath.Join(cache, modelcache.IncomingFile), w.stale) {
 				fmt.Println("nvsnap: model cache: no copy on this node")
@@ -289,30 +271,75 @@ func writeSignal(dir, content string) bool {
 	return false
 }
 
-// stopStream tells the agent the pod downloads (when there is a signal
-// volume) and waits, at most max, until the agent's stream into the volume
-// has stopped: its heartbeat is gone or stale. The agent stops its
-// heartbeat only once its last write has returned, so a stale heartbeat
-// means nothing writes the volume any more. A signal that could not be
-// written is written again on every poll. It reports whether the stream
-// stopped; false leaves the volume to the agent.
-func stopStream(signal, cache, uid string, stale, max, poll time.Duration) bool {
-	signalled := signal == "" || writeSignal(signal, modelcache.SignalDownloading)
-	if uid == "" {
-		return true
-	}
-	hb := filepath.Join(cache, modelcache.StreamingFileOf(uid))
-	deadline := time.Now().Add(max)
-	for heartbeatFresh(hb, stale) {
-		if !time.Now().Before(deadline) {
-			fmt.Printf("nvsnap: model cache: the agent's stream into the volume did not stop within %s\n", max)
-			return false
+// claimVolume keeps the helper out of an active stream even if its
+// heartbeat expires during a pause or fails to update. Check the plan
+// again under the lock: a late stream may have stopped or completed.
+func claimVolume(signal, cache, to string, w waitRules, source outcome, limit time.Duration) (*os.File, outcome, error) {
+	deadline := time.Now().Add(limit)
+	signalled := signal == ""
+	for {
+		plan := modelcache.ReadPlan(cache, w.uid)
+		if plan == modelcache.PlanWait {
+			source = streamStopped
 		}
-		time.Sleep(poll)
-		if !signalled {
+		if !signalled && source != localCopy {
 			signalled = writeSignal(signal, modelcache.SignalDownloading)
 		}
+		if w.uid != "" && plan != modelcache.PlanDownload && heartbeatFresh(filepath.Join(cache, modelcache.StreamingFileOf(w.uid)), w.stale) {
+			source = streamStopped
+		} else {
+			writer, err := modelcache.LockVolume(to)
+			if err == nil {
+				switch modelcache.ReadPlan(cache, w.uid) {
+				case modelcache.PlanWait:
+					source = streamStopped
+					_, statErr := os.Stat(filepath.Join(cache, modelcache.DoneFile(w.uid)))
+					if statErr == nil {
+						source = filled
+					} else if !errors.Is(statErr, os.ErrNotExist) {
+						_ = writer.Close()
+						return nil, source, fmt.Errorf("model-cache: check stream completion: %w", statErr)
+					}
+				case modelcache.PlanDownload:
+					// A takeover can be interrupted before it cleared the stream.
+					if source == localCopy {
+						source = mustDownload
+					}
+				}
+				if !signalled && source != localCopy && source != filled {
+					writeSignal(signal, modelcache.SignalDownloading)
+				}
+				return writer, source, nil
+			}
+			if !errors.Is(err, syscall.EWOULDBLOCK) {
+				return nil, source, fmt.Errorf("model-cache: lock download volume: %w", err)
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return nil, source, errors.New("model-cache: the volume is still in use after --stop-wait; leaving it for the init to retry")
+		}
+		time.Sleep(min(w.poll, time.Until(deadline)))
 	}
+}
+
+// seedLocal runs with exclusive access. Only clean up a failed copy
+// when the volume was empty when we started it.
+func seedLocal(cache, to string) bool {
+	ents, err := os.ReadDir(to)
+	if err != nil || len(ents) > 0 {
+		return false
+	}
+	gen, m, ok := modelcache.LatestIn(cache)
+	if !ok {
+		return false
+	}
+	began := time.Now()
+	if err := modelcache.Seed(gen, m, to); err != nil {
+		fmt.Println("nvsnap: model cache: the cached copy is unusable:", err)
+		emptyDir(to)
+		return false
+	}
+	fmt.Printf("nvsnap: model cache: seeded %d bytes from %s in %s\n", m.Bytes, filepath.Base(gen), time.Since(began).Round(time.Millisecond))
 	return true
 }
 

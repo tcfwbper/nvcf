@@ -21,7 +21,7 @@ import (
 // fails the dump before it runs.
 func TestFrozenIdentityCheck(t *testing.T) {
 	ctx := context.Background()
-	a := idAgent(fake.NewSimpleClientset(), true)
+	a := idAgent(t, fake.NewSimpleClientset(), true)
 	if h := a.frozenIdentityCheck(ctx, CheckpointRequest{}, new(bool)); h != nil {
 		t.Fatal("a check without an identity to check")
 	}
@@ -105,7 +105,7 @@ func TestCheckpointInstance_IdentityCheckRequest(t *testing.T) {
 		got = req.IdentityCheck
 		return &CheckpointResult{CheckpointID: "ck", IdentityChecked: confirm && req.IdentityCheck != nil}, nil
 	}
-	c := idAgent(fake.NewSimpleClientset(), true).criuRestorer()
+	c := idAgent(t, fake.NewSimpleClientset(), true).criuRestorer()
 	w := idWorker("w", idOldIP)
 	if _, _, err := c.checkpointInstance(context.Background(), []*corev1.Pod{w}, nil, nil, idLog()); err != nil || got != nil {
 		t.Fatalf("plain capture: check %+v (%v)", got, err)
@@ -153,7 +153,7 @@ func TestCaptureGroup_IdentityNotConfirmedFails(t *testing.T) {
 	agentPod := ready(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-agent-x", Namespace: "nvsnap-system",
 		Labels: map[string]string{"app": "nvsnap-agent"}}, Spec: corev1.PodSpec{NodeName: "n0"}})
 	kc := fake.NewSimpleClientset(leader, other, agentPod, sharedNamespace())
-	a := idAgent(kc, true)
+	a := idAgent(t, kc, true)
 	a.seedDrivers()
 	checkpointMember = func(_ *Agent, _ context.Context, req CheckpointRequest) (*CheckpointResult, error) {
 		if req.IdentityCheck == nil {

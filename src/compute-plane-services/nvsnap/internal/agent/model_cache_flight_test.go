@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -35,7 +36,14 @@ import (
 // flags, the pod-uid variable and the signal volume. Its init is running.
 func flightPod(t *testing.T, name, node string, uid types.UID) *corev1.Pod {
 	t.Helper()
-	pod := cachePod(t, name, node, uid)
+	return flightPodWith(t, name, node, uid, nil)
+}
+
+// flightPodWith is flightPod with the pod's spec changed by mutate before
+// admission resolves its key.
+func flightPodWith(t *testing.T, name, node string, uid types.UID, mutate func(*corev1.Pod)) *corev1.Pod {
+	t.Helper()
+	pod := cachePodWith(t, name, node, uid, mutate)
 	init := &pod.Spec.InitContainers[0]
 	var cmd []string
 	for _, a := range init.Command {
@@ -759,5 +767,71 @@ func TestSingleFlightATickRemovesThePlansOfPodsThatLeft(t *testing.T) {
 	}
 	if a.plan(p) != modelcache.PlanDownload {
 		t.Fatalf("the plan of the pod on the node is %q; want it kept", a.plan(p))
+	}
+}
+
+// A helper can be past its plan wait but not have written the first file.
+// The stream must acquire ownership before advertising a wait plan.
+func TestSingleFlightExclusiveVolume(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	urls := map[string]string{}
+	a, b := newFlightNode(t, kube, "a", urls), newFlightNode(t, kube, "b", urls)
+	pa, pb := flightPod(t, "pa", "a", "ua"), flightPod(t, "pb", "b", "ub")
+	addPod(t, kube, pa)
+	addPod(t, kube, pb)
+	emptyVolumes(t, map[*mcNode]*corev1.Pod{a: pa, b: pb})
+	helper, err := os.Open(b.volume(pb, "ngc-models"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = helper.Close() }()
+	try := func() error { return syscall.Flock(int(helper.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) }
+	if err := try(); err != nil {
+		t.Fatal(err)
+	}
+	tickAll(a, b)
+	if got := b.plan(pb); got != "" {
+		t.Fatalf("published %q under a helper's lock", got)
+	}
+	if err := syscall.Flock(int(helper.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	tickAll(a, b)
+	if got := b.plan(pb); got != modelcache.PlanWait {
+		t.Fatalf("plan after helper closed = %q", got)
+	}
+	if err := try(); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatalf("stream does not own the volume: %v", err)
+	}
+	b.c.endFlights(context.Background(), nil)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if err := try(); err == nil {
+			break
+		} else if !errors.Is(err, syscall.EWOULDBLOCK) || time.Now().After(deadline) {
+			t.Fatalf("volume after cancellation: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// The new holder can die after acquiring the Lease but before clearing its
+// partial stream and flipping its plan. A restarted agent has no flight.
+func TestSingleFlightInterruptedTakeover(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	a := newFlightNode(t, kube, "a", map[string]string{})
+	p := flightPod(t, "pa", "a", "ua")
+	addPod(t, kube, p)
+	write(t, a.volume(p, "ngc-models"), "partial.bin", "half")
+	if err := modelcache.WritePlan(a.c.store.KeyDir(keyOf(p)), string(p.UID), modelcache.PlanWait); err != nil {
+		t.Fatal(err)
+	}
+	leaseWithFeeds(t, kube, keyOf(p), "a/ua", nil)
+	a.c.tick(context.Background())
+	if got := a.plan(p); got != modelcache.PlanWait {
+		t.Fatalf("plan %q for interrupted stream", got)
+	}
+	if a.c.holds(context.Background(), keyOf(p), "a/ua") {
+		t.Fatal("interrupted takeover kept the Lease")
 	}
 }

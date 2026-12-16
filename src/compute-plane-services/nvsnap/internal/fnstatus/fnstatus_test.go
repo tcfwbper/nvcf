@@ -121,7 +121,7 @@ func TestProject_Summary(t *testing.T) {
 			StateStalled, "", ""},
 		{"verifying restores its own instance", []map[string]string{{"state": StateVerifying, "size": "1", "checkpoint.0": "c", "sourceNamespace": "ns"}}, nil,
 			StateVerifying, MethodCRIU, ""},
-		{"abandoned verification is not restored", []map[string]string{{"state": StateVerifying, "size": "1", "checkpoint.0": "c", "sourceNamespace": "ns",
+		{"abandoned verification is not restored", []map[string]string{{"state": StateAbandoned, "size": "1", "checkpoint.0": "c", "sourceNamespace": "ns",
 			AbandonedKey: "2026-11-08T00:00:00Z", "reason": "abandoned: namespace ns was removed"}}, nil,
 			StateAbandoned, "", "abandoned: namespace ns was removed"},
 		{"failure without a cachedir capture is cold", []map[string]string{{"state": StateRestoreFailed, "size": "1", "lastRestoreFailure": "boom"}}, nil,

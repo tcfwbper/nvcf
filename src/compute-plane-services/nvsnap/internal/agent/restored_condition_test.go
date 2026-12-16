@@ -5,12 +5,14 @@ package agent
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -77,7 +79,7 @@ func TestMarkRestored_SetsTheCondition(t *testing.T) {
 	if got.Annotations[webhook.CRIURestoredAnnotation] == "" {
 		t.Error("the pod is not marked restored")
 	}
-	if err := c.a.setRestoredCondition(ctx, "tenant", "gone", ""); err != nil {
+	if err := c.a.setRestoredCondition(ctx, "tenant", "gone", "uid-gone"); err != nil {
 		t.Errorf("a deleted pod is no error: %v", err)
 	}
 }
@@ -148,5 +150,50 @@ func TestConsiderRestoredCondition(t *testing.T) {
 	}
 	if conditionSet(t, c, ungated) {
 		t.Error("a pod admitted without the gate got the condition")
+	}
+}
+
+// A restore marks the pod it restored into, by UID: a replacement of the
+// same name (the placeholder deleted during or right after the restore)
+// gets neither the restored annotation nor the condition, so it is not
+// made Ready with no engine restored into it.
+func TestMarkRestored_OnlyThePodRestoredInto(t *testing.T) {
+	c, kc := trustFixture(t)
+	ctx := context.Background()
+	pod := gatedPlaceholder("p", false)
+	pod.UID = "uid-replacement"
+	if _, err := kc.CoreV1().Pods("tenant").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.a.markRestored(ctx, "tenant", "p", "uid-restored", time.Now(), logrus.NewEntry(logrus.New()))
+	if err := c.a.setRestoredCondition(ctx, "tenant", "p", "uid-restored"); err != nil {
+		t.Errorf("a replaced pod is no error: %v", err)
+	}
+	got, err := kc.CoreV1().Pods("tenant").Get(ctx, "p", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restoredConditionTrue(got) || got.Annotations[webhook.CRIURestoredAnnotation] != "" || got.UID != "uid-replacement" {
+		t.Fatalf("a same-name replacement was marked restored: uid %s, annotations %v, conditions %v", got.UID, got.Annotations, got.Status.Conditions)
+	}
+	// The control: the pod restored into. Both writes carry its UID, which
+	// the API server holds immutable: a pod replaced between the read and
+	// the write is refused there.
+	kc.ClearActions()
+	c.a.markRestored(ctx, "tenant", "p", "uid-replacement", time.Now(), logrus.NewEntry(logrus.New()))
+	patches := 0
+	for _, act := range kc.Actions() {
+		if pa, ok := act.(k8stesting.PatchAction); ok {
+			patches++
+			if !strings.Contains(string(pa.GetPatch()), `"uid":"uid-replacement"`) {
+				t.Errorf("%s patch carries no UID precondition: %s", pa.GetSubresource(), pa.GetPatch())
+			}
+		}
+	}
+	if patches != 2 {
+		t.Errorf("%d patches, want the annotation's and the condition's", patches)
+	}
+	if got, _ := kc.CoreV1().Pods("tenant").Get(ctx, "p", metav1.GetOptions{}); !restoredConditionTrue(got) || got.Annotations[webhook.CRIURestoredAnnotation] == "" {
+		t.Fatalf("the pod restored into was not marked: %v %v", got.Annotations, got.Status.Conditions)
 	}
 }

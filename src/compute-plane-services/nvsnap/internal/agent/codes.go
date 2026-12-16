@@ -38,6 +38,7 @@ var (
 	codeNIXLNotOK              = report.NewCode("NIXL_RESUME_NOT_OK")
 	codeCompanionNotRestore    = report.NewCode("COMPANION_NOT_RESTORED")
 	codeGroupAborted           = report.NewCode("GROUP_RESTORE_ABORTED")
+	codeExitDuringHold         = report.NewCode("RESTORE_EXIT_DURING_HOLD")
 	codeGPUFault               = report.NewCode("GPU_FAULT")
 )
 
@@ -85,16 +86,17 @@ var (
 
 // Event reasons: Kubernetes reasons, each a Code.
 var (
-	eventGPUFault         = report.NewCode("NvsnapGPUFault")
-	eventCaptured         = report.NewCode("NvsnapCaptured")
-	eventCaptureFailed    = report.NewCode("NvsnapCaptureFailed")
-	eventCaptureRefused   = report.NewCode("NvsnapCaptureRefused")
-	eventRestored         = report.NewCode("NvsnapRestored")
-	eventRestoreFailed    = report.NewCode("NvsnapRestoreFailed")
-	eventStarted          = report.NewCode("NvsnapStarted")
-	eventTeardownDeadline = report.NewCode("NvsnapTeardownDeadline")
-	eventNotAdmitted      = report.NewCode("NvsnapNotAdmitted")
-	eventDataFSBlocked    = report.NewCode("NvsnapDataOnImageFS")
+	eventGPUFault           = report.NewCode("NvsnapGPUFault")
+	eventRuleRecaptureSpent = report.NewCode("NvsnapRuleRecaptureSpent")
+	eventCaptured           = report.NewCode("NvsnapCaptured")
+	eventCaptureFailed      = report.NewCode("NvsnapCaptureFailed")
+	eventCaptureRefused     = report.NewCode("NvsnapCaptureRefused")
+	eventRestored           = report.NewCode("NvsnapRestored")
+	eventRestoreFailed      = report.NewCode("NvsnapRestoreFailed")
+	eventStarted            = report.NewCode("NvsnapStarted")
+	eventTeardownDeadline   = report.NewCode("NvsnapTeardownDeadline")
+	eventNotAdmitted        = report.NewCode("NvsnapNotAdmitted")
+	eventDataFSBlocked      = report.NewCode("NvsnapDataOnImageFS")
 	// eventPrivateDirUnsafe: blocked because a private directory (the
 	// tool log, the rails jobs dir) could not be made private and writable.
 	eventPrivateDirUnsafe = report.NewCode("NvsnapPrivateDirUnsafe")

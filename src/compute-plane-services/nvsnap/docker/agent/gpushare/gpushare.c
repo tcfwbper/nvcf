@@ -4185,18 +4185,43 @@ static int rdma_scan(int *open, int *mapped, int *devx, const int *own, int n_ow
  * checked with kcmp), never by when they were opened. UCX's cannot be told
  * that way and are counted: see rdma_ucx_unknown. -1 (errno set) when the
  * scan could not finish: see rdma_scan. */
+/* Set by rdma_files: NCCL's list of its files kept changing during the
+ * scan, so every file was counted, NCCL's too. A count that says nothing
+ * of what the process holds, only of a moment: "quiesce" refuses it busy,
+ * never with the reply that names RDMA the code holds (which the agent
+ * reads as a property of the workload). */
+static int rdma_list_changed;
+
+/* How many times rdma_files takes the scan while NCCL's list changes. */
+enum { RDMA_SCAN_TRIES = 8 };
+
+/* -1 (errno set) when the scan could not finish: see rdma_scan.
+ *
+ * NCCL's list is read before the scan and again after it: a scan counts
+ * NCCL's files as NCCL's only when the list held still across it. An
+ * empty first read is a read like any other: NCCL may open its first
+ * context (a device file, its mapping, an event file) during the scan,
+ * and those files are not another user's. While the list changes, the
+ * scan is taken again, at most RDMA_SCAN_TRIES times; a list that never
+ * holds still counts every file (rdma_list_changed). */
 static int rdma_files(int *open, int *mapped, int *devx, int nccl)
 {
-    int *own = NULL, *again = NULL;
-    int n = nccl ? nccl_rdma_fds(&own) : 0;
-    int r = rdma_scan(open, mapped, devx, own, n);
-    /* NCCL opened or closed a device meanwhile: a number in the list may
-     * have gone to another user. Count them all. */
-    if (!r && n && (nccl_rdma_fds(&again) != n || memcmp(own, again, n * sizeof(int))))
-        r = rdma_scan(open, mapped, devx, own, 0);
-    free(own);
-    free(again);
-    return r;
+    rdma_list_changed = 0;
+    if (!nccl) return rdma_scan(open, mapped, devx, NULL, 0);
+    for (int t = 0; t < RDMA_SCAN_TRIES; t++) {
+        int *own = NULL, *again = NULL;
+        int n = nccl_rdma_fds(&own), r = rdma_scan(open, mapped, devx, own, n);
+        int m = r < 0 ? 0 : nccl_rdma_fds(&again);
+        int same = r == 0 && m == n && (n == 0 || !memcmp(own, again, n * sizeof(int)));
+        free(own);
+        free(again);
+        if (r < 0) return -1;
+        if (same) return 0;
+    }
+    /* NCCL opened or closed a device at every look: a number in the list
+     * may have gone to another user. Count them all. */
+    rdma_list_changed = 1;
+    return rdma_scan(open, mapped, devx, NULL, 0);
 }
 
 /* Every RDMA device file open and every mapping of a device, with nothing
@@ -4824,6 +4849,8 @@ static void do_quiesce(char *reply, size_t n)
     if (!reply[0] && rdma_files(&ro, &rm, &rx, 1) < 0)
         snprintf(reply, n, "err cannot read this process's open files (%s): RDMA a dump cannot save was not "
                  "looked for", strerror(errno));
+    else if (!reply[0] && (ro || rm) && rdma_list_changed)
+        snprintf(reply, n, "err busy (NCCL RDMA files changed during the scan)");
     else if (!reply[0] && (ro || rm) && rdma_ucx_unknown())
         logf_("quiesce: %d RDMA device file(s) open, %d mapped, outside NCCL's verbs library, with UCX contexts "
               "held: UCX's cannot be told from others' before it is released; release's fence decides", ro, rm);
@@ -6330,6 +6357,9 @@ static void do_py(char *reply, size_t n, const char *src, size_t srclen, const c
     if (*op == 'p' && !scanned && !strncmp(out, "ok ", 3))
         snprintf(reply, n, "err cannot read this process's open files (%s): RDMA device files were not looked "
                  "for (%s)", strerror(errno), out + 3);
+    else if (*op == 'p' && (fds || maps) && rdma_list_changed && !strncmp(out, "ok ", 3))
+        /* A count of a scan that never held still: as quiesce's. */
+        snprintf(reply, n, "err busy (NCCL RDMA files changed during the scan)");
     else if (*op == 'p' && (fds || maps) && !strncmp(out, "ok ", 3))
         snprintf(reply, n, "err %d RDMA device file(s) still open, %d mapped (%s): CRIU cannot dump them",
                  fds, maps, out + 3);

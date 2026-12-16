@@ -125,6 +125,35 @@ agent:
   # when another pod has that address. docs/design/RESTORE-POD-ADDRESS.md.
   restoreCapturedAddress: false
 
+  # Namespace capture v2 (docs/design/NAMESPACE-CAPTURE-V2.md): how nvsnap
+  # captures and restores a function's namespace, as one unit, every
+  # member pod by slot, whatever its controller. Always on; these tune it.
+  namespaceCapture:
+    # Override: label selector of the Services that front a function; the
+    # pods they select are its edge, the only pods held out of service
+    # until the capture. Empty: the edge is the Service the NVCF worker
+    # health-checks (HELM_CHART_INFERENCE_SERVICE_NAME or
+    # INFERENCE_SERVICE_NAME), or the worker's own pod when it names none.
+    edgeServiceSelector: ""
+    # Label selector of pods left out of a capture, besides the
+    # nvsnap.io/exclude=true label and the platform's own pods.
+    excludeSelector: ""
+    # Pod labels that carry a pod's index under its controller, first
+    # match wins. Empty: the built-in list.
+    indexLabelKeys: []
+    # How long every member must have been ready before the capture
+    # (empty: 60s), and how long a restore waits, with no placeholder
+    # advancing, for every slot's pod before the namespace starts cold
+    # (empty: 10m; transientWait bounds the whole wait).
+    warmFor: ""
+    restoreWait: ""
+    # How long a namespace held for its capture stays held after a refusal
+    # that clears on its own (an agent rollout in progress, a member still
+    # coming up, a record being written), counted from when it could first
+    # be captured; past it the namespace is released and serves cold
+    # (empty: 30m). Also the longest a restore waits for its placeholders.
+    transientWait: ""
+
   # Identity restore (docs/design/IDENTITY-RESTORE.md). A Dynamo worker that
   # registers in an etcd shared with other workers (several workers behind
   # one frontend) is refused capture today. With this on, it is captured

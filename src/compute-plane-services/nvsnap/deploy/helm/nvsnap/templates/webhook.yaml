@@ -102,7 +102,7 @@ webhooks:
           operator: NotIn
           values: ["false"]
     failurePolicy: {{ .Values.webhook.failurePolicy }}
-    sideEffects: None
+    sideEffects: NoneOnDryRun
     admissionReviewVersions: ["v1"]
     timeoutSeconds: 5
 {{- end }}

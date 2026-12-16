@@ -651,6 +651,7 @@ func (c *criuAutoRestorer) restoreWithoutBundle(ctx context.Context, pod *corev1
 	// Deleted, not started cold in place (disposeFailedPlaceholder): the
 	// pod cannot start until its spec no longer mounts the version, so a
 	// pod nothing recreates is lost either way.
+	c.a.placeholderDeleted(ctx, pod, "a placeholder's bundle version is unavailable: "+cause.Error(), log)
 	if err := c.a.deletePodRetrying(ctx, pod.Namespace, pod.Name, pod.UID); err != nil {
 		log.WithError(err).Error("CRIU restore: could not delete the placeholder; trying again on its next event")
 	}
@@ -662,6 +663,7 @@ func (c *criuAutoRestorer) restoreWithoutBundle(ctx context.Context, pod *corev1
 // (why). A pod that cannot start is not left waiting for good.
 func (c *criuAutoRestorer) deleteStuckPlaceholder(ctx context.Context, pod *corev1.Pod, why string, log *logrus.Entry) {
 	log.WithField("reason", why).Warn("CRIU restore: the placeholder has waited too long for its bundle version; deleting the pod only")
+	c.a.placeholderDeleted(ctx, pod, "a placeholder waited too long for its bundle version: "+why, log)
 	if err := c.a.deletePodRetrying(context.WithoutCancel(ctx), pod.Namespace, pod.Name, pod.UID); err != nil {
 		log.WithError(err).Error("CRIU restore: could not delete the placeholder; trying again on its next event")
 	}

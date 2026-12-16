@@ -36,10 +36,13 @@ var (
 	// engine died, and the next agent retries a recorded failure's
 	// disposal.
 	restoreRecords = recordKind{"restored", restoreRecordsDir}
+	// hostAliasRecords: placeholders whose /etc/hosts holds a restore's
+	// names (restore_hostnames.go); the next agent keeps them there.
+	hostAliasRecords = recordKind{"host-aliases", ".host-aliases"}
 )
 
 // recoveryRecords is every kind of record startup recovery reads.
-var recoveryRecords = []recordKind{podHoldRecords, captureMarkers, restoreRecords}
+var recoveryRecords = []recordKind{podHoldRecords, captureMarkers, restoreRecords, hostAliasRecords}
 
 // recordDirs are the directories of records of kind k: the primary first
 // (under RecordDir, else under the checkpoint directory), then the copy

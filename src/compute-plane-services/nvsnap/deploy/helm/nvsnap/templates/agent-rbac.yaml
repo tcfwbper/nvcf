@@ -88,6 +88,31 @@ rules:
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get"]
+  # Namespace capture v2 (agent.namespaceCapture,
+  # docs/design/NAMESPACE-CAPTURE-V2.md). */scale (get): each member controller's replicas, compared
+  # at capture and at restore; only the kinds in nscapture's
+  # ScaleResources (internal/nscapture/config.go). The same kinds (list):
+  # a controller that wants pods none of which exists yet (a role scaled
+  # up from zero) refuses the capture (internal/nscapture/capture.go
+  # readScale).
+  - apiGroups: ["apps"]
+    resources: ["statefulsets/scale", "replicasets/scale", "deployments/scale"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets", "replicasets", "deployments"]
+    verbs: ["list"]
+  - apiGroups: ["grove.io"]
+    resources: ["podcliques/scale", "podcliquescalinggroups/scale"]
+    verbs: ["get"]
+  - apiGroups: ["grove.io"]
+    resources: ["podcliques", "podcliquescalinggroups"]
+    verbs: ["list"]
+  - apiGroups: ["leaderworkerset.x-k8s.io"]
+    resources: ["leaderworkersets/scale"]
+    verbs: ["get"]
+  - apiGroups: ["leaderworkerset.x-k8s.io"]
+    resources: ["leaderworkersets"]
+    verbs: ["list"]
   # nvsnap#63: L2 per-capture PVC backend. The agent provisions a
   # rwx-<hash> RWX PVC + writer Job + VolumeSnapshot + rox-<hash>
   # reader PVC after every successful CRIU dump. Lease is the

@@ -90,9 +90,12 @@ type flight struct {
 	uid           types.UID
 	role          string
 	vol           string
-	src           *liveSource // what this node serves for the key, when this pod's volume is it
-	cancel        context.CancelFunc
-	finalized     bool // finalize started (it runs once, in the background)
+	// sharing: what the completeness rule knows of the pod's download
+	// (webhook.ModelCacheDownload.Sharing).
+	sharing   modelcache.Sharing
+	src       *liveSource // what this node serves for the key, when this pod's volume is it
+	cancel    context.CancelFunc
+	finalized bool // finalize started (it runs once, in the background)
 	// tree and treeAt: once a stream is done, the fingerprint of the tree
 	// the agent wrote and checked, and when; the node harvests that tree
 	// as it would a download's.
@@ -144,6 +147,14 @@ func (c *nodeModelCache) flightPod(ctx context.Context, pod *corev1.Pod, d webho
 	identity := c.node + "/" + string(pod.UID)
 	log := c.log.WithFields(logrus.Fields{"key": d.Key, "pod": pod.Namespace + "/" + pod.Name})
 	if c.holds(ctx, d.Key, identity) {
+		// The previous agent can die after winning the Lease but before
+		// it clears its stream. Leave that wait plan for the helper to
+		// finish under the volume lock. Never serve a partial stream.
+		if modelcache.ReadPlan(c.store.KeyDir(d.Key), string(pod.UID)) == modelcache.PlanWait {
+			c.release(ctx, d.Key, identity)
+			c.track(&flight{key: d.Key, identity: identity, uid: pod.UID, role: roleNone, vol: vol})
+			return true
+		}
 		// This agent restarted while its pod downloads: keep the Lease,
 		// or it expires into a second download.
 		log.Info("model cache: single flight: this pod still holds the download; keeping it")
@@ -164,7 +175,7 @@ func (c *nodeModelCache) flightPod(ctx context.Context, pod *corev1.Pod, d webho
 		c.becomeHolder(ctx, d.Key, identity, pod.UID, vol, nil, log)
 		return true
 	}
-	c.becomeFollower(ctx, d.Key, identity, pod.UID, vol, holder, log)
+	c.becomeFollower(ctx, d.Key, identity, pod.UID, vol, holder, d.Sharing(), log)
 	return true
 }
 
@@ -542,16 +553,30 @@ func (c *nodeModelCache) clientFor(key, source string) liveClient {
 	return &httpLiveClient{c: c, node: node, uid: uid, key: key}
 }
 
-func (c *nodeModelCache) becomeFollower(ctx context.Context, key, identity string, uid types.UID, vol, holder string, log logrus.FieldLogger) {
+func (c *nodeModelCache) becomeFollower(ctx context.Context, key, identity string, uid types.UID, vol, holder string, sharing modelcache.Sharing, log logrus.FieldLogger) {
+	// The helper may have started while we were acquiring the Lease.
+	// Recheck under the same lock it takes before seeding or downloading.
+	writer, err := modelcache.LockVolume(vol)
+	if err != nil {
+		return
+	}
+	if !dirEmpty(vol) || c.signalled(&flight{vol: vol}) {
+		_ = writer.Close()
+		return
+	}
 	keyDir := c.store.KeyDir(key)
-	stopHB := c.heartbeatFile(key, modelcache.StreamingFileOf(string(uid)))
+	stopHeartbeat := c.heartbeatFile(key, modelcache.StreamingFileOf(string(uid)))
+	stopHB := func() {
+		_ = writer.Close()
+		stopHeartbeat()
+	}
 	if err := modelcache.WritePlan(keyDir, string(uid), modelcache.PlanWait); err != nil {
 		stopHB()
 		log.WithError(err).Warn("model cache: single flight: writing the plan failed")
 		return
 	}
 	fctx, cancel := context.WithCancel(ctx)
-	f := &flight{key: key, identity: identity, uid: uid, role: roleFollower, vol: vol, cancel: cancel}
+	f := &flight{key: key, identity: identity, uid: uid, role: roleFollower, vol: vol, cancel: cancel, sharing: sharing}
 	c.mu.Lock()
 	if c.liveSources[key] == nil {
 		// This pod's volume is a relay for later streaming pods.
@@ -599,8 +624,7 @@ func (c *nodeModelCache) follow(ctx context.Context, f *flight, holder string, s
 		err := s.run(sctx)
 		cancel()
 		if err == nil {
-			done = true
-			c.streamed(f, s, start, log)
+			done = c.streamed(f, s, start, log)
 			return
 		}
 		if ctx.Err() != nil {
@@ -623,8 +647,7 @@ func (c *nodeModelCache) follow(ctx context.Context, f *flight, holder string, s
 			// downloads.
 			start = time.Now()
 			if c.copyPublished(ctx, s, f.key, peers, deadline, log) {
-				done = true
-				c.streamed(f, s, start, log)
+				done = c.streamed(f, s, start, log)
 				return
 			}
 			log.Warn("model cache: single flight: no published copy could be read; the pod downloads")
@@ -651,8 +674,20 @@ func (c *nodeModelCache) follow(ctx context.Context, f *flight, holder string, s
 	}
 }
 
-// streamed records a done stream into f's volume and tells the helper.
-func (c *nodeModelCache) streamed(f *flight, s *streamer, start time.Time, log logrus.FieldLogger) {
+// streamed records a done stream into f's volume and tells the helper. A
+// tree the completeness rule does not let be shared (the holder downloaded
+// only metadata) is not reported: the stream ends without the done
+// marker, and the helper downloads on its own. It reports whether the
+// stream counts as done.
+func (c *nodeModelCache) streamed(f *flight, s *streamer, start time.Time, log logrus.FieldLogger) bool {
+	if s.final == nil {
+		log.Warn("model cache: single flight: a stream ended with no final manifest; the pod downloads")
+		return false
+	}
+	if _, err := modelcache.Shareable(s.final.Entries, modelcache.ReadUnder(f.vol), f.sharing); err != nil {
+		log.WithError(err).Warn("model cache: single flight: the streamed tree is not complete; the pod downloads")
+		return false
+	}
 	if f.src != nil {
 		f.src.setDone(*s.final)
 	}
@@ -663,6 +698,7 @@ func (c *nodeModelCache) streamed(f *flight, s *streamer, start time.Time, log l
 	}
 	_ = writeMarker(c.store.KeyDir(f.key), modelcache.DoneFile(string(f.uid)), "")
 	log.WithField("seconds", fmt.Sprintf("%.1f", time.Since(start).Seconds())).Info("model cache: single flight: streamed; the pod starts")
+	return true
 }
 
 // copyPublished ends s from a published copy of key on one of peers,
@@ -692,13 +728,9 @@ func (c *nodeModelCache) copyPublished(ctx context.Context, s *streamer, key str
 // Lease instead: nobody would renew or serve it, and the other pods would
 // wait out its expiry.
 //
-// The helper and promote never both touch the volume: promote runs inside
-// follow, so the pod's streaming heartbeat is fresh throughout, and it
-// reads the helper's signal only after that heartbeat started. The helper
-// writes its signal before it reads the heartbeat, and while the heartbeat
-// is fresh it waits, then empties the volume, before it downloads. So
-// either promote sees the signal and leaves the volume, or the helper
-// starts only after promote has returned.
+// follow holds the volume lock through the last delete and the plan
+// change. A helper that has given up may already have signalled us, but
+// cannot start its download while we own the directory.
 func (c *nodeModelCache) promote(ctx context.Context, f *flight, log logrus.FieldLogger) {
 	bg := context.WithoutCancel(ctx)
 	if f.src != nil {
@@ -968,6 +1000,14 @@ func (p *publishedClient) View(ctx context.Context) (liveView, error) {
 	if err != nil {
 		// A copy that cannot be read now is not waited for: the next node.
 		p.c.log.WithError(err).WithField("peer", p.node).Warn("model cache: single flight: the published copy is unavailable")
+		return liveView{State: liveFailed}, nil
+	}
+	if pm.Manifest.Linked {
+		// A link to a sibling key's copy records that download's owners:
+		// copied as root into the pod's volume, it would hand the pod
+		// them (streamer.finish refuses it too). Not copied: the next
+		// node, and with none the pod downloads.
+		p.c.log.WithField("peer", p.node).Info("model cache: single flight: the published copy is linked to a sibling key's; not copying it")
 		return liveView{State: liveFailed}, nil
 	}
 	p.gen = pm.Gen

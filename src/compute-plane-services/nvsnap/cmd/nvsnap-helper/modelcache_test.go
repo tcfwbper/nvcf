@@ -4,10 +4,12 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -48,6 +50,12 @@ func read(t *testing.T, p string) string {
 func TestMain(m *testing.M) {
 	if args := os.Getenv(seedChildEnv); args != "" {
 		runSeedChild(args) // the seed in a child process: never returns
+	}
+	// Re-executed as the helper itself (a subprocess under a resource
+	// limit, main_eleventh_test.go).
+	if os.Getenv("NVSNAP_HELPER_AS_MAIN") == "1" {
+		os.Args = append([]string{"nvsnap-helper"}, os.Args[1:]...)
+		main()
 	}
 	terminationLog = filepath.Join(os.TempDir(), "nvsnap-helper-test-termination-log")
 	os.Exit(m.Run())
@@ -824,6 +832,11 @@ func TestModelCacheWaitPlanThatGoesAwayStopsTheStreamFirst(t *testing.T) {
 func TestModelCacheLeavesTheVolumeToAStreamThatHasNotStopped(t *testing.T) {
 	t.Setenv(modelcache.PodUIDEnv, testUID)
 	cache, to, sig := t.TempDir(), t.TempDir(), t.TempDir()
+	writer, err := modelcache.LockVolume(to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Close() }()
 	heartbeat(t, cache, modelcache.StreamingFileOf(testUID)) // never stops
 	writePlan(t, cache, modelcache.PlanWait)
 	if err := os.WriteFile(filepath.Join(to, "partial.bin"), []byte("streamed so far"), 0o644); err != nil {
@@ -880,5 +893,156 @@ func TestModelCacheWritesTheSignalAgainUntilItLands(t *testing.T) {
 	case <-saw:
 	default:
 		t.Fatal("the agent never read the signal")
+	}
+}
+
+// A generation the agent did not mark complete (one written before the
+// completeness rule, which may hold a metadata-only replica's tree) is not
+// seeded: the pod downloads.
+func TestModelCacheDoesNotSeedAGenerationNotMarkedComplete(t *testing.T) {
+	cache, to := cachedModel(t), t.TempDir()
+	gen, _, ok := modelcache.LatestIn(cache)
+	if !ok {
+		t.Fatal("fixture: no generation")
+	}
+	p := filepath.Join(gen, modelcache.ManifestFile)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	delete(m, "complete")
+	delete(m, "unjudged")
+	out, _ := json.Marshal(m)
+	if err := os.WriteFile(p, out, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, err := modelCacheCmd(append([]string{"--cache", cache, "--to", to, "--"}, download(to)...))
+	if code != 0 || err != nil {
+		t.Fatalf("code %d err %v", code, err)
+	}
+	if got := read(t, filepath.Join(to, "weights.bin")); got != "downloaded\n" {
+		t.Fatalf("weights.bin = %q, want the download's: the generation is not marked complete", got)
+	}
+}
+
+// A paused writer can outlive its heartbeat. Even after the helper decides
+// to fall back, it must leave the volume alone until that writer exits.
+func TestModelCachePausedWriterKeepsItsVolume(t *testing.T) {
+	t.Setenv(modelcache.PodUIDEnv, testUID)
+	for _, mode := range []string{"stale", "missing", "seed"} {
+		t.Run(mode, func(t *testing.T) {
+			cache, to, sig := t.TempDir(), t.TempDir(), t.TempDir()
+			if mode == "seed" {
+				cache = cachedModel(t)
+			} else {
+				writePlan(t, cache, modelcache.PlanWait)
+				if err := os.WriteFile(filepath.Join(to, "partial.bin"), []byte("stream"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "stale" {
+					hb := filepath.Join(cache, modelcache.StreamingFileOf(testUID))
+					if err := os.WriteFile(hb, nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					old := time.Now().Add(-time.Minute)
+					if err := os.Chtimes(hb, old, old); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			writer, err := os.Open(to)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = writer.Close() }()
+			if err := syscall.Flock(int(writer.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+				t.Fatal(err)
+			}
+			args := planArgs(cache, to, "--signal", sig, "--stop-wait", "0")
+			if code, err := modelCacheCmd(args); code == 0 || err == nil {
+				t.Fatalf("wrote over paused stream: code %d err %v", code, err)
+			}
+			if _, err := os.Stat(filepath.Join(to, "weights.bin")); !os.IsNotExist(err) {
+				t.Fatal("started writing")
+			}
+			if mode != "seed" && read(t, filepath.Join(to, "partial.bin")) != "stream" {
+				t.Fatal("stream was removed")
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if code, err := modelCacheCmd(args); code != 0 || err != nil {
+				t.Fatalf("after writer exit: code %d err %v", code, err)
+			}
+			want := "downloaded\n"
+			if mode == "seed" {
+				want = "cached"
+			}
+			if got := read(t, filepath.Join(to, "weights.bin")); got != want {
+				t.Fatalf("weights = %q", got)
+			}
+		})
+	}
+}
+
+// The last write can finish while the helper waits for the stream to
+// surrender ownership. Do not erase a tree behind its completion marker.
+func TestModelCacheLateCompletionWins(t *testing.T) {
+	t.Setenv(modelcache.PodUIDEnv, testUID)
+	cache, to, sig := t.TempDir(), t.TempDir(), t.TempDir()
+	stop := heartbeat(t, cache, modelcache.StreamingFileOf(testUID))
+	writePlan(t, cache, modelcache.PlanWait)
+	if err := os.WriteFile(filepath.Join(to, "weights.bin"), []byte("finished"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer stop()
+		for i := 0; i < 200; i++ {
+			if _, err := os.Stat(filepath.Join(sig, modelcache.SignalFile)); err == nil {
+				done <- publish(cache, modelcache.DoneFile(testUID), "")
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		done <- os.ErrDeadlineExceeded
+	}()
+	code, err := modelCacheCmd(planArgs(cache, to, "--signal", sig, "--max-wait", "0"))
+	if markerErr := <-done; markerErr != nil {
+		t.Fatal(markerErr)
+	}
+	if code != 0 || err != nil || read(t, filepath.Join(to, "weights.bin")) != "finished" {
+		t.Fatalf("lost completed stream: code %d err %v", code, err)
+	}
+}
+
+func TestModelCacheVolumeHandoffRechecksPlan(t *testing.T) {
+	cache, to, sig := t.TempDir(), t.TempDir(), t.TempDir()
+	w := waitRules{uid: testUID, stale: time.Second, poll: time.Millisecond}
+	writePlan(t, cache, modelcache.PlanDownload)
+	writer, next, err := claimVolume(sig, cache, to, w, streamStopped, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = writer.Close()
+	if next != streamStopped {
+		t.Error("late download plan lost the cleanup of a partial stream")
+	}
+	sig = t.TempDir()
+	writePlan(t, cache, modelcache.PlanWait)
+	writer, err = modelcache.LockVolume(to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Close() }()
+	if _, _, err := claimVolume(sig, cache, to, w, localCopy, 0); err == nil {
+		t.Fatal("took a busy stream")
+	}
+	if _, err := os.Stat(filepath.Join(sig, modelcache.SignalFile)); err != nil {
+		t.Error("late waiting stream was not signalled")
 	}
 }

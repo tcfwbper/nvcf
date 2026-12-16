@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 // groupRestoreHarness serves a stub agent for every target node: ensure-local
@@ -42,6 +45,9 @@ type groupRestoreHarness struct {
 	failOther map[string]string
 	// spans are the checkpoints' restore-span-ms on their nodes.
 	spans map[string]string
+	// exits are the pods whose restored tree exits during the hold for
+	// the unlock (the restore's watch, restoredTreeExited).
+	exits map[string]bool
 
 	mu       sync.Mutex
 	requests []RestoreRequest
@@ -68,12 +74,32 @@ func newGroupRestoreHarness(t *testing.T, ckpts map[string]*CheckpointMetadata) 
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}).Methods("POST")
+	// Each node's answer for its checkpoint's clock budget, from the
+	// agent's own handler: the checkpoint's directory, with its node's
+	// span (spans) when it has one, and any sized files a test wrote.
+	r.HandleFunc("/v1/checkpoints/{id}/restore-clock", func(w http.ResponseWriter, r *http.Request) {
+		id := mux.Vars(r)["id"]
+		if _, ok := h.ckpts[id]; ok {
+			dir := filepath.Join(h.a.config.CheckpointDir, id)
+			if fi, err := os.Stat(dir); err == nil && !fi.IsDir() {
+				http.Error(w, "checkpoint not found", http.StatusNotFound)
+				return
+			}
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if span, ok := h.spans[id]; ok {
+				if err := os.WriteFile(filepath.Join(dir, restoreSpanFile), []byte(span), 0o600); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+			}
+		}
+		h.a.restoreClockInputHandler(w, r)
+	}).Methods("GET")
 	r.HandleFunc("/v1/checkpoints/{id}/file", func(w http.ResponseWriter, r *http.Request) {
 		id := mux.Vars(r)["id"]
-		if span, ok := h.spans[id]; ok && r.URL.Query().Get("path") == restoreSpanFile {
-			_, _ = w.Write([]byte(span))
-			return
-		}
 		md, ok := h.ckpts[id]
 		if !ok || r.URL.Query().Get("path") != "metadata.json" {
 			http.Error(w, "file not found", http.StatusNotFound)
@@ -120,8 +146,7 @@ func (h *groupRestoreHarness) restore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = work.Close() }()
-	sess, err := h.a.openRestoreSession(restoreV2Group{Session: req.GPUShareFabricSession, InetAddrMap: req.InetAddrMap,
-		Namespace: req.PlaceholderNamespace, Pod: req.PlaceholderPodName}, work, true)
+	sess, err := h.a.openRestoreSession(restoreV2GroupOf(req), work, true)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -155,8 +180,17 @@ func (h *groupRestoreHarness) restore(w http.ResponseWriter, r *http.Request) {
 		h.companionAt[req.PlaceholderPodName] = time.Now()
 		h.mu.Unlock()
 	}
-	v, err := sess.awaitUnlock(r.Context(), quietFabricLog())
-	if err := openHeldGPUOnUnlock(req.GPUShareFabricSession, v, err, func() error { return nil }); err != nil {
+	var watch func() error
+	if h.exits[req.PlaceholderPodName] {
+		watch = func() error {
+			return errors.New("criu-v2: the restored tree exited after resume: its root exited with status 1")
+		}
+	}
+	if watch == nil {
+		watch = func() error { return nil }
+	}
+	// The rank's real wait (restoreV2's awaitOpen).
+	if err := sess.awaitOpenRestored(r.Context(), watch, func() error { return nil }, quietFabricLog()); err != nil {
 		writeRestoreFailure(w, fmt.Errorf("restore failed: %w", err))
 		return
 	}
@@ -296,6 +330,57 @@ func TestGroupRestore_CompanionsRestoreAfterTheRanksResume(t *testing.T) {
 	}
 }
 
+// A namespace restore into another namespace restores part of the group
+// checkpoint (nsRestoreRequest's group): the frontend that starts cold
+// there is left out, every GPU rank and the etcd restore. A member left
+// out that held GPU state refuses the restore before any member starts.
+func TestGroupRestore_PartOfTheGroup(t *testing.T) {
+	ckpts := map[string]*CheckpointMetadata{
+		// Index 0, the frontend, starts cold: no checkpoint is restored.
+		"c1": {SourcePodIP: "10.0.0.2", GPUShareGroup: &GPUShareGroupInfo{Session: "sp", Index: 1, Size: 4}},
+		"c2": {SourcePodIP: "10.0.0.3", GPUShareGroup: &GPUShareGroupInfo{Session: "sp", Index: 2, Size: 4}},
+		"e":  {SourcePodIP: "10.0.0.5", GPUShareGroup: &GPUShareGroupInfo{Session: "sp", Index: 3, Size: 4, Companion: true}},
+	}
+	member := func(ckpt, pod string) GroupRestoreMember {
+		return GroupRestoreMember{CheckpointID: ckpt, PlaceholderNamespace: "llm", PlaceholderPodName: pod}
+	}
+	t.Run("every GPU rank", func(t *testing.T) {
+		h := newGroupRestoreHarness(t, ckpts)
+		groupRestoreCluster(t, h, map[string]string{"new-1": "10.1.0.11", "new-2": "10.1.0.12", "etcd": "10.1.0.15"})
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		req := GroupRestoreRequest{minMembers: 1, group: groupPart{Size: 4, Ranks: 2},
+			Members: []GroupRestoreMember{member("c1", "new-1"), member("c2", "new-2"), member("e", "etcd")}}
+		res, err := h.a.groupRestore(ctx, req, quietFabricLog())
+		if err != nil {
+			t.Fatalf("group restore: %v", err)
+		}
+		if want := "10.0.0.2=10.1.0.11,10.0.0.3=10.1.0.12,10.0.0.5=10.1.0.15"; res.InetAddrMap != want {
+			t.Errorf("map = %q, want %q", res.InetAddrMap, want)
+		}
+		if !res.Fabric.Unlocked || !res.Fabric.Exchanged || res.Fabric.Handles != 2 {
+			t.Errorf("fabric = %+v, want unlocked and the two ranks' handles exchanged", res.Fabric)
+		}
+	})
+	t.Run("a GPU rank left out", func(t *testing.T) {
+		h := newGroupRestoreHarness(t, ckpts)
+		groupRestoreCluster(t, h, map[string]string{"new-1": "10.1.0.11", "etcd": "10.1.0.15"})
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		req := GroupRestoreRequest{minMembers: 1, KeepFailedPods: true, group: groupPart{Size: 4, Ranks: 2},
+			Members: []GroupRestoreMember{member("c1", "new-1"), member("e", "etcd")}}
+		_, err := h.a.groupRestore(ctx, req, quietFabricLog())
+		if err == nil || !strings.Contains(err.Error(), "1 of the group's 2 GPU ranks") {
+			t.Fatalf("restore with a GPU rank left out: %v, want refused", err)
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if len(h.requests) != 0 {
+			t.Errorf("%d restores started before the plan was checked", len(h.requests))
+		}
+	})
+}
+
 // A GPU rank that fails leaves the companions unrestored.
 func TestGroupRestore_FailedRankSkipsCompanions(t *testing.T) {
 	ckpts := map[string]*CheckpointMetadata{
@@ -347,15 +432,22 @@ func TestGroupRestore_NIXLNodeRefusalWithACompanion(t *testing.T) {
 // Every GPU rank gets the slowest rank's last restore span, or "unknown"
 // when a rank's node has none, so that the ranks budget their clocks alike
 // and resume together; the companions keep their own.
-func TestGroupRestore_OneClockSpanForTheRanks(t *testing.T) {
+// emptyCkptEstimate is the estimate of a checkpoint directory with
+// nothing in it: the fixed parts only.
+const emptyCkptEstimate = restoreClockSlack + restoreGPUSlack
+
+func TestGroupRestore_OneClockBudgetForTheRanks(t *testing.T) {
 	for _, c := range []struct {
 		name  string
 		spans map[string]string
-		want  int64
+		want  time.Duration
 	}{
-		{"every rank restored before", map[string]string{"c0": "40000\n", "c1": "41500\n", "e": "900\n"}, 41500},
-		{"a rank new to its node", map[string]string{"c0": "40000\n", "e": "900\n"}, groupSpanUnknown},
-		{"a span that does not parse", map[string]string{"c0": "40000\n", "c1": "soon\n"}, groupSpanUnknown},
+		{"every rank restored before", map[string]string{"c0": "40000\n", "c1": "41500\n", "e": "900\n"}, spanBudget(41500)},
+		// The new rank's estimate is past the other's span.
+		{"a rank new to its node", map[string]string{"c0": "40000\n", "e": "900\n"}, emptyCkptEstimate},
+		{"a span that does not parse", map[string]string{"c0": "40000\n", "c1": "soon\n"}, emptyCkptEstimate},
+		// A rank's own span past the other's estimate.
+		{"a long known span", map[string]string{"c0": "90000\n"}, spanBudget(90000)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ckpts := map[string]*CheckpointMetadata{
@@ -382,40 +474,144 @@ func TestGroupRestore_OneClockSpanForTheRanks(t *testing.T) {
 				t.Fatalf("%d restores, want 3", len(h.requests))
 			}
 			for _, r := range h.requests {
-				want := c.want
+				want := c.want.Milliseconds()
 				if r.CheckpointID == "e" {
 					want = 0
 				}
-				if r.GroupRestoreSpanMS != want {
-					t.Errorf("%s: span %d, want %d", r.CheckpointID, r.GroupRestoreSpanMS, want)
+				if r.GroupRestoreClockBudgetMS != want {
+					t.Errorf("%s: budget %d ms, want %d", r.CheckpointID, r.GroupRestoreClockBudgetMS, want)
 				}
 			}
 		})
 	}
 }
 
-// A rank new to its node takes the cluster's learned span for the whole
-// group, from the largest rank's checkpoint, rather than the estimate, but
-// never less than another rank's own last span; the companions keep their
-// own budget.
-func TestGroupRestore_LearnedSpanForANewRank(t *testing.T) {
+// The SGLang GLM disaggregated instance whose decodes exited before the
+// unlock: 4 decodes (estimate 115 s each) and a prefill (estimate 327 s),
+// on nodes new to their checkpoints. Driven through groupRestore, every
+// rank's restore request carries the same budget, and each rank takes it
+// as given (rankClockBudget), so all resume together: the learned span's
+// 2m55s when the cluster has one, else the prefill's estimate. Before, the
+// decodes took 1m55s, the prefill 2m55s (or its 5m27s estimate).
+func TestGroupRestore_RanksOfDifferentSizesGetOneBudget(t *testing.T) {
+	gpu := &CatalogInfo{GPUType: "NVIDIA-GB200"}
+	ckpts := map[string]*CheckpointMetadata{"etcd": {SourcePodIP: "10.0.0.9", GPUShareGroup: &GPUShareGroupInfo{Session: "sx", Index: 5, Size: 6, Companion: true}}}
+	pods := map[string]string{"etcd": "10.1.0.19"}
+	req := GroupRestoreRequest{}
+	for i, id := range []string{"dec0", "dec1", "dec2", "dec3", "pre"} {
+		size := int64(44e9 + 629e9)
+		if id == "pre" {
+			size = 755e9 + 479e9
+		}
+		ckpts[id] = &CheckpointMetadata{SourcePodIP: fmt.Sprintf("10.0.0.%d", i+1), CheckpointSize: size, CatalogInfo: gpu,
+			GPUShareGroup: &GPUShareGroupInfo{Session: "sx", Index: i, Size: 6}}
+		pod := "new-" + id
+		pods[pod] = fmt.Sprintf("10.1.0.%d", i+10)
+		req.Members = append(req.Members, GroupRestoreMember{CheckpointID: id, PlaceholderNamespace: "llm", PlaceholderPodName: pod})
+	}
+	req.Members = append(req.Members, GroupRestoreMember{CheckpointID: "etcd", PlaceholderNamespace: "llm", PlaceholderPodName: "etcd"})
 	for _, c := range []struct {
 		name    string
-		c0Span  string
-		want    int64
 		learned bool
-	}{
-		// 10 s for 100 GB, scaled to rank c1's 200 GB, with the margin; the
-		// ranks bound it by their estimates.
-		{"learned above the known span", "20000\n", 24000, true},
-		// A rank's own span is the span, not bounded.
-		{"known span above the learned", "40000\n", 40000, false},
-	} {
-		t.Run(c.name, func(t *testing.T) { learnedSpanForANewRank(t, c.c0Span, c.want, c.learned) })
+	}{{"learned span", true}, {"no learned span", false}} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newGroupRestoreHarness(t, ckpts)
+			root := h.a.config.CheckpointDir
+			for _, id := range []string{"dec0", "dec1", "dec2", "dec3"} {
+				writeSized(t, filepath.Join(root, id, "pages-1.img"), 44e9)
+				writeSized(t, filepath.Join(root, id, "gpushare", "chunks", "a"), 629e9)
+			}
+			writeSized(t, filepath.Join(root, "pre", "pages-1.img"), 755e9)
+			writeSized(t, filepath.Join(root, "pre", "gpushare", "chunks", "a"), 479e9)
+			kc := groupRestoreCluster(t, h, pods)
+			want := restoreSpanEstimate(filepath.Join(root, "pre"))
+			if c.learned {
+				// A sample that learns to 154292 ms for the prefill's size.
+				sample := spanSample{bytes: 755e9 + 479e9, ms: 128577}
+				if ms, _ := learnedSpan([]spanSample{sample}, sample.bytes); ms != 154292 {
+					t.Fatalf("sample learns %d ms, want the logged 154292", ms)
+				}
+				if _, err := kc.CoreV1().ConfigMaps(h.a.agentNamespace()).Create(t.Context(), &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{Name: restoreSpansConfigMap, Namespace: h.a.agentNamespace()},
+					Data:       map[string]string{learnedSpanKey(gpu.GPUType, 6): addSpanSample("", sample)},
+				}, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				want = spanBudget(154292)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			if _, err := h.a.groupRestore(ctx, req, quietFabricLog()); err != nil {
+				t.Fatalf("group restore: %v", err)
+			}
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if len(h.requests) != 6 {
+				t.Fatalf("%d restores, want 6", len(h.requests))
+			}
+			for _, r := range h.requests {
+				if r.CheckpointID == "etcd" {
+					if r.GroupRestoreClockBudgetMS != 0 {
+						t.Errorf("companion: budget %d ms, want its own", r.GroupRestoreClockBudgetMS)
+					}
+					continue
+				}
+				// What the rank's restore budgets with, from its request.
+				g := restoreV2Group{Session: r.GPUShareFabricSession, ClockBudget: time.Duration(r.GroupRestoreClockBudgetMS) * time.Millisecond}
+				got, err := h.a.rankClockBudget(t.Context(), filepath.Join(root, r.CheckpointID), h.ckpts[r.CheckpointID], g, true, quietFabricLog())
+				if err != nil || got != want.Truncate(time.Millisecond) {
+					t.Errorf("%s: budget %s %v, want the group's %s", r.CheckpointID, got, err, want)
+				}
+			}
+		})
 	}
 }
 
-func learnedSpanForANewRank(t *testing.T, c0Span string, want int64, learned bool) {
+// A rank whose node cannot say what its restore's clock budget is (an
+// agent without the endpoint, a checkpoint it does not hold, or an answer
+// without an estimate) fails the group restore before any member
+// restores: a budget too short for it would resume the others ahead of it.
+func TestGroupRestore_UnknownRankBudgetFailsClosed(t *testing.T) {
+	h := newGroupRestoreHarness(t, groupCkpts())
+	groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
+	// c1's directory is a file: not a checkpoint the node holds.
+	if err := os.WriteFile(filepath.Join(h.a.config.CheckpointDir, "c1"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	_, err := h.a.groupRestore(ctx, groupRestoreReq(), quietFabricLog())
+	if err == nil || !strings.Contains(err.Error(), "clock budget") {
+		t.Fatalf("err = %v, want the rank's unknown clock budget", err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.requests) != 0 {
+		t.Errorf("%d members restored, want none", len(h.requests))
+	}
+}
+
+// A rank new to its node budgets with the cluster's learned span, from the
+// largest rank's checkpoint, rather than its estimate; the group takes the
+// largest of the ranks' budgets, so never less than another rank's own
+// last span; the companions keep their own budget.
+func TestGroupRestore_LearnedSpanForANewRank(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		c0Span string
+		want   time.Duration
+	}{
+		// 10 s for 100 GB, scaled to rank c1's 200 GB, with the margin,
+		// under c1's estimate: c1's budget, past c0's own.
+		{"learned above the known span", "20000\n", spanBudget(24000)},
+		// A rank's own span past the learned one's budget sets it.
+		{"known span above the learned", "40000\n", spanBudget(40000)},
+	} {
+		t.Run(c.name, func(t *testing.T) { learnedSpanForANewRank(t, c.c0Span, c.want) })
+	}
+}
+
+func learnedSpanForANewRank(t *testing.T, c0Span string, want time.Duration) {
 	gpu := &CatalogInfo{GPUType: "NVIDIA-GB300"}
 	ckpts := map[string]*CheckpointMetadata{
 		"c0": {SourcePodIP: "10.0.0.1", CheckpointSize: 100 << 30, CatalogInfo: gpu, GPUShareGroup: &GPUShareGroupInfo{Session: "sx", Index: 0, Size: 3}},
@@ -448,12 +644,12 @@ func learnedSpanForANewRank(t *testing.T, c0Span string, want int64, learned boo
 	}
 	for i := range h.requests {
 		r := &h.requests[i]
-		w, wl := want, learned
+		w := want.Milliseconds()
 		if r.CheckpointID == "e" {
-			w, wl = 0, false
+			w = 0
 		}
-		if r.GroupRestoreSpanMS != w || r.GroupRestoreSpanLearned != wl {
-			t.Errorf("%s: span %d learned %v, want %d learned %v", r.CheckpointID, r.GroupRestoreSpanMS, r.GroupRestoreSpanLearned, w, wl)
+		if r.GroupRestoreClockBudgetMS != w {
+			t.Errorf("%s: budget %d ms, want %d", r.CheckpointID, r.GroupRestoreClockBudgetMS, w)
 		}
 	}
 }
@@ -562,5 +758,102 @@ func TestGroupRestore_ForwardsPlaceholderUID(t *testing.T) {
 	}
 	if got["new-1"] != "uid-new-1" || got["new-0"] != "" {
 		t.Fatalf("restore requests bound to %v; want new-1 to its UID, new-0 to none", got)
+	}
+}
+
+// Names follow the new pods: every member restores with each captured pod's
+// DNS names pointed at the pod that now holds its rank.
+func TestGroupRestore_CapturedNamesPointAtTheNewPods(t *testing.T) {
+	ckpts := groupCkpts()
+	ckpts["c0"].SourceHostNames = []string{"ldr-0.g-0.old.svc.cluster.local", "ldr-0"}
+	ckpts["c1"].SourceHostNames = []string{"wkr-0.g-0.old.svc.cluster.local", "wkr-0"}
+	h := newGroupRestoreHarness(t, ckpts)
+	groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := h.a.groupRestore(ctx, groupRestoreReq(), quietFabricLog()); err != nil {
+		t.Fatalf("group restore: %v", err)
+	}
+	want := []hostAlias{
+		{IP: "10.1.0.10", Names: []string{"ldr-0.g-0.old.svc.cluster.local", "ldr-0"}},
+		{IP: "10.1.0.11", Names: []string{"wkr-0.g-0.old.svc.cluster.local", "wkr-0"}},
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.requests) != 2 {
+		t.Fatalf("%d restores started, want 2", len(h.requests))
+	}
+	for _, r := range h.requests {
+		if !reflect.DeepEqual(r.HostAliases, want) {
+			t.Errorf("member %s: aliases %v, want %v (every pod needs every name)", r.PlaceholderPodName, r.HostAliases, want)
+		}
+	}
+}
+
+// A member captured without its names (its leader's line missing from the
+// captured /etc/hosts) beside members with theirs: its name would still
+// resolve to the captured pod, so the group restore refuses before any
+// member restores.
+func TestGroupRestore_MemberWithoutCapturedNamesRefused(t *testing.T) {
+	ckpts := groupCkpts()
+	ckpts["c1"].SourceHostNames = []string{"wkr-0.g-0.old.svc.cluster.local", "wkr-0"}
+	h := newGroupRestoreHarness(t, ckpts)
+	groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
+	if _, err := h.a.groupRestore(context.Background(), groupRestoreReq(), quietFabricLog()); err == nil {
+		t.Fatal("group restore without the leader's names succeeded")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.requests) != 0 {
+		t.Errorf("%d members restored; none may start", len(h.requests))
+	}
+}
+
+// A name two captured pods claim cannot be pointed at one new pod: the group
+// restore refuses before any member restores.
+func TestGroupRestore_AmbiguousCapturedNameRefused(t *testing.T) {
+	ckpts := groupCkpts()
+	ckpts["c0"].SourceHostNames = []string{"same"}
+	ckpts["c1"].SourceHostNames = []string{"same"}
+	h := newGroupRestoreHarness(t, ckpts)
+	groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
+	if _, err := h.a.groupRestore(context.Background(), groupRestoreReq(), quietFabricLog()); err == nil {
+		t.Fatal("group restore with an ambiguous name succeeded")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.requests) != 0 {
+		t.Errorf("%d members restored; none may start", len(h.requests))
+	}
+}
+
+// A rank whose restored tree exits while it holds its network locked for
+// the other pods fails its restore then, naming the exit, and the driver
+// aborts the others rather than wait for an unlock that would find the
+// tree gone.
+func TestGroupRestore_ExitDuringTheHoldAbortsTheGroup(t *testing.T) {
+	h := newGroupRestoreHarness(t, groupCkpts())
+	h.exits = map[string]bool{"new-1": true}
+	groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
+	req := groupRestoreReq()
+	req.KeepFailedPods = true
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	res, err := h.a.groupRestore(ctx, req, quietFabricLog())
+	if err == nil {
+		t.Fatal("group restore succeeded with a rank's tree gone")
+	}
+	byPod := map[string]report.Code{}
+	for _, m := range res.Members {
+		byPod[m.Pod] = m.Failure.Code
+	}
+	if code := byPod["llm/new-1"]; code != codeExitDuringHold || !report.HasCode(err, codeExitDuringHold) {
+		t.Errorf("exiting rank: %v, want its exit during the hold in the peer reply and the group failure", code)
+	}
+	if code := byPod["llm/new-0"]; code != codeGroupAborted {
+		t.Errorf("other rank: %v, want aborted", code)
+	}
+	if res.Fabric.Unlocked {
+		t.Error("the group was unlocked")
 	}
 }

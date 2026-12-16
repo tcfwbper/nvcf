@@ -112,8 +112,13 @@ type nodeModelCache struct {
 	failed    map[string]time.Time // key -> last fill that found no usable peer
 	harvested map[types.UID]bool   // pods whose volume was looked at
 	counted   map[types.UID]bool   // pods whose init outcome was counted
-	reserved  int64                // bytes promised to attempts in flight
-	inUse     map[string]bool      // keys a pending or running pod on the node uses
+	restamped map[string]bool      // generations from before the completeness rule already judged
+	// restampLater: keys whose judging at start hit an I/O error, with
+	// their recorded sharing parameters; each tick judges them again.
+	restampLater map[string]modelcache.Sharing
+	reserved     int64           // bytes promised to attempts in flight
+	inUse        map[string]bool // keys a pending or running pod on the node uses
+	inUseFam     map[string]bool // families of those keys (model_cache_sibling.go)
 
 	// Single flight (model_cache_flight.go).
 	singleFlight  bool
@@ -139,7 +144,7 @@ func newNodeModelCache(cfg NodeModelCacheConfig, kube kubernetes.Interface, node
 		store: &modelcache.Store{Root: cfg.Root}, kube: kube, node: node, ns: ns,
 		podsRoot: cachedirPodsRoot, tenants: tenants, main: main, peerURL: peerURL,
 		client: peerHTTPClient, maxPercent: pct, fetchTimeout: to, log: log, statfs: statfsBytes,
-		busy: map[string]int{}, evicting: map[string]bool{}, failed: map[string]time.Time{}, harvested: map[types.UID]bool{}, counted: map[types.UID]bool{}, inUse: map[string]bool{},
+		busy: map[string]int{}, evicting: map[string]bool{}, failed: map[string]time.Time{}, harvested: map[types.UID]bool{}, counted: map[types.UID]bool{}, inUse: map[string]bool{}, inUseFam: map[string]bool{}, restamped: map[string]bool{}, restampLater: map[string]modelcache.Sharing{},
 		singleFlight: cfg.SingleFlight, podsWrite: cfg.PodsRoot, followMax: 5 * time.Hour,
 		timing: defaultStreamTiming, leaseDuration: 30 * time.Second,
 		flights: map[types.UID]*flight{}, liveSources: map[string]*liveSource{}, leaseSeen: map[string]leaseObs{},
@@ -164,6 +169,8 @@ func (c *nodeModelCache) run(ctx context.Context) {
 	if err := c.store.CleanAttempts(); err != nil {
 		c.log.WithError(err).Warn("model cache: cleaning abandoned attempts failed")
 	}
+	c.markLegacyLinks()
+	c.restampAtStart(ctx)
 	c.reconcileSources(ctx)
 	t := time.NewTicker(modelCacheTick)
 	defer t.Stop()
@@ -180,6 +187,73 @@ func (c *nodeModelCache) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		}
+	}
+}
+
+// markLegacyLinks marks, at the agent's start, the links an earlier
+// build made to siblings' copies without marking them Linked
+// (modelcache.Store.MarkLinks). Nothing else runs on the store yet.
+func (c *nodeModelCache) markLegacyLinks() {
+	marked, err := c.store.MarkLinks()
+	if err != nil {
+		c.log.WithError(err).Warn("model cache: finding links to siblings' copies from an earlier version failed")
+	}
+	for _, gen := range marked {
+		c.log.WithFields(logrus.Fields{"key": filepath.Base(filepath.Dir(gen)), "gen": filepath.Base(gen)}).
+			Info("model cache: a copy sharing files with another key's is marked linked")
+	}
+}
+
+// restampAtStart judges, at the agent's start, the generations of every
+// key with no servable one whose sharing parameters were recorded
+// (modelcache.Store.SharingOf), as a pod of the key would judge them
+// (restampLegacy), and lists the node for each key that then has a
+// servable one. Otherwise a rule version that judges every copy again
+// leaves the node unlisted for a key until a pod of it runs here, and a
+// peer downloads it once more meanwhile.
+//
+// A key with no recorded parameters (a copy from a build that recorded
+// none) is left for a pod of the key to judge. Judging it as one that
+// varies by pod is not enough: without the key's model directory the
+// rule passes a tree whose model lies elsewhere (another artifact's
+// download), and the verdict, once written, is never judged again.
+func (c *nodeModelCache) restampAtStart(ctx context.Context) {
+	for _, key := range c.store.Keys() {
+		if _, _, ok := c.store.Latest(key); ok {
+			continue
+		}
+		sh, ok := c.store.SharingOf(key)
+		if !ok {
+			if len(c.store.Generations(key)) > 0 {
+				c.log.WithField("key", key).Info("model cache: a copy from an earlier version waits for a pod of its key to be judged; its key's parameters are not recorded")
+			}
+			continue
+		}
+		if _, retry := c.restampLegacyRetry(ctx, key, sh); retry {
+			c.mu.Lock()
+			c.restampLater[key] = sh
+			c.mu.Unlock()
+		}
+	}
+}
+
+// retryRestamps judges again the keys whose judging at start hit an I/O
+// error (a full or failing disk), until a judging of each ends without
+// one: no pod of the key need come for the node to offer its copy. A key
+// evicted meanwhile has no generation left, and ends at once.
+func (c *nodeModelCache) retryRestamps(ctx context.Context) {
+	c.mu.Lock()
+	keys := make(map[string]modelcache.Sharing, len(c.restampLater))
+	for k, sh := range c.restampLater {
+		keys[k] = sh
+	}
+	c.mu.Unlock()
+	for key, sh := range keys {
+		if _, retry := c.restampLegacyRetry(ctx, key, sh); !retry {
+			c.mu.Lock()
+			delete(c.restampLater, key)
+			c.mu.Unlock()
 		}
 	}
 }
@@ -223,6 +297,7 @@ func (c *nodeModelCache) tick(ctx context.Context) {
 		return
 	}
 	inUse := map[string]bool{}
+	inUseFam := map[string]bool{}
 	seen := map[types.UID]bool{}
 	live := map[types.UID]bool{}
 	for i := range pods.Items {
@@ -245,10 +320,15 @@ func (c *nodeModelCache) tick(ctx context.Context) {
 			continue
 		}
 		inUse[d.Key] = true
+		if d.Family != "" {
+			inUseFam[d.Family] = true
+		}
 		c.handlePod(ctx, pod, d)
+		c.recordKey(d)
 	}
 	c.mu.Lock()
 	c.inUse = inUse
+	c.inUseFam = inUseFam
 	for uid := range c.harvested {
 		if !seen[uid] {
 			delete(c.harvested, uid)
@@ -265,6 +345,7 @@ func (c *nodeModelCache) tick(ctx context.Context) {
 			c.store.Touch(k)
 		}
 	}
+	c.retryRestamps(ctx)
 	c.endFlights(ctx, live)
 	c.removeStalePlans(live)
 	c.evict(ctx, 0)
@@ -278,12 +359,19 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 			st = &pod.Status.InitContainerStatuses[i]
 		}
 	}
-	_, _, have := c.store.Latest(d.Key)
-	if st != nil && st.State.Terminated != nil {
-		c.countInit(pod.UID, st.State.Terminated)
+	_, lm, have := c.store.Latest(d.Key)
+	if !have {
+		have = c.restampLegacy(ctx, d.Key, d.Sharing())
+	}
+	if st != nil && st.State.Terminated != nil && c.countInit(pod.UID, st.State.Terminated) {
+		c.reportSource(pod, d, st.State.Terminated)
 	}
 	switch {
 	case st == nil || st.State.Terminated == nil:
+		if !have && len(modelcache.Plans(c.store.KeyDir(d.Key))) == 0 && c.linkSibling(ctx, d) {
+			// Before any plan: the init seeds from a sibling's copy.
+			have = true
+		}
 		if c.singleFlight && planned(pod, d) && c.flightPod(ctx, pod, d, st, have) {
 			return
 		}
@@ -296,7 +384,10 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 			if (!failed || time.Since(last) > modelCacheRetry) && c.begin(d.Key, true) {
 				go func() {
 					defer c.end(d.Key)
-					c.fill(ctx, d.Key)
+					if n := c.fill(ctx, d.Key, modelcache.Limits{Sharing: d.Sharing(), Family: d.Family}); n > 0 {
+						metrics.AddModelCacheSourceBytes(d.ShareKey, metrics.ModelSourcePeer, n)
+					}
+					c.recordKey(d)
 				}()
 			}
 		}
@@ -305,7 +396,12 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 		done := c.harvested[pod.UID]
 		c.harvested[pod.UID] = true
 		c.mu.Unlock()
-		if done || have {
+		// A key linked to a sibling's copy whose pod downloaded anyway
+		// (the seed refused the sibling's owners, or failed) keeps the
+		// pod's own download: otherwise every later pod of the key finds
+		// the same unusable link and downloads again.
+		replace := have && lm.Linked && modelcache.DownloadedTree(st.State.Terminated.Message) != ""
+		if done || (have && !replace) {
 			return
 		}
 		if !c.begin(d.Key, true) {
@@ -329,24 +425,139 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 	}
 }
 
-// countInit counts a wrapped init's outcome once per pod.
-func (c *nodeModelCache) countInit(uid types.UID, t *corev1.ContainerStateTerminated) {
+// restampLegacy judges each generation of key built before the
+// completeness rule, or judged by an earlier version of it (for a key
+// that varies by pod, version 2 also needs an index and the key's model
+// directory), and records the verdict on those it lets be shared
+// (modelcache.Store.Restamp). A generation is judged once per agent run,
+// except that one whose judging hit an I/O error (a full or failing
+// disk) is judged again on a later tick: otherwise the pod downloads,
+// and its harvest publishes a second copy of a tree the node has. A
+// generation the rule refuses can never be served and is removed. It
+// reports whether the key then has a servable generation, and lists the
+// node as a source of it at once. sh is the key's download's sharing
+// parameters: a pod's (handlePod), or those recorded (restampAtStart).
+//
+// Removing under a shared hold on the key is safe: the hold keeps the
+// key from being evicted; harvests and fills only add generations; a
+// generation without a verdict is never seeded (LatestIn), offered to a
+// peer (Latest) or listed in a peer manifest, so no transfer or helper
+// of this version reads it; and the removal renames it out of view
+// before deleting it. A helper from before the rule that is seeding from
+// it when it goes finds the copy unusable and downloads.
+func (c *nodeModelCache) restampLegacy(ctx context.Context, key string, sh modelcache.Sharing) bool {
+	ok, _ := c.restampLegacyRetry(ctx, key, sh)
+	return ok
+}
+
+// restampLegacyRetry is restampLegacy, and also reports whether a
+// generation is left to judge again: its judging hit an I/O error, or the
+// key was held by an eviction.
+func (c *nodeModelCache) restampLegacyRetry(ctx context.Context, key string, sh modelcache.Sharing) (ok, retry bool) {
+	if !c.begin(key, false) {
+		return false, true
+	}
+	defer c.end(key)
+	for _, gen := range c.store.Generations(key) {
+		c.mu.Lock()
+		done := c.restamped[gen]
+		c.mu.Unlock()
+		if done {
+			continue
+		}
+		log := c.log.WithFields(logrus.Fields{"key": key, "gen": filepath.Base(gen)})
+		servable, err := c.store.Restamp(gen, sh)
+		if err != nil && modelcache.Transient(err) {
+			log.WithError(err).Warn("model cache: judging a copy from before the completeness rule failed; trying again")
+			retry = true
+			continue
+		}
+		if err != nil {
+			if rerr := c.store.RemoveGeneration(key, gen); rerr != nil {
+				log.WithError(err).WithField("remove_error", rerr.Error()).
+					Warn("model cache: a copy from before the completeness rule is not used, and removing it failed")
+				c.mu.Lock()
+				c.restamped[gen] = true
+				c.mu.Unlock()
+			} else {
+				log.WithError(err).Info("model cache: removed a copy from before the completeness rule; it is not used")
+			}
+			continue
+		}
+		c.mu.Lock()
+		c.restamped[gen] = true
+		c.mu.Unlock()
+		ok = ok || servable
+	}
+	if !ok {
+		return false, retry
+	}
+	latest, _, ok := c.store.Latest(key)
+	if ok {
+		if err := c.register(ctx, key, filepath.Base(latest)); err != nil {
+			c.log.WithError(err).WithField("key", key).Warn("model cache: registering a judged copy failed; the next reconcile lists it")
+		}
+	}
+	return ok, retry
+}
+
+// countInit counts a wrapped init's outcome once per pod, and reports
+// whether this was the first time.
+func (c *nodeModelCache) countInit(uid types.UID, t *corev1.ContainerStateTerminated) bool {
 	c.mu.Lock()
 	done := c.counted[uid]
 	c.counted[uid] = true
 	c.mu.Unlock()
 	if done {
-		return
+		return false
 	}
 	result := "failed"
 	switch {
 	case t.ExitCode != 0:
-	case strings.Contains(t.Message, modelcache.InitSeeded):
+	case modelInitSeeded(t):
 		result = "seeded"
 	default:
 		result = "downloaded"
 	}
 	metrics.CountModelCacheInit(result)
+	return true
+}
+
+// initSource is where a successful wrapped init's volume came from: the
+// init's own download (ngc), a stream from another node (peer: this
+// node's single-flight follower), or this node's cache (node).
+func (c *nodeModelCache) initSource(uid types.UID, t *corev1.ContainerStateTerminated) string {
+	if !modelInitSeeded(t) {
+		return metrics.ModelSourceNGC
+	}
+	c.mu.Lock()
+	f := c.flights[uid]
+	c.mu.Unlock()
+	if f != nil && f.role == roleFollower {
+		return metrics.ModelSourcePeer
+	}
+	return metrics.ModelSourceNode
+}
+
+// reportSource counts, and logs, where a successful wrapped init's volume
+// came from and its bytes, by model: the gate fails on a model downloaded
+// twice. Metric labels are the model and source only.
+func (c *nodeModelCache) reportSource(pod *corev1.Pod, d webhook.ModelCacheDownload, t *corev1.ContainerStateTerminated) {
+	if t.ExitCode != 0 {
+		return
+	}
+	source := c.initSource(pod.UID, t)
+	var bytes int64
+	if dir, err := c.emptyDirPath(pod, d.Landing.VolumeName); err == nil {
+		if ents, err := modelcache.Scan(dir, modelCacheMaxEntries); err == nil {
+			for _, e := range ents {
+				bytes += e.Size
+			}
+		}
+	}
+	metrics.CountModelCacheSourceInit(d.ShareKey, source, bytes)
+	c.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "model": d.ShareKey, "key": d.Key,
+		"source": source, "bytes": bytes}).Info("model cache: the model download init finished")
 }
 
 // heartbeat keeps the key's fetch heartbeat fresh until stop is closed,
@@ -509,18 +720,20 @@ type modelPeerManifest struct {
 	Manifest modelcache.Manifest `json:"manifest"`
 }
 
-// fill brings key to this node from the first peer that serves it whole.
-func (c *nodeModelCache) fill(ctx context.Context, key string) {
+// fill brings key to this node from the first peer that serves it whole
+// and complete (lim's rule as for a harvest; its family recorded), and returns the bytes it
+// fetched.
+func (c *nodeModelCache) fill(ctx context.Context, key string, lim modelcache.Limits) int64 {
 	peers := c.sources(ctx, key)
 	if len(peers) == 0 {
-		return
+		return 0
 	}
 	stop := c.heartbeat(key)
 	defer stop()
 	log := c.log.WithField("key", key)
 	for _, node := range peers {
 		start := time.Now()
-		gen, bytes, err := c.fillFrom(ctx, key, node)
+		gen, bytes, err := c.fillFrom(ctx, key, node, lim)
 		if err != nil {
 			log.WithError(err).WithField("peer", node).Warn("model cache: fetch from peer failed")
 			continue
@@ -533,15 +746,16 @@ func (c *nodeModelCache) fill(ctx context.Context, key string) {
 		if err := c.register(ctx, key, filepath.Base(gen)); err != nil {
 			log.WithError(err).Warn("model cache: registering the fetched key failed")
 		}
-		return
+		return bytes
 	}
 	metrics.CountModelCacheOp("fetch", "error")
 	c.mu.Lock()
 	c.failed[key] = time.Now()
 	c.mu.Unlock()
+	return 0
 }
 
-func (c *nodeModelCache) fillFrom(ctx context.Context, key, node string) (gen string, bytes int64, err error) {
+func (c *nodeModelCache) fillFrom(ctx context.Context, key, node string, lim modelcache.Limits) (gen string, bytes int64, err error) {
 	ctx, span := tracing.Tracer().Start(ctx, "model_cache.peer_fetch")
 	span.SetAttributes(attribute.String("nvsnap.model_cache.key", key), attribute.String("nvsnap.peer", node))
 	defer func() {
@@ -590,7 +804,8 @@ func (c *nodeModelCache) fillFrom(ctx context.Context, key, node string) (gen st
 		}
 		return resp.Body, nil
 	}
-	gen, err = c.store.Fetch(key, pm.Manifest, open, modelcache.Limits{MaxBytes: pm.Manifest.Bytes, MaxEntries: modelCacheMaxEntries})
+	lim.MaxBytes, lim.MaxEntries = pm.Manifest.Bytes, modelCacheMaxEntries
+	gen, err = c.store.Fetch(key, pm.Manifest, open, lim)
 	return gen, pm.Manifest.Bytes, err
 }
 
@@ -621,12 +836,16 @@ type peerStatusError struct {
 
 func (e *peerStatusError) Error() string { return "peer answered " + e.status }
 
-// harvest copies a pod's finished download volume into the cache.
+// harvest copies a pod's finished download volume into the cache. A key
+// whose only copy is linked to a sibling's (that the pod did not seed
+// from) gets the pod's own download, which replaces the link.
 func (c *nodeModelCache) harvest(ctx context.Context, pod *corev1.Pod, d webhook.ModelCacheDownload, finishedAt time.Time, fingerprint string) {
 	log := c.log.WithFields(logrus.Fields{"key": d.Key, "pod": pod.Namespace + "/" + pod.Name})
-	if _, _, ok := c.store.Latest(d.Key); ok {
+	_, lm, have := c.store.Latest(d.Key)
+	if have && !lm.Linked {
 		return
 	}
+	replacing := have // the key's copy is a link this pod did not seed from
 	if finishedAt.IsZero() || fingerprint == "" {
 		// Without the download's own record of its tree, what the engine
 		// changed since cannot be told apart.
@@ -651,6 +870,23 @@ func (c *nodeModelCache) harvest(ctx context.Context, pod *corev1.Pod, d webhook
 	if len(ents) <= 1 { // the root alone
 		return
 	}
+	// Judged on the pod's volume first, so a tree that will not be kept
+	// evicts nothing, is not copied and is not linked. The copy is judged
+	// again: the volume is the pod's to write.
+	if _, err := modelcache.Shareable(ents[1:], modelcache.ReadUnder(src), d.Sharing()); err != nil {
+		log.WithError(err).Info("model cache: not keeping the download; it is not a complete tree")
+		metrics.CountModelCacheOp("harvest", "skipped")
+		return
+	}
+	// The same model as a sibling's copy on this node: link to it, not a
+	// second copy (model_cache_sibling.go). Not when the key's link is
+	// what this pod could not seed from.
+	if !replacing && c.linkHeld(ctx, d, func(m modelcache.Manifest) bool {
+		ok, err := modelcache.TreeMatches(src, m, modelCacheMaxEntries)
+		return err == nil && ok
+	}) {
+		return
+	}
 	var size int64
 	for _, e := range ents {
 		size += e.Size
@@ -666,7 +902,15 @@ func (c *nodeModelCache) harvest(ctx context.Context, pod *corev1.Pod, d webhook
 	// Anything written after the init finished (one-second resolution,
 	// so a second of slack) is the engine's, not the download's.
 	gen, err := c.store.Harvest(d.Key, src, modelcache.Limits{MaxBytes: size, ExactBytes: true, MaxEntries: modelCacheMaxEntries,
-		NotAfter: finishedAt.Add(time.Second), Fingerprint: fingerprint})
+		NotAfter: finishedAt.Add(time.Second), Fingerprint: fingerprint, Sharing: d.Sharing(), Family: d.Family})
+	if errors.Is(err, modelcache.ErrIncomplete) || errors.Is(err, modelcache.ErrVariesByPod) {
+		// Another pod of the key may need more than this pod downloaded (a
+		// metadata-only replica): keeping it could seed that pod without
+		// its weights.
+		log.WithError(err).Info("model cache: not keeping the download; it is not a complete tree")
+		metrics.CountModelCacheOp("harvest", "skipped")
+		return
+	}
 	if err != nil {
 		log.WithError(err).Warn("model cache: harvest failed; the next cold pod downloads")
 		metrics.CountModelCacheOp("harvest", "error")
@@ -675,8 +919,32 @@ func (c *nodeModelCache) harvest(ctx context.Context, pod *corev1.Pod, d webhook
 	metrics.CountModelCacheOp("harvest", "ok")
 	metrics.AddModelCacheBytes("harvest", size)
 	log.WithFields(logrus.Fields{"bytes": size, "seconds": fmt.Sprintf("%.1f", time.Since(start).Seconds())}).Info("model cache: harvested the download")
+	c.recordKey(d)
+	if replacing {
+		c.removeLinked(d.Key, gen, log)
+	}
 	if err := c.register(ctx, d.Key, filepath.Base(gen)); err != nil {
 		log.WithError(err).Warn("model cache: registering the harvested key failed")
+	}
+}
+
+// removeLinked removes key's linked generations other than keep, once the
+// key has its own download: they served no pod of the key, and would
+// otherwise hold the sibling's files after the sibling is evicted. The
+// caller holds the key.
+func (c *nodeModelCache) removeLinked(key, keep string, log logrus.FieldLogger) {
+	for _, g := range c.store.Generations(key) {
+		if g == keep {
+			continue
+		}
+		if m, err := modelcache.ReadManifest(g); err != nil || !m.Linked {
+			continue
+		}
+		if err := c.store.RemoveGeneration(key, g); err != nil {
+			log.WithError(err).WithField("gen", filepath.Base(g)).Warn("model cache: removing the key's unused link to a sibling's copy failed")
+			continue
+		}
+		log.WithField("gen", filepath.Base(g)).Info("model cache: the key keeps its own download; removed its link to a sibling's copy")
 	}
 }
 
@@ -785,6 +1053,11 @@ func (c *nodeModelCache) evict(ctx context.Context, want int64) {
 		for _, k := range c.store.Keys() {
 			// A key with plans is mounted by a waiting init.
 			if c.inUse[k] || c.busy[k] > 0 || len(modelcache.Plans(c.store.KeyDir(k))) > 0 {
+				continue
+			}
+			// A sibling of a key in use: that key may share its files, or
+			// be linked from it next (model_cache_sibling.go).
+			if f := c.store.FamilyOf(k); f != "" && c.inUseFam[f] {
 				continue
 			}
 			if t := c.store.LastUsed(k); victim == "" || t.Before(oldest) {

@@ -27,9 +27,12 @@ package webhook
 import (
 	"context"
 	"regexp"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
 
 // namespaceToken matches ns as a whole name or a part of one, as
@@ -177,21 +180,32 @@ func (m *Mutator) asAdmitted(ctx context.Context, pod *corev1.Pod) *corev1.Pod {
 
 // kubeDiscoveryExempt reports env a component that registers through
 // Kubernetes names its namespace in, but that a restored process does not
-// act on: DYN_PARENT_DGD_K8S_NAMESPACE (read by neither Dynamo 1.5.1's
-// runtime nor its vLLM worker), and GROVE_HEADLESS_SERVICE in a pod that is
-// not one of several pods of a Grove scaling group (it names the leader
-// a multi-pod engine joins). Such a pod's restore into another instance
-// still registers correctly (kube_discovery.go writes its registration).
+// act on: nscapture.RestoreNeutral's (DYN_PARENT_DGD_K8S_NAMESPACE, and
+// GROVE_HEADLESS_SERVICE unless the scaling-group size is read from a
+// reference). Such a pod's restore into another instance still registers
+// correctly (kube_discovery.go writes its registration), and the group
+// restore points the captured instance's names, the leader's under the
+// headless service among them, at the new pods (agent
+// restore_hostnames.go).
+// It can only for pod-network pods: a host-network pod's /etc/hosts is
+// the node's, so no names are captured and the leader's name keeps naming
+// the captured instance. A host-network pod of a multi-pod group is not
+// exempt.
 func kubeDiscoveryExempt(pod *corev1.Pod, c *corev1.Container, name string) bool {
-	if !kubeDiscoveryComponent(pod) {
+	if !kubeDiscoveryComponent(pod) || !nscapture.RestoreNeutral(c, name) {
 		return false
 	}
-	switch name {
-	case "DYN_PARENT_DGD_K8S_NAMESPACE":
-		return true
-	case "GROVE_HEADLESS_SERVICE":
+	if name == "GROVE_HEADLESS_SERVICE" && pod.Spec.HostNetwork {
 		v, _ := envValue(c, groveScalingGroupSizeEnv)
 		return v == "" || v == "1"
 	}
-	return false
+	return true
+}
+
+// NamesNamespace reports whether v holds Kubernetes namespace ns as a
+// whole name or a part of one (namespaceToken), as NamesOwnInstance judges
+// a pod's env: the agent refuses a restore whose registration's Dynamo
+// namespace does (registration_schema.go).
+func NamesNamespace(v, ns string) bool {
+	return ns != "" && strings.Contains(v, ns) && namespaceToken(ns).MatchString(v)
 }

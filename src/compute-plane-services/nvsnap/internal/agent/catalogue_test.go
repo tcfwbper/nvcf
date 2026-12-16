@@ -49,7 +49,7 @@ func TestCatalogue_EveryRecordedFailureLineHasACode(t *testing.T) {
 		c := toollog.NewCapture(0)
 		_, _ = c.Out().Write([]byte(text[:len(text)/2]))
 		_, _ = c.Err().Write([]byte(text[len(text)/2:]))
-		if codes := captureCodes(c); len(codes) == 0 || codes[0] != wc {
+		if codes := captureCodes(c, false); len(codes) == 0 || codes[0] != wc {
 			t.Errorf("capture of %q maps to %v, want %s", text, codes, wc)
 		}
 		if got != wc {

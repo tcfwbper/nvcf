@@ -1,0 +1,2526 @@
+{
+ "dynamo": "https://github.com/ai-dynamo/dynamo",
+ "commit": "2fd65eb40ce026a57327ab083f4912d41966671a",
+ "kinds": {
+  "addr": "a network address the worker serves at",
+  "host": "an addr that may be a bare host",
+  "file": "a model card file location (http(s) URL: addr; absolute path or hf://: data)",
+  "dynns": "a Dynamo namespace, or a name that holds one",
+  "data": "copied unchanged",
+  "tree": "a JSON value copied whole as data",
+  "map": "an object whose keys are names (\"*\")",
+  "embedded_addr": "an addr behind a fixed prefix: the address part is moved",
+  "host_tag": "<host>:<number>: the host is moved, the number kept",
+  "own_name": "the pod's own name when it is one (moved), data otherwise",
+  "service": "another service's address: one in the source namespace is named in the target's",
+  "placement": "built from the pod's labels (its node's placement): copied only when the restored pod's labels give the same, else the restore is refused"
+ },
+ "origins": {
+  "pod_address": "the pod's own address",
+  "pod_hostname": "the pod's hostname",
+  "pod_name": "the pod's name",
+  "pod_placement": "the pod's own labels or its node's placement",
+  "embedded_pod_address": "a value with the pod's address inside",
+  "pod_name_hash": "a hash of the pod's name: the process's identity, which it keeps",
+  "other_service_address": "another service's address",
+  "config": "deployment or engine configuration",
+  "constant": "a constant",
+  "engine": "the engine's own state",
+  "dynamo_namespace": "the Dynamo namespace",
+  "content_hash": "a hash of content",
+  "other": "anything else (see note)"
+ },
+ "fields": [
+  {
+   "path": "data/endpoints",
+   "kind": "map",
+   "source": "lib/runtime/src/discovery/metadata.rs:41",
+   "derived_from": "lib/runtime/src/discovery/metadata.rs:68",
+   "derived_text": "self.endpoints.insert(key.to_path(), instance);",
+   "origin": "pod_name_hash"
+  },
+  {
+   "path": "data/endpoints/*/type",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:713",
+   "derived_from": "lib/runtime/src/discovery/mod.rs:713",
+   "derived_text": "#[serde(tag = \"type\")]",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards",
+   "kind": "map",
+   "source": "lib/runtime/src/discovery/metadata.rs:44",
+   "derived_from": "lib/runtime/src/discovery/metadata.rs:89",
+   "derived_text": "DiscoveryInstanceId::Model(key) => match self.model_cards.entry(key.to_path()) {",
+   "origin": "pod_name_hash"
+  },
+  {
+   "path": "data/model_cards/*/type",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:713",
+   "derived_from": "lib/runtime/src/discovery/mod.rs:713",
+   "derived_text": "#[serde(tag = \"type\")]",
+   "origin": "constant"
+  },
+  {
+   "path": "data/event_channels",
+   "kind": "map",
+   "source": "lib/runtime/src/discovery/metadata.rs:47",
+   "derived_from": "lib/runtime/src/discovery/metadata.rs:172",
+   "derived_text": "self.event_channels.insert(key.to_path(), instance);",
+   "origin": "other"
+  },
+  {
+   "path": "data/event_channels/*/type",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:713",
+   "derived_from": "lib/runtime/src/discovery/mod.rs:713",
+   "derived_text": "#[serde(tag = \"type\")]",
+   "origin": "constant"
+  },
+  {
+   "path": "data/event_sources",
+   "kind": "map",
+   "source": "lib/runtime/src/discovery/metadata.rs:50",
+   "derived_from": "lib/runtime/src/discovery/metadata.rs:211",
+   "derived_text": "match self.event_sources.entry(path) {",
+   "origin": "other"
+  },
+  {
+   "path": "data/event_sources/*/type",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:713",
+   "derived_from": "lib/runtime/src/discovery/mod.rs:713",
+   "derived_text": "#[serde(tag = \"type\")]",
+   "origin": "constant"
+  },
+  {
+   "path": "data/endpoints/*/component",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:112",
+   "derived_from": "lib/runtime/src/component/endpoint.rs:240",
+   "derived_text": "component: endpoint_id.component.clone(),",
+   "origin": "config"
+  },
+  {
+   "path": "data/endpoints/*/endpoint",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:113",
+   "derived_from": "lib/runtime/src/component/endpoint.rs:241",
+   "derived_text": "endpoint: endpoint_id.name.clone(),",
+   "origin": "config"
+  },
+  {
+   "path": "data/endpoints/*/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/component.rs:114",
+   "derived_from": "lib/runtime/src/component/endpoint.rs:239",
+   "derived_text": "namespace: endpoint_id.namespace.clone(),",
+   "origin": "dynamo_namespace"
+  },
+  {
+   "path": "data/endpoints/*/instance_id",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:115",
+   "derived_from": "lib/runtime/src/discovery/kube.rs:125",
+   "derived_text": "let instance_id = pod_info.target.instance_id();",
+   "origin": "pod_name_hash"
+  },
+  {
+   "path": "data/endpoints/*/device_type",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:118",
+   "derived_from": "lib/runtime/src/component/endpoint.rs:26",
+   "derived_text": "if std::env::var(\"CUDA_VISIBLE_DEVICES\")",
+   "origin": "config"
+  },
+  {
+   "path": "data/endpoints/*/request_plane_codec",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:122",
+   "derived_from": "lib/runtime/src/pipeline/network.rs:123",
+   "derived_text": "*REQUEST_PLANE_PAYLOAD_CODEC.get_or_init(Self::from_env)",
+   "origin": "config"
+  },
+  {
+   "path": "data/endpoints/*/transport/tcp",
+   "kind": "addr",
+   "source": "lib/runtime/src/component.rs:82",
+   "derived_from": "lib/runtime/src/component/endpoint.rs:332",
+   "derived_text": "let address = crate::pipeline::network::manager::get_actual_tcp_rpc_address()?;",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/endpoints/*/transport/nats_tcp",
+   "kind": "dynns",
+   "source": "lib/runtime/src/component.rs:80",
+   "note": "a NATS subject <dynamo namespace>_<component>.<endpoint>-<id> (lib/runtime/src/transports/nats.rs:1145)",
+   "derived_from": "lib/runtime/src/component/endpoint.rs:335",
+   "derived_text": "RequestPlaneMode::Nats => Ok(TransportType::Nats(nats::instance_subject(",
+   "origin": "pod_name_hash"
+  },
+  {
+   "path": "data/model_cards/*/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/discovery/mod.rs:718",
+   "derived_from": "lib/llm/src/local_model.rs:501",
+   "derived_text": "endpoint.component().namespace().name().to_string(),",
+   "origin": "dynamo_namespace"
+  },
+  {
+   "path": "data/model_cards/*/component",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:719",
+   "derived_from": "lib/llm/src/local_model.rs:502",
+   "derived_text": "endpoint.component().name().to_string(),",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/endpoint",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:720",
+   "derived_from": "lib/llm/src/local_model.rs:503",
+   "derived_text": "endpoint.name().to_string(),",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/instance_id",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:721",
+   "derived_from": "lib/runtime/src/discovery/kube.rs:125",
+   "derived_text": "let instance_id = pod_info.target.instance_id();",
+   "origin": "pod_name_hash"
+  },
+  {
+   "path": "data/model_cards/*/model_suffix",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:727",
+   "derived_from": "lib/llm/src/local_model.rs:488",
+   "derived_text": "lora_name.map(|name| Slug::slugify(name).to_string())",
+   "origin": "config"
+  },
+  {
+   "path": "data/event_channels/*/scope/kind",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:249",
+   "derived_from": "lib/runtime/src/discovery/mod.rs:249",
+   "derived_text": "#[serde(tag = \"kind\", rename_all = \"snake_case\")]",
+   "origin": "constant"
+  },
+  {
+   "path": "data/event_channels/*/scope/name",
+   "kind": "dynns",
+   "source": "lib/runtime/src/discovery/mod.rs:252",
+   "derived_from": "lib/runtime/src/transports/event_plane/mod.rs:488",
+   "derived_text": "let scope = EventScope::Namespace { name: ns.name() };",
+   "origin": "dynamo_namespace"
+  },
+  {
+   "path": "data/event_channels/*/scope/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/discovery/mod.rs:255",
+   "derived_from": "lib/runtime/src/transports/event_plane/mod.rs:463",
+   "derived_text": "namespace: comp.namespace().name(),",
+   "origin": "dynamo_namespace"
+  },
+  {
+   "path": "data/event_channels/*/scope/component",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:256",
+   "derived_from": "lib/runtime/src/transports/event_plane/mod.rs:464",
+   "derived_text": "component: comp.name().to_string(),",
+   "origin": "config"
+  },
+  {
+   "path": "data/event_channels/*/scope/endpoint/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/protocols.rs:43",
+   "derived_from": "lib/runtime/src/transports/event_plane/mod.rs:407",
+   "derived_text": "endpoint: endpoint.id(),",
+   "origin": "dynamo_namespace"
+  },
+  {
+   "path": "data/event_channels/*/scope/endpoint/component",
+   "kind": "data",
+   "source": "lib/runtime/src/protocols.rs:44",
+   "derived_from": "lib/runtime/src/transports/event_plane/mod.rs:407",
+   "derived_text": "endpoint: endpoint.id(),",
+   "origin": "config"
+  },
+  {
+   "path": "data/event_channels/*/scope/endpoint/name",
+   "kind": "data",
+   "source": "lib/runtime/src/protocols.rs:45",
+   "derived_from": "lib/runtime/src/transports/event_plane/mod.rs:407",
+   "derived_text": "endpoint: endpoint.id(),",
+   "origin": "config"
+  },
+  {
+   "path": "data/event_channels/*/topic",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:733",
+   "derived_from": "lib/kv-router/src/protocols.rs:25",
+   "derived_text": "pub const KV_EVENT_SUBJECT: &str = \"kv-events\";",
+   "origin": "constant"
+  },
+  {
+   "path": "data/event_channels/*/instance_id",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:734",
+   "derived_from": "lib/runtime/src/transports/event_plane/mod.rs:533",
+   "derived_text": "rand::rngs::OsRng",
+   "origin": "other"
+  },
+  {
+   "path": "data/event_channels/*/transport/kind",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:147",
+   "derived_from": "lib/runtime/src/discovery/mod.rs:147",
+   "derived_text": "#[serde(tag = \"kind\", content = \"config\")]",
+   "origin": "config"
+  },
+  {
+   "path": "data/event_channels/*/transport/config/subject_prefix",
+   "kind": "dynns",
+   "source": "lib/runtime/src/discovery/mod.rs:152",
+   "derived_from": "lib/runtime/src/transports/event_plane/mod.rs:601",
+   "derived_text": "let transport_config = EventTransport::nats(scope.subject_prefix());",
+   "origin": "dynamo_namespace"
+  },
+  {
+   "path": "data/event_channels/*/transport/config/endpoint",
+   "kind": "addr",
+   "source": "lib/runtime/src/discovery/mod.rs:157",
+   "derived_from": "lib/runtime/src/transports/event_plane/mod.rs:335",
+   "derived_text": "let public_endpoint = direct_zmq_public_endpoint(advertised_host, &actual_bind_endpoint)?;",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/event_channels/*/transport/config/xsub_endpoints[]",
+   "kind": "service",
+   "source": "lib/runtime/src/discovery/mod.rs:162",
+   "note": "a ZMQ broker's endpoints: another service's, not the worker's",
+   "derived_from": "lib/runtime/src/discovery/mod.rs:162",
+   "derived_text": "xsub_endpoints: Vec<String>,",
+   "origin": "other_service_address"
+  },
+  {
+   "path": "data/event_channels/*/transport/config/xpub_endpoints[]",
+   "kind": "service",
+   "source": "lib/runtime/src/discovery/mod.rs:164",
+   "note": "a ZMQ broker's endpoints: another service's, not the worker's",
+   "derived_from": "lib/runtime/src/discovery/mod.rs:164",
+   "derived_text": "xpub_endpoints: Vec<String>,",
+   "origin": "other_service_address"
+  },
+  {
+   "path": "data/event_channels/*/namespace",
+   "kind": "dynns",
+   "source": "nvsnap internal/agent/testdata/kube_discovery_corpus.json (record-00..)",
+   "note": "legacy: written by earlier Dynamo builds, absent from EventChannel at this commit",
+   "derived_from": "lib/runtime/src/discovery/mod.rs:730",
+   "derived_text": "EventChannel {",
+   "origin": "dynamo_namespace"
+  },
+  {
+   "path": "data/event_channels/*/component",
+   "kind": "data",
+   "source": "nvsnap internal/agent/testdata/kube_discovery_corpus.json (record-00..)",
+   "note": "legacy: written by earlier Dynamo builds, absent from EventChannel at this commit",
+   "derived_from": "lib/runtime/src/discovery/mod.rs:730",
+   "derived_text": "EventChannel {",
+   "origin": "config"
+  },
+  {
+   "path": "data/event_sources/*/scope/kind",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:249",
+   "derived_from": "lib/llm/src/kv_router/publisher/mod.rs:438",
+   "derived_text": "scope: EventScope::Endpoint {",
+   "origin": "constant"
+  },
+  {
+   "path": "data/event_sources/*/scope/name",
+   "kind": "dynns",
+   "source": "lib/runtime/src/discovery/mod.rs:252",
+   "derived_from": "lib/runtime/src/discovery/mod.rs:251",
+   "derived_text": "Namespace {",
+   "origin": "dynamo_namespace"
+  },
+  {
+   "path": "data/event_sources/*/scope/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/discovery/mod.rs:255",
+   "derived_from": "lib/llm/src/kv_router/publisher/state_agent_host.rs:270",
+   "derived_text": "scope: component_scope(&component),",
+   "origin": "dynamo_namespace"
+  },
+  {
+   "path": "data/event_sources/*/scope/component",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:256",
+   "derived_from": "lib/llm/src/kv_router/publisher/state_agent_host.rs:270",
+   "derived_text": "scope: component_scope(&component),",
+   "origin": "config"
+  },
+  {
+   "path": "data/event_sources/*/scope/endpoint/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/protocols.rs:43",
+   "derived_from": "lib/llm/src/kv_router/publisher/mod.rs:430",
+   "derived_text": "kv_state_endpoint: kv_state_endpoint.clone(),",
+   "origin": "dynamo_namespace"
+  },
+  {
+   "path": "data/event_sources/*/scope/endpoint/component",
+   "kind": "data",
+   "source": "lib/runtime/src/protocols.rs:44",
+   "derived_from": "lib/llm/src/kv_router/publisher/mod.rs:430",
+   "derived_text": "kv_state_endpoint: kv_state_endpoint.clone(),",
+   "origin": "config"
+  },
+  {
+   "path": "data/event_sources/*/scope/endpoint/name",
+   "kind": "data",
+   "source": "lib/runtime/src/protocols.rs:45",
+   "derived_from": "lib/llm/src/kv_router/publisher/mod.rs:430",
+   "derived_text": "kv_state_endpoint: kv_state_endpoint.clone(),",
+   "origin": "config"
+  },
+  {
+   "path": "data/event_sources/*/topic",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:741",
+   "derived_from": "lib/llm/src/kv_router/publisher/mod.rs:441",
+   "derived_text": "topic: KV_EVENT_SUBJECT.to_string(),",
+   "origin": "constant"
+  },
+  {
+   "path": "data/event_sources/*/publisher_id",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:742",
+   "derived_from": "lib/llm/src/kv_router/publisher/mod.rs:394",
+   "derived_text": "let publisher_id = event_publisher.publisher_id();",
+   "origin": "other"
+  },
+  {
+   "path": "data/event_sources/*/metadata/publisher_id",
+   "kind": "data",
+   "source": "lib/llm/src/discovery/kv_source_membership.rs:43",
+   "derived_from": "lib/llm/src/kv_router/publisher/mod.rs:394",
+   "derived_text": "let publisher_id = event_publisher.publisher_id();",
+   "origin": "other"
+  },
+  {
+   "path": "data/event_sources/*/metadata/kv_state_endpoint/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/protocols.rs:43",
+   "derived_from": "lib/llm/src/kv_router/publisher/mod.rs:430",
+   "derived_text": "kv_state_endpoint: kv_state_endpoint.clone(),",
+   "origin": "dynamo_namespace"
+  },
+  {
+   "path": "data/event_sources/*/metadata/kv_state_endpoint/component",
+   "kind": "data",
+   "source": "lib/runtime/src/protocols.rs:44",
+   "derived_from": "lib/llm/src/kv_router/publisher/mod.rs:430",
+   "derived_text": "kv_state_endpoint: kv_state_endpoint.clone(),",
+   "origin": "config"
+  },
+  {
+   "path": "data/event_sources/*/metadata/kv_state_endpoint/name",
+   "kind": "data",
+   "source": "lib/runtime/src/protocols.rs:45",
+   "derived_from": "lib/llm/src/kv_router/publisher/mod.rs:430",
+   "derived_text": "kv_state_endpoint: kv_state_endpoint.clone(),",
+   "origin": "config"
+  },
+  {
+   "path": "data/event_sources/*/metadata/worker/worker_id",
+   "kind": "data",
+   "source": "lib/kv-router/src/protocols.rs:461",
+   "derived_from": "lib/llm/src/kv_router/publisher/mod.rs:330",
+   "derived_text": "let worker_id = worker_id.unwrap_or_else(|| component.drt().connection_id());",
+   "origin": "pod_name_hash"
+  },
+  {
+   "path": "data/event_sources/*/metadata/worker/dp_rank",
+   "kind": "data",
+   "source": "lib/kv-router/src/protocols.rs:462",
+   "derived_from": "lib/llm/src/kv_router/publisher/mod.rs:431",
+   "derived_text": "worker: WorkerWithDpRank::new(worker_id, dp_rank),",
+   "origin": "engine"
+  },
+  {
+   "path": "data/event_sources/*/metadata/recovery_target/component",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:112",
+   "derived_from": "lib/runtime/src/component/endpoint.rs:240",
+   "derived_text": "component: endpoint_id.component.clone(),",
+   "origin": "config"
+  },
+  {
+   "path": "data/event_sources/*/metadata/recovery_target/endpoint",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:113",
+   "derived_from": "lib/llm/src/kv_router/indexer/recovery/worker_query_endpoint.rs:121",
+   "derived_text": "let endpoint_name = format!(\"worker_kv_query_source_{publisher_id:x}\");",
+   "origin": "other"
+  },
+  {
+   "path": "data/event_sources/*/metadata/recovery_target/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/component.rs:114",
+   "derived_from": "lib/runtime/src/component/endpoint.rs:239",
+   "derived_text": "namespace: endpoint_id.namespace.clone(),",
+   "origin": "dynamo_namespace"
+  },
+  {
+   "path": "data/event_sources/*/metadata/recovery_target/instance_id",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:115",
+   "derived_from": "lib/runtime/src/discovery/kube.rs:125",
+   "derived_text": "let instance_id = pod_info.target.instance_id();",
+   "origin": "pod_name_hash"
+  },
+  {
+   "path": "data/event_sources/*/metadata/recovery_target/device_type",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:118",
+   "derived_from": "lib/runtime/src/component/endpoint.rs:26",
+   "derived_text": "if std::env::var(\"CUDA_VISIBLE_DEVICES\")",
+   "origin": "config"
+  },
+  {
+   "path": "data/event_sources/*/metadata/recovery_target/request_plane_codec",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:122",
+   "derived_from": "lib/runtime/src/pipeline/network.rs:123",
+   "derived_text": "*REQUEST_PLANE_PAYLOAD_CODEC.get_or_init(Self::from_env)",
+   "origin": "config"
+  },
+  {
+   "path": "data/event_sources/*/metadata/recovery_target/transport/tcp",
+   "kind": "addr",
+   "source": "lib/runtime/src/component.rs:82",
+   "derived_from": "lib/runtime/src/component/endpoint.rs:332",
+   "derived_text": "let address = crate::pipeline::network::manager::get_actual_tcp_rpc_address()?;",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/event_sources/*/metadata/recovery_target/transport/nats_tcp",
+   "kind": "dynns",
+   "source": "lib/runtime/src/component.rs:80",
+   "note": "a NATS subject <dynamo namespace>_<component>.<endpoint>-<id> (lib/runtime/src/transports/nats.rs:1145)",
+   "derived_from": "lib/runtime/src/component/endpoint.rs:335",
+   "derived_text": "RequestPlaneMode::Nats => Ok(TransportType::Nats(nats::instance_subject(",
+   "origin": "pod_name_hash"
+  },
+  {
+   "path": "data/model_cards/*/card_json/display_name",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:979",
+   "derived_from": "lib/llm/src/local_model.rs:420",
+   "derived_text": "card.set_name(self.model_name.as_deref().unwrap_or(&alt));",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/slug",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:982",
+   "derived_from": "lib/llm/src/model_card.rs:1700",
+   "derived_text": "self.slug = Slug::from_string(name);",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/source_path",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:989",
+   "derived_from": "lib/llm/src/local_model.rs:410",
+   "derived_text": "card.set_source_path(source_path);",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/architectural_max_context_length",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1016",
+   "derived_from": "lib/llm/src/model_card.rs:2004",
+   "derived_text": "architectural_max_context_length_from_repo(local_path)?;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/context_length",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1030",
+   "derived_from": "lib/llm/src/model_card.rs:1229",
+   "derived_text": "card.legacy_context_length = Some(self.effective_context_length());",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/kv_cache_block_size",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1034",
+   "derived_from": "components/src/dynamo/vllm/main.py:1038",
+   "derived_text": "kv_cache_block_size=runtime_values[\"kv_event_block_size\"],",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/migration_limit",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1038",
+   "derived_from": "lib/llm/src/local_model.rs:424",
+   "derived_text": "card.migration_limit = self.migration_limit;",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/model_type",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1041",
+   "derived_from": "lib/llm/src/local_model.rs:683",
+   "derived_text": "self.card.model_type = model_type;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/model_input",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1046",
+   "derived_from": "lib/llm/src/local_model.rs:684",
+   "derived_text": "self.card.model_input = model_input;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/worker_type",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1059",
+   "derived_from": "lib/llm/src/local_model.rs:685",
+   "derived_text": "self.card.worker_type = worker_type;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/needs[][]",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1070",
+   "derived_from": "lib/llm/src/local_model.rs:686",
+   "derived_text": "self.card.needs = needs;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/aliases[]",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1079",
+   "derived_from": "components/src/dynamo/vllm/main.py:1051",
+   "derived_text": "model_aliases=config.served_model_aliases or None,",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_context[]",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1011",
+   "derived_from": "lib/llm/src/model_card.rs:2058",
+   "derived_text": "prompt_context: None, // TODO - auto-detect prompt context",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/user_data",
+   "kind": "tree",
+   "source": "lib/llm/src/model_card.rs:1083",
+   "note": "user-defined JSON, copied whole",
+   "derived_from": "lib/llm/src/local_model.rs:425",
+   "derived_text": "card.user_data = self.user_data.take();",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/model_info/hf_config_json/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20",
+   "derived_from": "lib/llm/src/local_model.rs:908",
+   "derived_text": "format!(\"http://{}\", info.advertised_socket_addr())",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/model_info/hf_config_json/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23",
+   "derived_from": "lib/llm/src/common/checked_file.rs:54",
+   "derived_text": "let hash = b3sum(&path)?;",
+   "origin": "content_hash"
+  },
+  {
+   "path": "data/model_cards/*/card_json/model_info/hf_config_json/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26",
+   "derived_from": "lib/llm/src/common/checked_file.rs:53",
+   "derived_text": "let size = std::fs::metadata(&path)?.len();",
+   "origin": "other"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tokenizer/hf_tokenizer_json/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20",
+   "derived_from": "lib/llm/src/local_model.rs:908",
+   "derived_text": "format!(\"http://{}\", info.advertised_socket_addr())",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tokenizer/hf_tokenizer_json/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23",
+   "derived_from": "lib/llm/src/common/checked_file.rs:54",
+   "derived_text": "let hash = b3sum(&path)?;",
+   "origin": "content_hash"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tokenizer/hf_tokenizer_json/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26",
+   "derived_from": "lib/llm/src/common/checked_file.rs:53",
+   "derived_text": "let size = std::fs::metadata(&path)?.len();",
+   "origin": "other"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tokenizer/tiktoken_model/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20",
+   "derived_from": "lib/llm/src/local_model.rs:908",
+   "derived_text": "format!(\"http://{}\", info.advertised_socket_addr())",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tokenizer/tiktoken_model/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23",
+   "derived_from": "lib/llm/src/common/checked_file.rs:54",
+   "derived_text": "let hash = b3sum(&path)?;",
+   "origin": "content_hash"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tokenizer/tiktoken_model/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26",
+   "derived_from": "lib/llm/src/common/checked_file.rs:53",
+   "derived_text": "let size = std::fs::metadata(&path)?.len();",
+   "origin": "other"
+  },
+  {
+   "path": "data/model_cards/*/card_json/gen_config/hf_generation_config_json/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20",
+   "derived_from": "lib/llm/src/local_model.rs:908",
+   "derived_text": "format!(\"http://{}\", info.advertised_socket_addr())",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/gen_config/hf_generation_config_json/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23",
+   "derived_from": "lib/llm/src/common/checked_file.rs:54",
+   "derived_text": "let hash = b3sum(&path)?;",
+   "origin": "content_hash"
+  },
+  {
+   "path": "data/model_cards/*/card_json/gen_config/hf_generation_config_json/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26",
+   "derived_from": "lib/llm/src/common/checked_file.rs:53",
+   "derived_text": "let size = std::fs::metadata(&path)?.len();",
+   "origin": "other"
+  },
+  {
+   "path": "data/model_cards/*/card_json/extra_files[]/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20",
+   "derived_from": "lib/llm/src/local_model.rs:908",
+   "derived_text": "format!(\"http://{}\", info.advertised_socket_addr())",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/extra_files[]/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23",
+   "derived_from": "lib/llm/src/common/checked_file.rs:54",
+   "derived_text": "let hash = b3sum(&path)?;",
+   "origin": "content_hash"
+  },
+  {
+   "path": "data/model_cards/*/card_json/extra_files[]/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26",
+   "derived_from": "lib/llm/src/common/checked_file.rs:53",
+   "derived_text": "let size = std::fs::metadata(&path)?.len();",
+   "origin": "other"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_tokenizer_config_json/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20",
+   "derived_from": "lib/llm/src/local_model.rs:908",
+   "derived_text": "format!(\"http://{}\", info.advertised_socket_addr())",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_tokenizer_config_json/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23",
+   "derived_from": "lib/llm/src/common/checked_file.rs:54",
+   "derived_text": "let hash = b3sum(&path)?;",
+   "origin": "content_hash"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_tokenizer_config_json/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26",
+   "derived_from": "lib/llm/src/common/checked_file.rs:53",
+   "derived_text": "let size = std::fs::metadata(&path)?.len();",
+   "origin": "other"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template/is_custom",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:454",
+   "derived_from": "lib/llm/src/model_card.rs:2039",
+   "derived_text": "is_custom: custom_template_path.is_some(),",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template/file/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20",
+   "derived_from": "lib/llm/src/local_model.rs:908",
+   "derived_text": "format!(\"http://{}\", info.advertised_socket_addr())",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template/file/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23",
+   "derived_from": "lib/llm/src/common/checked_file.rs:54",
+   "derived_text": "let hash = b3sum(&path)?;",
+   "origin": "content_hash"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template/file/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26",
+   "derived_from": "lib/llm/src/common/checked_file.rs:53",
+   "derived_text": "let size = std::fs::metadata(&path)?.len();",
+   "origin": "other"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template_jinja/is_custom",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:454",
+   "derived_from": "lib/llm/src/model_card.rs:2039",
+   "derived_text": "is_custom: custom_template_path.is_some(),",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template_jinja/file/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20",
+   "derived_from": "lib/llm/src/local_model.rs:908",
+   "derived_text": "format!(\"http://{}\", info.advertised_socket_addr())",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template_jinja/file/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23",
+   "derived_from": "lib/llm/src/common/checked_file.rs:54",
+   "derived_text": "let hash = b3sum(&path)?;",
+   "origin": "content_hash"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template_jinja/file/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26",
+   "derived_from": "lib/llm/src/common/checked_file.rs:53",
+   "derived_text": "let size = std::fs::metadata(&path)?.len();",
+   "origin": "other"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template_json/is_custom",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:458",
+   "derived_from": "lib/llm/src/model_card.rs:2039",
+   "derived_text": "is_custom: custom_template_path.is_some(),",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template_json/file/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20",
+   "derived_from": "lib/llm/src/local_model.rs:908",
+   "derived_text": "format!(\"http://{}\", info.advertised_socket_addr())",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template_json/file/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23",
+   "derived_from": "lib/llm/src/common/checked_file.rs:54",
+   "derived_text": "let hash = b3sum(&path)?;",
+   "origin": "content_hash"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template_json/file/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26",
+   "derived_from": "lib/llm/src/common/checked_file.rs:53",
+   "derived_text": "let size = std::fs::metadata(&path)?.len();",
+   "origin": "other"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_tokenizer_config_json/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20",
+   "derived_from": "lib/llm/src/local_model.rs:908",
+   "derived_text": "format!(\"http://{}\", info.advertised_socket_addr())",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_tokenizer_config_json/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23",
+   "derived_from": "lib/llm/src/common/checked_file.rs:54",
+   "derived_text": "let hash = b3sum(&path)?;",
+   "origin": "content_hash"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_tokenizer_config_json/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26",
+   "derived_from": "lib/llm/src/common/checked_file.rs:53",
+   "derived_text": "let size = std::fs::metadata(&path)?.len();",
+   "origin": "other"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template/is_custom",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:454",
+   "derived_from": "lib/llm/src/model_card.rs:2039",
+   "derived_text": "is_custom: custom_template_path.is_some(),",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template/file/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20",
+   "derived_from": "lib/llm/src/local_model.rs:908",
+   "derived_text": "format!(\"http://{}\", info.advertised_socket_addr())",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template/file/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23",
+   "derived_from": "lib/llm/src/common/checked_file.rs:54",
+   "derived_text": "let hash = b3sum(&path)?;",
+   "origin": "content_hash"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template/file/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26",
+   "derived_from": "lib/llm/src/common/checked_file.rs:53",
+   "derived_text": "let size = std::fs::metadata(&path)?.len();",
+   "origin": "other"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template_jinja/is_custom",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:454",
+   "derived_from": "lib/llm/src/model_card.rs:452",
+   "derived_text": "#[serde(rename = \"hf_chat_template\", alias = \"hf_chat_template_jinja\")]",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template_jinja/file/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20",
+   "derived_from": "lib/llm/src/local_model.rs:908",
+   "derived_text": "format!(\"http://{}\", info.advertised_socket_addr())",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template_jinja/file/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23",
+   "derived_from": "lib/llm/src/common/checked_file.rs:54",
+   "derived_text": "let hash = b3sum(&path)?;",
+   "origin": "content_hash"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template_jinja/file/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26",
+   "derived_from": "lib/llm/src/common/checked_file.rs:53",
+   "derived_text": "let size = std::fs::metadata(&path)?.len();",
+   "origin": "other"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template_json/is_custom",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:458",
+   "derived_from": "lib/llm/src/model_card.rs:2494",
+   "derived_text": "is_custom: false,",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template_json/file/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20",
+   "derived_from": "lib/llm/src/local_model.rs:908",
+   "derived_text": "format!(\"http://{}\", info.advertised_socket_addr())",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template_json/file/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23",
+   "derived_from": "lib/llm/src/common/checked_file.rs:54",
+   "derived_text": "let hash = b3sum(&path)?;",
+   "origin": "content_hash"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template_json/file/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26",
+   "derived_from": "lib/llm/src/common/checked_file.rs:53",
+   "derived_text": "let size = std::fs::metadata(&path)?.len();",
+   "origin": "other"
+  },
+  {
+   "path": "data/model_cards/*/card_json/lora/name",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1132",
+   "derived_from": "lib/bindings/python/rust/lib.rs:947",
+   "derived_text": ".map(|name| llm_rs::model_card::LoraInfo {",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/lora/max_gpu_lora_count",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1136",
+   "derived_from": "components/src/dynamo/vllm/handlers.py:2729",
+   "derived_text": "max_gpu_lora_count=getattr(self.config.engine_args, \"max_loras\", None),",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/name",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:141",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/triton_model_config[]",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:147",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/name",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:129",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/data_type",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:130",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/shape[]",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:131",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/parameters",
+   "kind": "map",
+   "source": "lib/llm/src/protocols/tensor.rs:135",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/parameters/*/bool",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:311",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/parameters/*/int64",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:312",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/parameters/*/string",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:313",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/parameters/*/double",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:314",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/parameters/*/uint64",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:315",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/name",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:129",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/data_type",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:130",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/shape[]",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:131",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/parameters",
+   "kind": "map",
+   "source": "lib/llm/src/protocols/tensor.rs:135",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/parameters/*/bool",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:311",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/parameters/*/int64",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:312",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/parameters/*/string",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:313",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/parameters/*/double",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:314",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/parameters/*/uint64",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:315",
+   "derived_from": "lib/bindings/python/rust/lib.rs:887",
+   "derived_text": "card.tensor_model_config = tensor_model_config;",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_decoder/image/limits/max_image_width",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/decoders/image.rs:44",
+   "derived_from": "components/src/dynamo/vllm/multimodal_utils/media_config.py:24",
+   "derived_text": "media_decoder.enable_image(build_frontend_image_decoder_options())",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_decoder/image/limits/max_image_height",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/decoders/image.rs:46",
+   "derived_from": "components/src/dynamo/vllm/multimodal_utils/media_config.py:24",
+   "derived_text": "media_decoder.enable_image(build_frontend_image_decoder_options())",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_decoder/image/limits/max_alloc",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/decoders/image.rs:49",
+   "derived_from": "components/src/dynamo/vllm/multimodal_utils/media_config.py:24",
+   "derived_text": "media_decoder.enable_image(build_frontend_image_decoder_options())",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_decoder/video/limits/max_alloc",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/decoders/video.rs:30",
+   "derived_from": "components/src/dynamo/vllm/multimodal_utils/media_config.py:25",
+   "derived_text": "enable_frontend_video_decoding(media_decoder)",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_decoder/video/fps",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/decoders/video.rs:49",
+   "derived_from": "components/src/dynamo/vllm/multimodal_utils/media_config.py:25",
+   "derived_text": "enable_frontend_video_decoding(media_decoder)",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_decoder/video/max_frames",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/decoders/video.rs:52",
+   "derived_from": "components/src/dynamo/vllm/multimodal_utils/media_config.py:25",
+   "derived_text": "enable_frontend_video_decoding(media_decoder)",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_decoder/video/num_frames",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/decoders/video.rs:55",
+   "derived_from": "components/src/dynamo/vllm/multimodal_utils/media_config.py:25",
+   "derived_text": "enable_frontend_video_decoding(media_decoder)",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_decoder/video/strict",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/decoders/video.rs:58",
+   "derived_from": "components/src/dynamo/vllm/multimodal_utils/media_config.py:25",
+   "derived_text": "enable_frontend_video_decoding(media_decoder)",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_fetcher/user_agent",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/loader.rs:176",
+   "derived_from": "lib/llm/src/preprocessor/media/loader.rs:199",
+   "derived_text": "user_agent: DEFAULT_HTTP_USER_AGENT.to_string(),",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_fetcher/allow_direct_ip",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/loader.rs:177",
+   "derived_from": "components/src/dynamo/vllm/multimodal_utils/media_config.py:30",
+   "derived_text": "media_fetcher.allow_direct_ip(allow_internal)",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_fetcher/allow_direct_port",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/loader.rs:178",
+   "derived_from": "components/src/dynamo/vllm/multimodal_utils/media_config.py:31",
+   "derived_text": "media_fetcher.allow_direct_port(allow_internal)",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_fetcher/allow_private_ips",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/loader.rs:191",
+   "derived_from": "lib/llm/src/preprocessor/media/loader.rs:202",
+   "derived_text": "allow_private_ips: false,",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_fetcher/allowed_media_domains[]",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/loader.rs:192",
+   "derived_from": "lib/llm/src/preprocessor/media/loader.rs:203",
+   "derived_text": "allowed_media_domains: None,",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_fetcher/timeout/secs",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/loader.rs:193",
+   "note": "std::time::Duration as serde writes it",
+   "derived_from": "components/src/dynamo/vllm/multimodal_utils/media_config.py:28",
+   "derived_text": "media_fetcher.timeout_ms(30000)",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_fetcher/timeout/nanos",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/loader.rs:193",
+   "note": "std::time::Duration as serde writes it",
+   "derived_from": "components/src/dynamo/vllm/multimodal_utils/media_config.py:28",
+   "derived_text": "media_fetcher.timeout_ms(30000)",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/router_mode",
+   "kind": "data",
+   "source": "lib/llm/src/entrypoint.rs:47",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:433",
+   "derived_text": "return RouterConfig(mode, kv_router_config, **config.router_kwargs())",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/enforce_disagg",
+   "kind": "data",
+   "source": "lib/llm/src/entrypoint.rs:53",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:433",
+   "derived_text": "return RouterConfig(mode, kv_router_config, **config.router_kwargs())",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/session_affinity_ttl_secs",
+   "kind": "data",
+   "source": "lib/llm/src/entrypoint.rs:55",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:433",
+   "derived_text": "return RouterConfig(mode, kv_router_config, **config.router_kwargs())",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/session_affinity_mode",
+   "kind": "data",
+   "source": "lib/llm/src/entrypoint.rs:57",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:433",
+   "derived_text": "return RouterConfig(mode, kv_router_config, **config.router_kwargs())",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/load_threshold_config/active_decode_blocks_threshold",
+   "kind": "data",
+   "source": "lib/llm/src/discovery/worker_monitor.rs:100",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:433",
+   "derived_text": "return RouterConfig(mode, kv_router_config, **config.router_kwargs())",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/load_threshold_config/active_prefill_tokens_threshold",
+   "kind": "data",
+   "source": "lib/llm/src/discovery/worker_monitor.rs:105",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:433",
+   "derived_text": "return RouterConfig(mode, kv_router_config, **config.router_kwargs())",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/load_threshold_config/active_prefill_tokens_threshold_frac",
+   "kind": "data",
+   "source": "lib/llm/src/discovery/worker_monitor.rs:110",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:433",
+   "derived_text": "return RouterConfig(mode, kv_router_config, **config.router_kwargs())",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/overlap_score_credit",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:802",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/overlap_score_credit_decay",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:807",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/prefill_load_scale",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:811",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/decode_active_request_weight",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:817",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/host_cache_hit_weight",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:820",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/disk_cache_hit_weight",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:823",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_temperature",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:825",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/use_kv_events",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:827",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_replica_sync",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:829",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_track_active_blocks",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:832",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_track_output_blocks",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:837",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_assume_kv_reuse",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:842",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_track_prefill_tokens",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:848",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_tracking_hash",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:852",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_tracking_key_file",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:856",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_tracking_key_id",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:860",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_prefill_load_model",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:863",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_ttl_secs",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:866",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_queue_threshold",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:879",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_policy_config",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:882",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_event_threads",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:909",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/skip_initial_worker_wait",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:911",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_queue_policy",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:916",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/use_remote_indexer",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:921",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/serve_indexer",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:925",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/enable_session_prefix_index",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:929",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/shared_cache_multiplier",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:935",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/shared_cache_type",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:939",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_predicted_ttl_secs",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:947",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/conditional_disagg_enabled",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:952",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/conditional_disagg_policy",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:956",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/conditional_disagg_eff_isl_threshold",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:963",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/conditional_disagg_eff_isl_ratio_threshold",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:970",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/conditional_disagg_prefill_busy_threshold",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:975",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/conditional_disagg_decode_busy_threshold",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:980",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/overlap_score_weight",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:701",
+   "note": "read by KvRouterConfigSerde, not written",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/durable_kv_events",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:710",
+   "note": "read by KvRouterConfigSerde, not written",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_snapshot_threshold",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:721",
+   "note": "read by KvRouterConfigSerde, not written",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_reset_states",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:723",
+   "note": "read by KvRouterConfigSerde, not written",
+   "derived_from": "components/src/dynamo/common/configuration/groups/router_args.py:431",
+   "derived_text": "KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/indexer_identity/semantics",
+   "kind": "map",
+   "source": "lib/kv-router/src/identity.rs:357",
+   "derived_from": "lib/llm/src/model_card.rs:2075",
+   "derived_text": "indexer_identity: None,",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/indexer_identity/semantics/*",
+   "kind": "data",
+   "source": "lib/kv-router/src/identity.rs:388",
+   "derived_from": "lib/llm/src/model_card.rs:2075",
+   "derived_text": "indexer_identity: None,",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/indexer_identity/routing_scope",
+   "kind": "map",
+   "source": "lib/kv-router/src/identity.rs:359",
+   "derived_from": "lib/llm/src/model_card.rs:2075",
+   "derived_text": "indexer_identity: None,",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/indexer_identity/routing_scope/*",
+   "kind": "data",
+   "source": "lib/kv-router/src/identity.rs:388",
+   "derived_from": "lib/llm/src/model_card.rs:2075",
+   "derived_text": "indexer_identity: None,",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/context_length",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:269",
+   "derived_from": "components/src/dynamo/vllm/main.py:946",
+   "derived_text": "runtime_config.context_length = vllm_config.model_config.max_model_len",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/total_kv_blocks",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:278",
+   "derived_from": "components/src/dynamo/vllm/main.py:983",
+   "derived_text": "runtime_config.total_kv_blocks = per_rank_kv_blocks(num_gpu_blocks, dp_range[1])",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/max_num_seqs",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:280",
+   "derived_from": "components/src/dynamo/vllm/main.py:984",
+   "derived_text": "runtime_config.max_num_seqs = runtime_values[\"max_num_seqs\"]",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/max_num_batched_tokens",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:282",
+   "derived_from": "components/src/dynamo/vllm/main.py:985",
+   "derived_text": "runtime_config.max_num_batched_tokens = runtime_values[\"max_num_batched_tokens\"]",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/tool_call_parser",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:284",
+   "derived_from": "components/src/dynamo/vllm/main.py:996",
+   "derived_text": "runtime_config.tool_call_parser = config.dyn_tool_call_parser",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/reasoning_parser",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:286",
+   "derived_from": "components/src/dynamo/vllm/main.py:997",
+   "derived_text": "runtime_config.reasoning_parser = config.dyn_reasoning_parser",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/tool_call_arguments_format",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:295",
+   "derived_from": "lib/llm/src/local_model/runtime_config.rs:448",
+   "derived_text": "tool_call_arguments_format: ToolCallArgumentsFormat::JsonString,",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/tokenizer_backend",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:300",
+   "derived_from": "lib/bindings/python/rust/llm/entrypoint.rs:626",
+   "derived_text": ".set_tokenizer_backend(Some(tokenizer_backend));",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/tokenizer_fallback_enabled",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:305",
+   "derived_from": "lib/bindings/python/rust/llm/entrypoint.rs:631",
+   "derived_text": ".set_tokenizer_fallback_enabled(Some(tokenizer_fallback));",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag_mode",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:315",
+   "derived_from": "lib/llm/src/local_model/runtime_config.rs:454",
+   "derived_text": "structural_tag_mode: StructuralTagMode::Off,",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag_scope",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:317",
+   "derived_from": "lib/llm/src/local_model/runtime_config.rs:455",
+   "derived_text": "structural_tag_scope: StructuralTagScope::Auto,",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag_schema",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:319",
+   "derived_from": "lib/llm/src/local_model/runtime_config.rs:456",
+   "derived_text": "structural_tag_schema: StructuralTagSchemaMode::Auto,",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/exclude_tools_when_tool_choice_none",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:323",
+   "derived_from": "components/src/dynamo/vllm/main.py:1003",
+   "derived_text": "runtime_config.exclude_tools_when_tool_choice_none = (",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/data_parallel_start_rank",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:327",
+   "derived_from": "components/src/dynamo/vllm/handlers.py:1202",
+   "derived_text": "runtime_config.data_parallel_start_rank = dp_range[0]",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/data_parallel_size",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:331",
+   "derived_from": "components/src/dynamo/vllm/handlers.py:1203",
+   "derived_text": "runtime_config.data_parallel_size = dp_range[1]",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/enable_local_indexer",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:335",
+   "derived_from": "components/src/dynamo/vllm/main.py:986",
+   "derived_text": "runtime_config.enable_local_indexer = config.enable_local_indexer",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/kv_event_publishing_enabled",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:341",
+   "derived_from": "components/src/dynamo/vllm/main.py:987",
+   "derived_text": "runtime_config.kv_event_publishing_enabled = config.use_kv_events",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/kv_event_source_mode",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:349",
+   "derived_from": "components/src/dynamo/vllm/main.py:990",
+   "derived_text": "runtime_config.kv_event_source_mode = \"state_agent_v2\"",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/enable_eagle",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:368",
+   "derived_from": "components/src/dynamo/sglang/register.py:644",
+   "derived_text": "runtime_config.enable_eagle = True",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/taints[]",
+   "kind": "placement",
+   "source": "lib/llm/src/local_model/runtime_config.rs:371",
+   "derived_from": "lib/llm/src/local_model/runtime_config.rs:69",
+   "derived_text": "format!(\"{TOPOLOGY_TAINT_PREFIX}{domain}={value}\")",
+   "origin": "pod_placement"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/stable_routing_id",
+   "kind": "own_name",
+   "source": "lib/llm/src/local_model/runtime_config.rs:387",
+   "derived_from": "lib/llm/src/local_model/runtime_config.rs:866",
+   "derived_text": "let candidate = std::env::var(\"DYN_STABLE_ROUTING_ID\")",
+   "origin": "pod_name"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/kv_transfer_domain",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:399",
+   "derived_from": "components/src/dynamo/common/utils/topology.py:95",
+   "derived_text": "kv_transfer_domain = os.environ.get(_KV_TRANSFER_DOMAIN_VAR, None)",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/kv_transfer_enforcement",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:403",
+   "derived_from": "components/src/dynamo/common/utils/topology.py:99",
+   "derived_text": "kv_transfer_enforcement = os.environ.get(",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/kv_transfer_preferred_weight",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:408",
+   "derived_from": "components/src/dynamo/common/utils/topology.py:102",
+   "derived_text": "raw_preferred_weight = os.environ.get(_KV_TRANSFER_PREFERRED_WEIGHT_VAR, None)",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/max_gpu_lora_count",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:416",
+   "derived_from": "components/src/dynamo/vllm/main.py:1055",
+   "derived_text": "max_gpu_lora_count=_base_model_lora_capacity(config, model_type),",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag/scope",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:109",
+   "derived_from": "components/src/dynamo/vllm/main.py:1006",
+   "derived_text": "runtime_config.set_structural_tag(config.structural_tag)",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag/schema",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:110",
+   "derived_from": "components/src/dynamo/vllm/main.py:1006",
+   "derived_text": "runtime_config.set_structural_tag(config.structural_tag)",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag/allow_tool_calls_with_structured_output",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:111",
+   "derived_from": "components/src/dynamo/vllm/main.py:1006",
+   "derived_text": "runtime_config.set_structural_tag(config.structural_tag)",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag/exclude_special_tokens",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:113",
+   "derived_from": "components/src/dynamo/vllm/main.py:1006",
+   "derived_text": "runtime_config.set_structural_tag(config.structural_tag)",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag/reasoning_boundary",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:114",
+   "derived_from": "components/src/dynamo/vllm/main.py:1006",
+   "derived_text": "runtime_config.set_structural_tag(config.structural_tag)",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag/tool_arguments_any_order",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:115",
+   "derived_from": "components/src/dynamo/vllm/main.py:1006",
+   "derived_text": "runtime_config.set_structural_tag(config.structural_tag)",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/kv_state_endpoint/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/protocols.rs:43",
+   "derived_from": "components/src/dynamo/vllm/main.py:988",
+   "derived_text": "runtime_config.kv_state_endpoint = config.kv_state_endpoint",
+   "origin": "dynamo_namespace"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/kv_state_endpoint/component",
+   "kind": "data",
+   "source": "lib/runtime/src/protocols.rs:44",
+   "derived_from": "components/src/dynamo/vllm/main.py:988",
+   "derived_text": "runtime_config.kv_state_endpoint = config.kv_state_endpoint",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/kv_state_endpoint/name",
+   "kind": "data",
+   "source": "lib/runtime/src/protocols.rs:45",
+   "derived_from": "components/src/dynamo/vllm/main.py:988",
+   "derived_text": "runtime_config.kv_state_endpoint = config.kv_state_endpoint",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/topology_domains",
+   "kind": "map",
+   "source": "lib/llm/src/local_model/runtime_config.rs:394",
+   "derived_from": "components/src/dynamo/common/utils/topology.py:89",
+   "derived_text": "topology_domains[file_name] = value",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/topology_domains/*",
+   "kind": "placement",
+   "source": "lib/llm/src/local_model/runtime_config.rs:394",
+   "derived_from": "components/src/dynamo/common/utils/topology.py:81",
+   "derived_text": "value = topology_file.read_text().strip()",
+   "origin": "pod_placement"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/disaggregated_endpoint/bootstrap_host",
+   "kind": "host",
+   "source": "lib/llm/src/local_model/runtime_config.rs:239",
+   "derived_from": "components/src/dynamo/sglang/_disagg.py:97",
+   "derived_text": "resolved = dist_init.resolved()",
+   "origin": "pod_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/disaggregated_endpoint/bootstrap_port",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:242",
+   "derived_from": "components/src/dynamo/sglang/_disagg.py:90",
+   "derived_text": "inner_tm.server_args, \"disaggregation_bootstrap_port\", None",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/spec_decode/nextn",
+   "kind": "data",
+   "source": "components/src/dynamo/vllm/capacity.py:126",
+   "derived_from": "components/src/dynamo/vllm/capacity.py:120",
+   "derived_text": "nextn = int(spec.get(\"num_speculative_tokens\") or 0)",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/spec_decode/source",
+   "kind": "data",
+   "source": "components/src/dynamo/vllm/capacity.py:126",
+   "derived_from": "components/src/dynamo/vllm/capacity.py:126",
+   "derived_text": "data: dict[str, Any] = {\"nextn\": nextn, \"source\": \"backend_config\"}",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/spec_decode/method",
+   "kind": "data",
+   "source": "components/src/dynamo/vllm/capacity.py:127",
+   "derived_from": "components/src/dynamo/vllm/capacity.py:127",
+   "derived_text": "method = spec.get(\"method\")",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/tool_call_structural_tag_excludes_reasoning",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:43",
+   "derived_from": "components/src/dynamo/vllm/main.py:166",
+   "derived_text": "json.dumps(has_reasoning_parser and not enable_in_reasoning),",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/default_thinking_mode",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor.rs:467",
+   "derived_from": "components/src/dynamo/vllm/main.py:1001",
+   "derived_text": "json.dumps(config.dyn_default_thinking_mode),",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/stream_interval",
+   "kind": "data",
+   "source": "components/src/dynamo/vllm/main.py:1013",
+   "derived_from": "components/src/dynamo/vllm/main.py:1013",
+   "derived_text": "runtime_config.set_engine_specific(\"stream_interval\", str(stream_interval))",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/vllm_inference_v1_generate",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:149",
+   "derived_from": "components/src/dynamo/vllm/engine_generate.py:42",
+   "derived_text": "json.dumps(True),",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/vllm_enable_tower_connector_lora",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:172",
+   "derived_from": "components/src/dynamo/vllm/engine_generate.py:46",
+   "derived_text": "json.dumps(tower_connector_lora_enabled),",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/token_budget/combined_limit",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:57",
+   "derived_from": "components/src/dynamo/vllm/capacity.py:38",
+   "derived_text": "combined_limit=max_model_len,",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/token_budget/reject_prompt_overflow",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:59",
+   "derived_from": "components/src/dynamo/vllm/capacity.py:39",
+   "derived_text": "reject_prompt_overflow=True,",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/token_budget/reject_total_overflow",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:61",
+   "derived_from": "components/src/dynamo/vllm/capacity.py:40",
+   "derived_text": "reject_total_overflow=not has_vllm_output_clamping(),",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/router_hint",
+   "kind": "data",
+   "source": "components/src/dynamo/common/constants.py:9",
+   "derived_from": "components/src/dynamo/vllm/kv_hints.py:244",
+   "derived_text": "KV_HINT_TRANSFER_CAPABILITY_KEY, json.dumps(True)",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/router_hint_worker_type",
+   "kind": "data",
+   "source": "components/src/dynamo/common/constants.py:10",
+   "derived_from": "components/src/dynamo/vllm/kv_hints.py:241",
+   "derived_text": "json.dumps(transfer_hint_worker_type),",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/router_hint_source_control_endpoints",
+   "kind": "map",
+   "source": "components/src/dynamo/common/constants.py:11",
+   "derived_from": "components/src/dynamo/vllm/kv_hints.py:237",
+   "derived_text": "json.dumps(endpoints),",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/router_hint_source_control_endpoints/*",
+   "kind": "addr",
+   "source": "components/src/dynamo/vllm/kv_hints.py:160",
+   "note": "tcp://<control_advertise_host>:<control port>: the worker's own KV connector control port, keyed by DP rank",
+   "derived_from": "components/src/dynamo/vllm/kv_hints.py:160",
+   "derived_text": "endpoints[str(global_dp_rank)] = f\"tcp://{host}:{control_port}\"",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/vllm_qwen_video_processor_contract/placeholder_target",
+   "kind": "data",
+   "source": "components/src/dynamo/vllm/multimodal_utils/models/qwen_video_routing.py:130",
+   "derived_from": "components/src/dynamo/vllm/multimodal_utils/models/qwen_video_routing.py:130",
+   "derived_text": "\"placeholder_target\": placeholder_target,",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/vllm_qwen_video_processor_contract/resize_mode",
+   "kind": "data",
+   "source": "components/src/dynamo/vllm/multimodal_utils/models/qwen_video_routing.py:131",
+   "derived_from": "components/src/dynamo/vllm/multimodal_utils/models/qwen_video_routing.py:131",
+   "derived_text": "\"resize_mode\": resize_mode,",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/vllm_qwen_video_processor_contract/runless_boundary_hash",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/mm_routing/mod.rs:54",
+   "note": "read by the frontend, written by SGLang workers (below)",
+   "derived_from": "lib/llm/src/preprocessor/mm_routing/mod.rs:54",
+   "derived_text": "pub runless_boundary_hash: QwenVideoRunlessBoundaryHash,",
+   "origin": "other"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/vllm_qwen_video_processor_contract/sglang_preprocess",
+   "kind": "tree",
+   "source": "lib/llm/src/preprocessor/mm_routing/mod.rs:55",
+   "note": "read by the frontend, written by SGLang workers (below)",
+   "derived_from": "lib/llm/src/preprocessor/mm_routing/mod.rs:55",
+   "derived_text": "pub sglang_preprocess: Option<SglangQwenVideoPreprocessContract>,",
+   "origin": "other"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/vllm_nemotron_video_processor_contract/video_pruning_rate",
+   "kind": "data",
+   "source": "components/src/dynamo/vllm/multimodal_utils/models/nemotron_video_routing.py:168",
+   "derived_from": "components/src/dynamo/vllm/multimodal_utils/models/nemotron_video_routing.py:168",
+   "derived_text": "return {\"video_pruning_rate\": video_pruning_rate}",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/placeholder_target",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:140",
+   "derived_from": "components/src/dynamo/sglang/video_routing.py:140",
+   "derived_text": "\"placeholder_target\": placeholder_target,",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/resize_mode",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:141",
+   "derived_from": "components/src/dynamo/sglang/video_routing.py:141",
+   "derived_text": "\"resize_mode\": resize_mode,",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/runless_boundary_hash",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:144",
+   "derived_from": "components/src/dynamo/sglang/video_routing.py:144",
+   "derived_text": "\"runless_boundary_hash\": QWEN_VIDEO_RUNLESS_BOUNDARY_TOKENS_ONLY,",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/sglang_preprocess/image_factor",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:146",
+   "derived_from": "components/src/dynamo/sglang/video_routing.py:146",
+   "derived_text": "\"image_factor\": int(sglang_qwen_vl.IMAGE_FACTOR),",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/sglang_preprocess/video_min_pixels",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:147",
+   "derived_from": "components/src/dynamo/sglang/video_routing.py:147",
+   "derived_text": "\"video_min_pixels\": int(sglang_qwen_vl.VIDEO_MIN_PIXELS),",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/sglang_preprocess/video_max_pixels",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:148",
+   "derived_from": "components/src/dynamo/sglang/video_routing.py:148",
+   "derived_text": "\"video_max_pixels\": int(sglang_qwen_vl.VIDEO_MAX_PIXELS),",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/sglang_preprocess/video_total_pixels",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:149",
+   "derived_from": "components/src/dynamo/sglang/video_routing.py:149",
+   "derived_text": "\"video_total_pixels\": int(sglang_qwen_vl.VIDEO_TOTAL_PIXELS),",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/sglang_preprocess/frame_factor",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:150",
+   "derived_from": "components/src/dynamo/sglang/video_routing.py:150",
+   "derived_text": "\"frame_factor\": int(sglang_qwen_vl.FRAME_FACTOR),",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/sglang_preprocess/fps",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:151",
+   "derived_from": "components/src/dynamo/sglang/video_routing.py:151",
+   "derived_text": "\"fps\": float(sglang_qwen_vl.FPS),",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/sglang_preprocess/min_frames",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:152",
+   "derived_from": "components/src/dynamo/sglang/video_routing.py:152",
+   "derived_text": "\"min_frames\": int(sglang_qwen_vl.FPS_MIN_FRAMES),",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/sglang_preprocess/max_frames",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:153",
+   "derived_from": "components/src/dynamo/sglang/video_routing.py:153",
+   "derived_text": "\"max_frames\": int(sglang_qwen_vl.FPS_MAX_FRAMES),",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_generate",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:180",
+   "derived_from": "components/src/dynamo/sglang/register.py:224",
+   "derived_text": "json.dumps(True),",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/disagg_prefill_cancel_anytime_v1",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/engine_generate.py:16",
+   "derived_from": "components/src/dynamo/sglang/register.py:544",
+   "derived_text": "json.dumps(True),",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/tool_call_structural_tag_reasoning_gate",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:48",
+   "derived_from": "components/src/dynamo/sglang/register.py:106",
+   "derived_text": "TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, json.dumps(True)",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_worker_group_id",
+   "kind": "embedded_addr",
+   "source": "components/src/dynamo/sglang/_disagg.py:36",
+   "note": "dist_init:tcp://<node 0's resolved rendezvous address>: built from the leader's address, so moved as one (behind its dist_init: prefix)",
+   "derived_from": "components/src/dynamo/sglang/_disagg.py:143",
+   "derived_text": "return f\"dist_init:{resolved.to_tcp()}\"",
+   "origin": "embedded_pod_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/dynamo.sglang.gateway_engine",
+   "kind": "host_tag",
+   "source": "components/src/dynamo/sglang/gateway.py:35",
+   "note": "<hostname>:<parent pid>: built from the pod's hostname, so the host is moved and the pid kept",
+   "derived_from": "components/src/dynamo/sglang/gateway.py:217",
+   "derived_text": "return f\"{socket.gethostname()}:{pid}\"",
+   "origin": "pod_hostname"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/dynamo.sglang.gateway_workers",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/gateway.py:36",
+   "derived_from": "components/src/dynamo/sglang/gateway.py:97",
+   "derived_text": "return tokenizer_workers",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/backend",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:46",
+   "derived_from": "components/src/dynamo/sglang/register.py:451",
+   "derived_text": "\"backend\": \"mooncake\",",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/tenant_id",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:48",
+   "derived_from": "components/src/dynamo/sglang/register.py:452",
+   "derived_text": "\"tenant_id\": _mooncake_tenant_id(extra_config),",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/page_size",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:49",
+   "derived_from": "components/src/dynamo/sglang/register.py:453",
+   "derived_text": "\"page_size\": int(getattr(server_args, \"page_size\", 1) or 1),",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/tp_size",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:50",
+   "derived_from": "components/src/dynamo/sglang/register.py:454",
+   "derived_text": "\"tp_size\": tp_size,",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/pp_size",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:51",
+   "derived_from": "components/src/dynamo/sglang/register.py:455",
+   "derived_text": "\"pp_size\": pp_size,",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/is_mla_model",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:52",
+   "derived_from": "components/src/dynamo/sglang/register.py:456",
+   "derived_text": "\"is_mla_model\": is_mla_model,",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/is_eagle",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:53",
+   "derived_from": "components/src/dynamo/sglang/register.py:457",
+   "derived_text": "\"is_eagle\": is_eagle,",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/tp_lcm_size",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:55",
+   "derived_from": "components/src/dynamo/sglang/register.py:458",
+   "derived_text": "\"tp_lcm_size\": tp_lcm_size,",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/should_split_heads",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:56",
+   "derived_from": "components/src/dynamo/sglang/register.py:459",
+   "derived_text": "\"should_split_heads\": should_split_heads,",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/extra_backend_tag",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:58",
+   "derived_from": "components/src/dynamo/sglang/register.py:460",
+   "derived_text": "\"extra_backend_tag\": extra_backend_tag,",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/key_prefix",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:62",
+   "derived_from": "components/src/dynamo/sglang/register.py:461",
+   "derived_text": "\"key_prefix\": _mooncake_key_prefix(",
+   "origin": "config"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/kv_events_endpoint",
+   "kind": "service",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:64",
+   "note": "the Mooncake master's PUB endpoint (DYN_MOONCAKE_KV_EVENTS_ENDPOINT): another service's, not the worker's",
+   "derived_from": "components/src/dynamo/sglang/register.py:464",
+   "derived_text": "\"kv_events_endpoint\": os.getenv(\"DYN_MOONCAKE_KV_EVENTS_ENDPOINT\") or None,",
+   "origin": "other_service_address"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/native_offloading_capacity/total_tokens",
+   "kind": "data",
+   "source": "components/src/dynamo/common/native_offloading.py:25",
+   "derived_from": "components/src/dynamo/sglang/capacity.py:191",
+   "derived_text": "host_tokens = scheduler_info.get(\"hicache_host_total_tokens\")",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/output_replay_consumer",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/routing_host.rs:63",
+   "derived_from": "components/src/dynamo/mocker/config.py:231",
+   "derived_text": "rc.set_engine_specific(\"output_replay_consumer\", \"true\")",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/encoder_result_handoff",
+   "kind": "data",
+   "source": "lib/backend-common/src/worker.rs:2203",
+   "derived_from": "lib/backend-common/src/worker.rs:2201",
+   "derived_text": "if config.route_to_encoder {",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/lora_requires_registration",
+   "kind": "data",
+   "source": "lib/llm/src/lora.rs:37",
+   "derived_from": "lib/sidecar/vllm/src/model.rs:217",
+   "derived_text": "serde_json::Value::Bool(true),",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/grpc_service",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/model.rs:29",
+   "derived_from": "lib/sidecar/trtllm/src/model.rs:30",
+   "derived_text": "serde_json::Value::String(\"openengine.v1.Inference\".to_string()),",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/version",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/node.rs:17",
+   "derived_from": "lib/sidecar/trtllm/src/node.rs:37",
+   "derived_text": "let node: Self = serde_json::from_value(value.clone())",
+   "origin": "constant"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/engine_id",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/node.rs:18",
+   "derived_from": "lib/sidecar/trtllm/src/node.rs:37",
+   "derived_text": "let node: Self = serde_json::from_value(value.clone())",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/node_id",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/node.rs:19",
+   "derived_from": "lib/sidecar/trtllm/src/node.rs:37",
+   "derived_text": "let node: Self = serde_json::from_value(value.clone())",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/leader",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/node.rs:20",
+   "derived_from": "lib/sidecar/trtllm/src/node.rs:37",
+   "derived_text": "let node: Self = serde_json::from_value(value.clone())",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/node_count",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/node.rs:21",
+   "derived_from": "lib/sidecar/trtllm/src/node.rs:37",
+   "derived_text": "let node: Self = serde_json::from_value(value.clone())",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/kv_block_size",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/node.rs:22",
+   "derived_from": "lib/sidecar/trtllm/src/node.rs:37",
+   "derived_text": "let node: Self = serde_json::from_value(value.clone())",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/local_dp_ranks[]",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/node.rs:23",
+   "derived_from": "lib/sidecar/trtllm/src/node.rs:37",
+   "derived_text": "let node: Self = serde_json::from_value(value.clone())",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/source_owners",
+   "kind": "map",
+   "source": "lib/sidecar/trtllm/src/node.rs:24",
+   "derived_from": "lib/sidecar/trtllm/src/node.rs:37",
+   "derived_text": "let node: Self = serde_json::from_value(value.clone())",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/source_owners/*",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/node.rs:24",
+   "derived_from": "lib/sidecar/trtllm/src/node.rs:37",
+   "derived_text": "let node: Self = serde_json::from_value(value.clone())",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_sidecar_kv_events/block_size",
+   "kind": "data",
+   "source": "lib/sidecar/sglang/src/engine.rs:767",
+   "derived_from": "lib/sidecar/sglang/src/engine.rs:767",
+   "derived_text": "\"block_size\": llm.kv_cache_block_size,",
+   "origin": "engine"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_sidecar_kv_events/local_dp_ranks[]",
+   "kind": "data",
+   "source": "lib/sidecar/sglang/src/engine.rs:768",
+   "derived_from": "lib/sidecar/sglang/src/engine.rs:768",
+   "derived_text": "\"local_dp_ranks\": metadata.kv_event_sources.iter().map(|source| source.dp_rank).collect::<Vec<_>>(),",
+   "origin": "engine"
+  }
+ ]
+}

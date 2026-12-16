@@ -55,11 +55,19 @@ A configuration falls back when its group record (`nvsnap-criu-group-<key>`, key
 for the current `agentBundle`, `state=failed` (capture failed), `state=restore-failed` (restore failed) or
 `state=gpushare-failed` (2.6). It falls back only once CRIU will not capture it again under the current bundle
 (`criuGroupRecaptures`): a failed capture of another bundle version is captured again, and a failed restore under
-any bundle, until `criuGroupMaxCaptures` is spent; once it is, the record falls back whatever its bundle. A fallback pod is never taken for a CRIU capture, since its restore
+any bundle, until `criuGroupMaxCaptures` is spent; once it is, the record falls back whatever its bundle (a new
+bundle gets no further try). A preflight refusal is decided per namespace instead (2.5). A fallback pod is never taken for a CRIU capture, since its restore
 placeholder would lack its cachedir. A usable record, or none, changes nothing.
 
+An agent whose bundle is unknown (`""`: only the legacy `<root>/nvsnap` tree staged, or a `current-bundle` that names
+no staged version) decides the same way, with `""` as its bundle. It captures again exactly when `criuGroupRecaptures`
+says so for `""`, and otherwise the configuration falls back. A failure at the limit, a claim abandoned at the limit,
+or a failure recorded under `""` itself therefore falls back there too: every record that is not a claim within its
+time or a capture being verified has exactly one exit, a further capture (bounded by `criuGroupMaxCaptures`) or the
+fallback, under every bundle.
+
 A capture's claim (`state=capturing`) past its capture's time with `criuGroupMaxCaptures` spent falls back as a
-failed capture (`claimAbandonedAtLimit` in `criu_fallback.go`). No agent takes such a claim over, and its capture may
+failed capture at the limit, so under every bundle, an unknown one included (`claimAbandonedAtLimit` in `criu_fallback.go`). No agent takes such a claim over, and its capture may
 have failed where nothing wrote the failure (its pods deleted, its agent restarted); read as `capturing`, it would
 leave the configuration starting cold for good. A stale claim with attempts left is taken over instead.
 
@@ -118,43 +126,55 @@ socket (it reads every socket's protocol through `pidfd_getfd`, on a duplicate i
 the instance is not frozen for a capture these would fail. Not guaranteed: when no socket's protocol can be read, the
 preflight only warns (`socketScan.findings`), and an undetected MPTCP socket still fails the dump after the freeze. Capturing such processes is tracked in #2926.
 
-A block every pod of the configuration would hit (today only an MPTCP socket) is recorded as a failed capture of
+A block every pod of the configuration would hit (an MPTCP socket) is recorded as a failed capture of
 the current bundle (`configurationRefusal` in `internal/agent/capture_preflight.go`, `recordRefusal` in
 `criu_group.go`), with `reason` starting with `preflight:` and `source` naming the refused leader. As nothing was
-frozen, the refusal spends no capture attempt (the claim's count is given back). Blocks that can clear (a pod
-restarted after an agent upgrade, RDMA devices released, a companion opted in) only skip the capture.
+frozen, a namespace's first refusal spends no capture attempt (the claim's count is given back); a namespace refused
+again, under another bundle, spends one (below). Blocks that can clear (a pod
+restarted after an agent upgrade, RDMA devices released, a companion opted in) only skip the capture. So does a
+process whose main thread exited while its other threads run (`the process's main thread exited; CRIU cannot dump
+it`): the check samples a process's state, and a process in exit_group(2) looks the same for a moment, so it never
+becomes a refusal of the namespace.
 
 A refusal is of the namespace it refused, told by the namespace's UID, and of the bundle that refused it: the
-record holds `refused.<namespace UID>=<bundle>/<write token>` for each namespace refused (`refusedIn`, `isRefusal` in
-`criu_fallback.go`). What the preflight found may belong to one deployment only: a companion admitted by an older
+record holds `refused.<namespace UID>=<bundle>/<write token>` for each namespace refused, the bundle being the one it
+was last refused under (`refusedIn`, `refusalRetries`, `isRefusal` in `criu_fallback.go`). An agent whose bundle is
+unknown (`""`) refuses under that bundle, and its refusal settles the namespace for it like any other: the namespace
+is not preflighted again there, and falls back. What the preflight found may belong to one deployment only: a companion admitted by an older
 webhook, before it injected `GODEBUG=multipathtcp=0`, holds MPTCP sockets that the same companion admitted after the
 fix does not. A namespace deleted and recreated under its old name has a new UID, so it is decided afresh.
 
 | Pod or instance of | Falls back (2.2) | Its capture claims the record |
 | --- | --- | --- |
-| the refused namespace (same UID) | yes, under the refusing bundle | no, under the refusing bundle (no retry loop) |
+| the refused namespace (same UID), under the refusing bundle | yes | no (no retry loop) |
+| the refused namespace, under another bundle, attempts left | no | yes; refused again, it spends an attempt |
+| the refused namespace, under another bundle, no attempt left | yes | no |
 | another namespace (a later deployment of the same function version, or the name recreated) | no | yes, whatever attempts are left; the preflight runs again |
-| any namespace, after a new bundle | no, while attempts remain (2.2) | yes, while attempts remain |
 
 So a recorded refusal suppresses later preflights of its namespace (by UID) under its bundle (`groupRecaptures`
-reads the record as not to be captured again there). A block that is not recorded (one that can clear, such as RDMA
+reads the record as not to be captured again there). Under another bundle the namespace is preflighted again while
+attempts remain, and each refusal of a namespace already refused spends one: during a rollout, agents of the old and
+new bundles that alternate re-preflight the namespace at most `criuGroupMaxCaptures` times, and then it falls back
+under every bundle. A block that is not recorded (one that can clear, such as RDMA
 devices still held) suppresses nothing: the namespace's next instance admitted for CRIU is preflighted again. When
 an instance of another namespace is refused too, its namespace is added to the record beside the earlier ones (the
-record is taken over in one compare-and-swap that keeps their `refused.*` entries of the current bundle), and it then
-falls back. Namespaces
-whose new leaders alternate do not displace each other's refusal. Entries of an older bundle are dropped when a
-refusal is next recorded. Records written before refusals were keyed by namespace UID (`state=failed`, reason
+record is taken over in one compare-and-swap that keeps every earlier `refused.*` entry, of whatever bundle: the
+refusals of both namespaces are merged), and it then falls back. Namespaces whose new leaders alternate, or agents
+of two bundles writing the record, do not displace each other's refusal. Records written before refusals were keyed by namespace UID (`state=failed`, reason
 `preflight: ...`, no `refused.*` entry) refuse no namespace: each is preflighted again once. A failure of a capture
 that froze the instance (any other `reason`) is unchanged: every namespace falls back under its bundle.
 
 Nothing is settled on an error. When the namespace's UID cannot be read for the configuration's record, or the
-refusal or one of its aliases cannot be written, the capture is left to be tried again (`captureGroup` returns retry) rather than its leader decided: an
-unwritten refusal would leave the configuration admitted for CRIU and not falling back. An alias that already exists
-and cannot be read counts as unwritten: it may still lead a member's configuration to an older record. The retry
-finds a refusal already written and writes only what is missing. That includes a refusal whose write reply and
+refusal cannot be written, the capture is left to be tried again (`captureGroup` returns retry) rather than its leader
+decided: an unwritten refusal would leave the configuration admitted for CRIU and not falling back. Once the refusal
+itself is written, it settles the leader and its instance is released, even when one of its aliases cannot be
+written (`errRefusalAliasUnwritten`): the alias error is logged, and held for it the instance could stay out of
+service for good. An alias that already exists and cannot be read counts as unwritten: until a later leader of the
+namespace writes it (`captureGroup`'s settled branch writes the refusal's aliases), it may lead a member's
+configuration to an older record or a cold start. A retry finds a refusal already written and writes only what is
+missing. That includes a refusal whose write reply and
 readback were both lost. The retry finds the record refusing the namespace, with this agent's token on it, and
-observes it then (its `NvsnapCaptureRefused` event and refused-capture summary, once). The leader is not settled
-while the refusal's aliases are unwritten. In the webhook, a namespace whose UID cannot be read is not taken
+observes it then (its `NvsnapCaptureRefused` event and refused-capture summary, once). In the webhook, a namespace whose UID cannot be read is not taken
 for another: it falls back on the record (the cachedir always serves).
 
 The refusal is of the namespace the preflight ran in: its UID is read before the preflight, and the refusal is written
@@ -213,7 +233,10 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
   wrong mark from an agent restarted between a pod's Ready and two crashes ("not seen Ready" is the agent's memory).
   The record then also keeps that pod's evidence as `fallbackEvidence` (same shape and bounds as `gpushareEvidence`),
   beside the mark's.
-- The mark is per bundle version: a new agent version gives the library one more try.
+- The mark is per bundle version: a new agent version gives the library one more try. An agent whose bundle is unknown
+  (`""`, 2.2) marks under that bundle like any other, so the configuration falls back there. A clear records the
+  unknown bundle as `(unknown)` (`clearedMark`), never as `""`: an absent `gpushareCleared` key is no bundle's, so a
+  record never cleared is not taken for one cleared under the unknown bundle.
 - `criuGroupRecaptures` treats `gpushare-failed` like `failed`: no CRIU capture under the same bundle.
 
 No tenant text leaves the agent (`tenant_text.go`). A workload's log, its termination message, the output its probes

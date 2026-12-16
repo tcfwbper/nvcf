@@ -155,7 +155,14 @@ func enterProcNetns(procBase string, pid int, fn func() error) error {
 
 // enterProcNetnsWith is enterProcNetns with setns given (tests).
 func enterProcNetnsWith(setns func(fd int, nstype int) error, procBase string, pid int, fn func() error) error {
-	target, err := os.Open(filepath.Join(procBase, strconv.Itoa(pid), "ns", "net"))
+	return enterProcNsWith(setns, procBase, pid, "net", unix.CLONE_NEWNET, fn)
+}
+
+// enterProcNsWith runs fn on a locked OS thread moved into pid's namespace
+// ns (nstype) and back; a thread that cannot be moved back stays locked
+// and is retired with its goroutine.
+func enterProcNsWith(setns func(fd int, nstype int) error, procBase string, pid int, ns string, nstype int, fn func() error) error {
+	target, err := os.Open(filepath.Join(procBase, strconv.Itoa(pid), "ns", ns))
 	if err != nil {
 		return err
 	}
@@ -163,21 +170,21 @@ func enterProcNetnsWith(setns func(fd int, nstype int) error, procBase string, p
 	errc := make(chan error, 1)
 	go func() {
 		goruntime.LockOSThread()
-		own, err := os.Open("/proc/thread-self/ns/net")
+		own, err := os.Open("/proc/thread-self/ns/" + ns)
 		if err != nil {
 			goruntime.UnlockOSThread()
 			errc <- err
 			return
 		}
 		defer func() { _ = own.Close() }()
-		if err := setns(int(target.Fd()), unix.CLONE_NEWNET); err != nil {
+		if err := setns(int(target.Fd()), nstype); err != nil {
 			goruntime.UnlockOSThread()
-			errc <- fmt.Errorf("enter the network namespace of pid %d: %w", pid, err)
+			errc <- fmt.Errorf("enter the %s namespace of pid %d: %w", ns, pid, err)
 			return
 		}
 		ferr := fn()
-		if err := setns(int(own.Fd()), unix.CLONE_NEWNET); err != nil {
-			errc <- fmt.Errorf("leave the network namespace of pid %d: %w", pid, err) // thread stays locked: retired
+		if err := setns(int(own.Fd()), nstype); err != nil {
+			errc <- fmt.Errorf("leave the %s namespace of pid %d: %w", ns, pid, err) // thread stays locked: retired
 			return
 		}
 		goruntime.UnlockOSThread()

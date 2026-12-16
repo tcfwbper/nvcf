@@ -93,6 +93,15 @@ func (h *Handler) Decide(ctx context.Context, body []byte) (*admissionv1.Admissi
 		},
 	}
 
+	// A dry run (server-side apply preview, a policy engine's check) is
+	// never persisted, and admission has side effects: a restore session
+	// and a claimed slot, a prepared overlay. It is admitted unchanged,
+	// so nothing outlives it (the configuration's sideEffects is
+	// NoneOnDryRun).
+	if review.Request.DryRun != nil && *review.Request.DryRun {
+		return out, nil
+	}
+
 	pod, err := decodePod(review.Request.Object.Raw)
 	if err != nil {
 		h.logger().WithError(err).Warn("decode pod from AdmissionRequest; admitting unchanged")

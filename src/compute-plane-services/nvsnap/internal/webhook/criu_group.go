@@ -71,11 +71,6 @@ type CRIUGroup struct {
 	// configuration as its pod was admitted (ProcessConfig). Empty for
 	// none recorded: a capture from before it was.
 	ProcessConfigs []string
-	// UnusedVolumes are the emptyDir volumes no restored process of any
-	// member uses, whose setup every placeholder skips
-	// (GroupUnusedVolumes); empty for none, or a capture that did not
-	// decide it.
-	UnusedVolumes []string
 	// VerifyNamespace, when set, is the only namespace that may restore
 	// from the capture: the instance stopped for it, whose restore
 	// verifies it. Empty once a restore has succeeded.
@@ -267,9 +262,6 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	if ordinal < len(g.ColdEntrypoints) && g.ColdEntrypoints[ordinal] != "" {
 		man.SourcePodMeta[ColdEntrypointMeta] = g.ColdEntrypoints[ordinal]
 	}
-	if len(g.UnusedVolumes) > 0 {
-		man.SourcePodMeta[unusedVolumesMeta] = strings.Join(g.UnusedVolumes, ",")
-	}
 	id := g.Checkpoints[ordinal]
 	// A capture of one pod with no companions restores alone: nothing it
 	// waits on is a placeholder, so it runs its init containers like a
@@ -289,6 +281,9 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	if companion {
 		cp = append(cp, PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIUGroupCompanionAnnotation), Value: "true"})
 		log.WithFields(logrus.Fields{"checkpoint": id, "slot": ordinal, "size": size}).Info("CRIU group restore: pod admitted as its instance's companion placeholder")
+		// A companion's download (a frontend's model) seeds from the node's
+		// copy as a rank's does.
+		cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)
 		return mergePatchPlan(withPIDReserve(pod, cp))
 	}
 	// The restored processes keep the mounts they were dumped with, so the
@@ -301,8 +296,8 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		admit(metrics.AdmitCold, "model-unavailable")
 		return nil
 	}
-	cp = append(cp, newMetaPatcher(pod).annotation(CacheURIAnnotation, uri)...)
-	cp = append(cp, m.processConfigPatches(pod)...)
+	// Mutate puts the parts of the cold admission a placeholder keeps
+	// ahead of these (admission_plan.go), its admission identity among them.
 	cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)
 	log.WithFields(logrus.Fields{"checkpoint": id, "ordinal": ordinal, "size": size}).Info("CRIU group restore: pod admitted as its rank's restore placeholder")
 	admit(metrics.AdmitRestore, "")

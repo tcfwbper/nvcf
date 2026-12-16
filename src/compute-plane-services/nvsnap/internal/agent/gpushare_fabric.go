@@ -277,18 +277,20 @@ func gpushareGroupInfo(req CheckpointRequest) *GPUShareGroupInfo {
 // restoreV2Group is a restore's part in a group restore.
 type restoreV2Group struct {
 	Session, InetAddrMap string
-	Namespace, Pod       string
-	// SpanMS is the restore span every GPU rank of the group budgets its
-	// clocks with (groupSpanBudget); 0 outside a group restore.
-	SpanMS int64
-	// SpanLearned is whether SpanMS is the cluster's learned span, another
-	// checkpoint's, which the rank's estimate bounds (groupSpanBudget).
-	SpanLearned bool
+	// ServiceAddresses get no NAT rule (RestoreRequest.ServiceAddresses).
+	ServiceAddresses []string
+	Namespace, Pod   string
+	// ClockBudget is the clock budget every GPU rank of the group takes as
+	// given (groupClockBudget); 0 for a companion and outside a group
+	// restore.
+	ClockBudget time.Duration
 }
 
 // restoreSession is one pod's directory in a group restore.
 type restoreSession struct {
-	dir *fabricSessionDir
+	// session is the group restore's fabric session.
+	session string
+	dir     *fabricSessionDir
 	// containerDir is where the gpushare tool sees it ("" without gpushare).
 	containerDir string
 	close        func()
@@ -312,7 +314,7 @@ func (a *Agent) openRestoreSession(g restoreV2Group, work *confinedDir, gpushare
 		return nil, err
 	}
 	var once sync.Once
-	return &restoreSession{dir: dir, containerDir: cdir, close: func() { once.Do(closeFn) }}, nil
+	return &restoreSession{session: g.Session, dir: dir, containerDir: cdir, close: func() { once.Do(closeFn) }}, nil
 }
 
 // fabricUnlockWait bounds the hold: TCP gives up on a connection held
@@ -320,25 +322,62 @@ func (a *Agent) openRestoreSession(g restoreV2Group, work *confinedDir, gpushare
 const fabricUnlockWait = 10 * time.Minute
 
 // awaitUnlock reports this pod restored and waits for the driver's
-// verdict, "unlock" or "abort".
-func (s *restoreSession) awaitUnlock(ctx context.Context, log *logrus.Entry) (string, error) {
+// verdict, "unlock" or "abort". watch, when set, is asked at every poll
+// whether the restored tree is still there (restoredTreeExited): a tree
+// that exits during the hold fails the restore then, which ends the
+// group's wait (the driver aborts the other pods), rather than at the
+// unlock. A verdict already written wins over the exit, which
+// openRestoredOnUnlock then reports beside it.
+func (s *restoreSession) awaitUnlock(ctx context.Context, watch func() error, log *logrus.Entry) (string, error) {
 	if err := s.dir.write("restored", []byte("1\n")); err != nil {
 		return "", fmt.Errorf("group restore: report restored: %w", err)
 	}
 	log.Info("group restore: CRIU restore done, holding the network lock until every pod is restored")
-	return waitFabricVerdictFile(ctx, s.dir, "u", fabricUnlockWait)
+	t0 := time.Now()
+	v, err := waitFabricVerdictFile(ctx, s.dir, "u", fabricUnlockWait, watch)
+	log.WithFields(logrus.Fields{"verdict": v, "held": time.Since(t0).Round(time.Millisecond).String()}).
+		Info("group restore: the network lock's hold for the other pods ended")
+	return v, err
 }
 
-// waitFabricVerdictFile polls name in the session for "unlock" or "abort".
-func waitFabricVerdictFile(ctx context.Context, s *fabricSessionDir, name string, limit time.Duration) (string, error) {
+// awaitOpenRestored is a group rank's wait for the instance: it reports the
+// pod restored, waits for the driver's verdict while watching the restored
+// tree (watch, restoredTreeWatch), and lets the held GPU launches through
+// (open) only on "unlock" with the tree still there
+// (openRestoredOnUnlock).
+func (s *restoreSession) awaitOpenRestored(ctx context.Context, watch, open func() error, log *logrus.Entry) error {
+	verdict, err := s.awaitUnlock(ctx, watch, log)
+	return openRestoredOnUnlock(s.session, verdict, err, watch, open)
+}
+
+// waitFabricVerdictFile polls name in the session for "unlock" or "abort",
+// and fails as soon as watch (when set) does, unless a verdict is there by
+// then.
+func waitFabricVerdictFile(ctx context.Context, s *fabricSessionDir, name string, limit time.Duration, watch func() error) (string, error) {
 	t0 := time.Now()
+	read := func() (string, bool, error) {
+		b, err := s.read(name, fabricSmallLimit)
+		if err != nil {
+			return "", false, nil
+		}
+		v := strings.TrimSpace(string(b))
+		if v == fabricVerdictUnlock || v == fabricVerdictAbort {
+			return v, true, nil
+		}
+		return "", true, fmt.Errorf("group restore: unexpected verdict %q", v)
+	}
 	for {
-		if b, err := s.read(name, fabricSmallLimit); err == nil {
-			v := strings.TrimSpace(string(b))
-			if v == fabricVerdictUnlock || v == fabricVerdictAbort {
-				return v, nil
+		if v, ok, err := read(); ok {
+			return v, err
+		}
+		if watch != nil {
+			if werr := watch(); werr != nil {
+				if v, ok, err := read(); ok {
+					return v, err
+				}
+				return "", report.New(codeExitDuringHold, report.Msg("the restored tree exited after resume during the hold for the other pods, after"),
+					report.Dur(time.Since(t0).Round(time.Second))).Wrap(werr)
 			}
-			return "", fmt.Errorf("group restore: unexpected verdict %q", v)
 		}
 		if time.Since(t0) > limit {
 			return "", report.New(codeGroupAborted, report.Msg("group restore: no unlock after"), report.Dur(limit), report.Msg("; the other pods did not finish restoring"))
@@ -1107,6 +1146,10 @@ type GroupCheckpointRequest struct {
 	// the network lock then holds the source pods' connections until the
 	// pods are deleted.
 	LeaveRunning bool `json:"leaveRunning"`
+	// minMembers is the fewest members the group takes; 0 is 2. Namespace
+	// capture sets 1: a namespace of one pod runs the same vote, with one
+	// voter. Not part of the HTTP request.
+	minMembers int
 }
 
 // GroupMemberResult is one member's outcome.
@@ -1129,8 +1172,12 @@ type GroupCheckpointResult struct {
 // checkpoint its pod in the session and answers the votes and the
 // exchange until all of them return.
 func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest, log *logrus.Entry) (*GroupCheckpointResult, error) {
-	if len(req.Members) < 2 {
-		return nil, errors.New("a group checkpoint needs at least two members")
+	minMembers := req.minMembers
+	if minMembers == 0 {
+		minMembers = 2
+	}
+	if len(req.Members) < minMembers {
+		return nil, fmt.Errorf("a group checkpoint needs at least %d members", minMembers)
 	}
 	if a.kubeClient == nil {
 		return nil, errors.New("a group checkpoint needs the kube client to find each member's node")

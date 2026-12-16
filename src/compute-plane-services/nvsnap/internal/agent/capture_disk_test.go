@@ -20,6 +20,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
@@ -300,7 +301,7 @@ func TestReaperRetiresEarlyWhileTheDiskIsLow(t *testing.T) {
 	}
 }
 
-// Records left "verifying" after their namespaces went, marked abandoned,
+// Records left "verifying" after their namespaces went, now abandoned,
 // kept 2.5 TB of checkpoints per node for 11 days. An abandoned record
 // names nothing; one still being verified, or still capturing, does.
 func TestRetirableCheckpointsByRecordState(t *testing.T) {
@@ -310,7 +311,7 @@ func TestRetirableCheckpointsByRecordState(t *testing.T) {
 		writeCheckpoint(t, dir, id, now.Add(-5*time.Hour), true)
 	}
 	kc := fake.NewSimpleClientset(
-		diskTestRecord("a", map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "gone", groupAbandonedKey: now.Format(time.RFC3339), "size": "1", "checkpoint.0": "abandoned"}),
+		diskTestRecord("a", map[string]string{"state": criuGroupStateAbandoned, "sourceNamespace": "gone", groupAbandonedKey: now.Format(time.RFC3339), "size": "1", "checkpoint.0": "abandoned"}),
 		diskTestRecord("v", map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "live", "size": "1", "checkpoint.0": "verifying"}),
 		diskTestRecord("c", map[string]string{"state": criuGroupStateCapturing, "size": "1", "checkpoint.0": "capturing"}),
 	)
@@ -646,5 +647,18 @@ func TestDumpBytesFailsOnAnUnsizableDeletedFile(t *testing.T) {
 	}
 	if _, err := diskAgent(t, 20).dumpBytes(proc, 7, []int{7}, 2*tib); err == nil {
 		t.Fatal("an unsizable deleted file: want an error")
+	}
+}
+
+// The reaper's sweep retires attempt records with no live lease
+// (restore_claim.go retireAttemptRecords).
+func TestReaperRetiresAttemptRecordsWithoutALiveLease(t *testing.T) {
+	kc := fake.NewSimpleClientset(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: attemptRecordName("k1"), Namespace: "nvsnap-system",
+		Labels: map[string]string{attemptRecordLabel: "true"}}, Data: map[string]string{"attempt.x": "y"}})
+	a := &Agent{kubeClient: kc, log: logrus.New(), config: Config{NodeName: "n1", CheckpointDir: t.TempDir()}}
+	a.criuRestore = &criuAutoRestorer{a: a}
+	a.reapCheckpoints(context.Background(), nil, time.Now())
+	if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(context.Background(), attemptRecordName("k1"), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the reaper kept an attempt record with no lease: %v", err)
 	}
 }

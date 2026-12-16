@@ -18,13 +18,15 @@ import (
 // configuration falls back to the cachedir. nil when no process of the
 // container runs on the GPU under the library.
 func gpushareOutsideSession(procBase string, initHostPID int) error {
-	cg, err := processCgroup(procBase, initHostPID)
+	// Fail closed: a container whose processes cannot be listed may hold
+	// one outside the session.
+	cg, err := containerCgroupOf(procBase, initHostPID)
 	if err != nil {
-		return nil // nothing to tell; the dump goes on as before
+		return fmt.Errorf("gpushare: cannot tell the container's processes: %w", err)
 	}
 	pids, err := cgroupPIDs(filepath.Join(cgroupRoot(), cg))
 	if err != nil {
-		return nil
+		return fmt.Errorf("gpushare: cannot list the container's processes: %w", err)
 	}
 	if outside := shimGPUProcesses(procBase, pids); len(outside) > 0 {
 		return fmt.Errorf("gpushare: process(es) %s run on the GPU under %s outside the container's session; "+

@@ -4,6 +4,9 @@
 package agent
 
 import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gorilla/mux"
 )
 
 func writeSized(t *testing.T, path string, size int64) {
@@ -63,14 +68,14 @@ func TestRestoreClockArgs(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, restoreClockFile), []byte("4000\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if args, _ := restoreClockArgs(dir, false, true, 0, false); args != nil {
+	if args, _ := restoreClockArgs(dir, false, true, restoreSpanBudget(dir)); args != nil {
 		t.Errorf("without --timens-budget: %v", args)
 	}
-	args, b := restoreClockArgs(dir, true, false, 0, false)
+	args, b := restoreClockArgs(dir, true, false, restoreSpanBudget(dir))
 	if b != 5*time.Second+restoreClockSlack || strings.Join(args, " ") != "--timens-budget "+strconv.FormatInt(b.Milliseconds(), 10) {
 		t.Errorf("CRIU only: %v %s", args, b)
 	}
-	args, b = restoreClockArgs(dir, true, true, 0, false)
+	args, b = restoreClockArgs(dir, true, true, restoreSpanBudget(dir))
 	want := "--timens-budget " + strconv.FormatInt(b.Milliseconds(), 10) + " --leave-stopped --timens-no-wait"
 	if b != 88*time.Second+restoreClockSlack || strings.Join(args, " ") != want {
 		t.Errorf("through the GPU reload: %v %s, want %q", args, b, want)
@@ -240,67 +245,161 @@ func TestRestoredTasksToResume_NestedNamespace(t *testing.T) {
 	}
 }
 
-// A group restore gives every GPU rank one budget, so the ranks resume
-// together: a rank whose node has no restore of its checkpoint yet would
-// otherwise wait out the estimate while the others resume on their own
-// last span, and hold them, their network locked, for the difference
-// (61 s on a 4-node Kimi-K3 instance, whose leader exited before the
-// unlock).
-func TestGroupRestoreSpanBudget(t *testing.T) {
+// A rank's own budget: its node's last restore of its checkpoint; else
+// the learned span, never past the checkpoint's estimate; else the
+// estimate; never past the bound.
+func TestRankClockInputBudget(t *testing.T) {
 	dir := t.TempDir()
 	writeSized(t, filepath.Join(dir, "pages-1.img"), 3<<30)
 	writeSized(t, filepath.Join(dir, "gpushare", "chunks", "a"), 32<<30)
 	estimate := time.Second + restoreClockSlack + 2*time.Second + restoreGPUSlack
+	in := restoreClockInputOf(dir)
+	if in.SpanKnown || in.EstimateMS != estimate.Milliseconds() {
+		t.Fatalf("no restore yet: %+v, want the estimate %s", in, estimate)
+	}
+	if got := in.budget(noLearnedSpan); got != estimate {
+		t.Errorf("no span: %s, want the estimate %s", got, estimate)
+	}
+	// A learned span, another checkpoint's, only shortens the wait.
+	if got := in.budget(100_000); got != estimate {
+		t.Errorf("learned span past the estimate: %s, want the estimate %s", got, estimate)
+	}
+	if got, want := in.budget(10_000), 11*time.Second+restoreClockSlack; got != want {
+		t.Errorf("learned span under the estimate: %s, want %s", got, want)
+	}
 	if err := recordRestoreSpan(dir, 40*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := groupSpanBudget(dir, 0, false), 44*time.Second+restoreClockSlack; got != want {
-		t.Errorf("not a group: %s, want this node's record %s", got, want)
+	in = restoreClockInputOf(dir)
+	if !in.SpanKnown || in.SpanMS != 40_000 {
+		t.Fatalf("after a restore: %+v", in)
 	}
-	if got, want := groupSpanBudget(dir, 100_000, false), 110*time.Second+restoreClockSlack; got != want {
-		t.Errorf("group span: %s, want %s", got, want)
+	if got, want := in.budget(10_000), 44*time.Second+restoreClockSlack; got != want {
+		t.Errorf("own span: %s, want %s (a learned span does not replace it)", got, want)
 	}
-	if got := groupSpanBudget(dir, groupSpanUnknown, false); got != estimate {
-		t.Errorf("a rank without a record: %s, want every rank on the estimate %s", got, estimate)
+	if got := (rankClockInput{SpanMS: int64(10 * time.Hour / time.Millisecond), SpanKnown: true, EstimateMS: 1}).budget(noLearnedSpan); got != restoreClockMax {
+		t.Errorf("span past the bound: %s", got)
 	}
-	if got := groupSpanBudget(dir, int64(10*time.Hour/time.Millisecond), false); got != restoreClockMax {
-		t.Errorf("group span past the bound: %s", got)
-	}
-	_, b := restoreClockArgs(dir, true, true, 100_000, false)
-	if b != 110*time.Second+restoreClockSlack {
-		t.Errorf("restoreClockArgs ignores the group span: %s", b)
-	}
-	if _, b := restoreClockArgs(dir, true, false, 100_000, false); b == 110*time.Second+restoreClockSlack {
-		t.Errorf("CRIU-only budget took the group's GPU span")
-	}
-	// A learned span, another checkpoint's, only shortens the wait: never
-	// past this checkpoint's estimate.
-	if got := groupSpanBudget(dir, 100_000, true); got != estimate {
-		t.Errorf("learned span past the estimate: %s, want the estimate %s", got, estimate)
-	}
-	if got, want := groupSpanBudget(dir, 10_000, true), 11*time.Second+restoreClockSlack; got != want {
-		t.Errorf("learned span under the estimate: %s, want %s", got, want)
-	}
-	if _, b := restoreClockArgs(dir, true, true, 100_000, true); b != estimate {
-		t.Errorf("restoreClockArgs does not bound a learned span: %s", b)
+	if got := (rankClockInput{EstimateMS: int64(10 * time.Hour / time.Millisecond)}).budget(noLearnedSpan); got != restoreClockMax {
+		t.Errorf("estimate past the bound: %s", got)
 	}
 }
 
-// The group span is the slowest rank's last restore, or unknown when a
-// rank has none on its node.
-func TestGroupRestoreSpan(t *testing.T) {
+// glmDisaggRanks are the GPU ranks of an SGLang GLM disaggregated
+// instance restored on nodes new to their checkpoints: a decode (CRIU 44
+// GB, GPU 629 GB, estimate 115 s) and the prefill (CRIU 755 GB, GPU 479 GB,
+// estimate 327 s).
+func glmDisaggRanks(t *testing.T) (decode, prefill string) {
+	decode, prefill = t.TempDir(), t.TempDir()
+	writeSized(t, filepath.Join(decode, "pages-1.img"), 44e9)
+	writeSized(t, filepath.Join(decode, "gpushare", "chunks", "a"), 629e9)
+	writeSized(t, filepath.Join(prefill, "pages-1.img"), 755e9)
+	writeSized(t, filepath.Join(prefill, "gpushare", "chunks", "a"), 479e9)
+	return decode, prefill
+}
+
+// Every GPU rank of a group restore takes one budget, the largest of the
+// ranks' own. With the learned span 154292 ms bounded by each rank's own
+// estimate, the decodes of an SGLang GLM disaggregated instance got 1m55s
+// and its prefill 2m55s: the decodes resumed a minute before the prefill,
+// held with their network locked past the engines' 60 s etcd lease, and
+// exited before the unlock. With no learned span, each rank's own estimate
+// split them the same way.
+func TestGroupClockBudget_OneBudgetForRanksOfDifferentSizes(t *testing.T) {
+	decode, prefill := glmDisaggRanks(t)
+	dec, pre := restoreClockInputOf(decode), restoreClockInputOf(prefill)
+	if got := dec.budget(noLearnedSpan).Round(time.Second); got != 115*time.Second {
+		t.Fatalf("decode estimate %s, want the logged 1m55s", got)
+	}
+	if got := pre.budget(noLearnedSpan).Round(time.Second); got != 327*time.Second {
+		t.Fatalf("prefill estimate %s, want the logged 5m27s", got)
+	}
+	ranks := []rankClockInput{dec, dec, dec, dec, pre}
 	for _, c := range []struct {
-		spans []int64
-		known []bool
-		want  int64
+		name    string
+		learned int64
+		want    time.Duration
 	}{
-		{[]int64{40_000, 41_500, 40_900}, []bool{true, true, true}, 41_500},
-		{[]int64{40_000, 0, 40_900}, []bool{true, false, true}, groupSpanUnknown},
-		{[]int64{40_000}, []bool{true}, 40_000},
-		{nil, nil, groupSpanUnknown},
+		// The learned span's budget, 2m55s, under the prefill's estimate.
+		{"learned span", 154292, spanBudget(154292)},
+		// The prefill's estimate.
+		{"no learned span", noLearnedSpan, pre.budget(noLearnedSpan)},
 	} {
-		if got := groupRestoreSpan(c.spans, c.known); got != c.want {
-			t.Errorf("%v %v: %d, want %d", c.spans, c.known, got, c.want)
+		got, err := groupClockBudget(ranks, c.learned)
+		if err != nil || got != c.want {
+			t.Errorf("%s: group budget %s, want %s", c.name, got, c.want)
 		}
+		for k, in := range ranks {
+			if own := in.budget(c.learned); own > got {
+				t.Errorf("%s: rank %d's own budget %s is past the group's %s", c.name, k, own, got)
+			}
+		}
+	}
+	// A rank with its own span longer than the learned one, or the
+	// estimates, sets the budget; the bound caps it.
+	known := rankClockInput{SpanMS: 400_000, SpanKnown: true, EstimateMS: 60_000}
+	if got, _ := groupClockBudget([]rankClockInput{dec, known, pre}, 154292); got != spanBudget(400_000) {
+		t.Errorf("a rank's own long span: %s, want %s", got, spanBudget(400_000))
+	}
+	if got, _ := groupClockBudget([]rankClockInput{{SpanMS: int64(time.Hour / time.Millisecond), SpanKnown: true, EstimateMS: 1}}, noLearnedSpan); got != restoreClockMax {
+		t.Errorf("past the bound: %s", got)
+	}
+	if got, err := groupClockBudget(nil, noLearnedSpan); got != 0 || err != nil {
+		t.Errorf("no rank: %s", got)
+	}
+}
+
+// A GPU rank of a group restore takes the driver's budget as given,
+// whatever its own node knows, and refuses to restore without one; a
+// restore on its own takes its node's.
+func TestRankClockBudget(t *testing.T) {
+	a := &Agent{}
+	decode, prefill := glmDisaggRanks(t)
+	log := quietFabricLog()
+	for _, dir := range []string{decode, prefill} {
+		got, err := a.rankClockBudget(t.Context(), dir, &CheckpointMetadata{}, restoreV2Group{Session: "s", ClockBudget: 174721 * time.Millisecond}, true, log)
+		if err != nil || got != 174721*time.Millisecond {
+			t.Errorf("%s: %s %v, want the group's 2m54.721s", dir, got, err)
+		}
+		if _, err := a.rankClockBudget(t.Context(), dir, &CheckpointMetadata{}, restoreV2Group{Session: "s"}, true, log); !errors.Is(err, errNoGroupClockBudget) {
+			t.Errorf("%s: a group rank without the group's budget: %v, want refused", dir, err)
+		}
+		got, err = a.rankClockBudget(t.Context(), dir, &CheckpointMetadata{}, restoreV2Group{}, true, log)
+		if err != nil || got != restoreSpanBudget(dir) {
+			t.Errorf("%s: on its own: %s %v, want its own %s", dir, got, err, restoreSpanBudget(dir))
+		}
+	}
+	if got, _ := a.rankClockBudget(t.Context(), decode, nil, restoreV2Group{Session: "s", ClockBudget: time.Hour}, true, log); got != restoreClockMax {
+		t.Errorf("a group budget past the bound: %s", got)
+	}
+}
+
+// The node's answer to the driver: its span and estimate of a checkpoint
+// it holds; not found for one it does not (a bad id:
+// TestRestoreClockInputHandler_BadID); and the driver refuses an answer it
+// cannot budget with.
+func TestRestoreClockInputEndpoint(t *testing.T) {
+	root := t.TempDir()
+	a := &Agent{config: Config{CheckpointDir: root}}
+	writeSized(t, filepath.Join(root, "c0", "pages-1.img"), 3<<30)
+	if err := recordRestoreSpan(filepath.Join(root, "c0"), 40*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	r := mux.NewRouter()
+	r.HandleFunc("/v1/checkpoints/{id}/restore-clock", a.restoreClockInputHandler).Methods("GET")
+	r.HandleFunc("/bad/v1/checkpoints/{id}/restore-clock", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"spanMs":0,"spanKnown":false,"estimateMs":0}`))
+	})
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+	in, err := fetchRestoreClockInput(t.Context(), srv.Client(), srv.URL, "c0")
+	if err != nil || in != restoreClockInputOf(filepath.Join(root, "c0")) || !in.SpanKnown || in.SpanMS != 40_000 {
+		t.Errorf("c0: %+v %v", in, err)
+	}
+	if _, err := fetchRestoreClockInput(t.Context(), srv.Client(), srv.URL, "missing"); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Errorf("missing checkpoint: %v", err)
+	}
+	if _, err := fetchRestoreClockInput(t.Context(), srv.Client(), srv.URL+"/bad", "c0"); err == nil {
+		t.Errorf("an input without an estimate accepted")
 	}
 }

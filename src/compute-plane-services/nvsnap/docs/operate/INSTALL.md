@@ -41,7 +41,7 @@ is described in [ARCHITECTURE.md](../ARCHITECTURE.md#1-what-nvsnap-is-and-what-a
 | GPU nodes labelled `nvidia.com/gpu.present=true` (GPU Operator), `cloud.google.com/gke-gpu=true` (GKE) or `feature.node.kubernetes.io/pci-10de.present=true` (Node Feature Discovery) | The agent DaemonSet's node affinity (`agent.nodeAffinity`) |
 | An NVIDIA driver with the CUDA checkpoint driver API (`cuCheckpointProcess*`); for `criu`, major 610 or later and the same major on every GPU node, else every GPU pod gets the cachedir fallback (`agent.criuMinDriverMajor`; `clusterDriver.Gate`, `internal/agent/driver_gate.go`) | CRIU capture checkpoints GPU state through it |
 | containerd (default) or CRI-O | The agent talks to the runtime's socket (`agent.hostPaths.containerdSock`) and reads its storage directory (`agent.hostPaths.containerdStorage`); `agent.runtime` is informational. On CRI-O set those two ([deploy/helm/examples/values-crio.yaml](../../deploy/helm/examples/values-crio.yaml)); nvsnap's data goes under `agent.dataRoot` ([Node data paths](#node-data-paths)) |
-| cgroup v2 | Process discovery and freezing |
+| cgroup v2 | Process discovery and freezing. The agent reads other containers' cgroups as the host's cgroup namespace sees them (it runs privileged with `hostPID`), also when its own container has a private cgroup namespace |
 | Credentials for the image registry (`nvsnap.imageRegistry`) | Every nvsnap image is pulled from it |
 
 The chart installs cert-manager and the NVIDIA GPU Operator as subcharts by

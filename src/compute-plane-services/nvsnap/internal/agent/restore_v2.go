@@ -224,6 +224,9 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 	// refused before CRIU runs, as a restore that did not run here. The
 	// tool's pid is the restored tree's, known after its GPU resume.
 	toolPID := 0
+	// toolStart is toolPID's start time, once the resume set it: the
+	// restored root's, to tell it from a later process at the open.
+	var toolStart uint64
 	resumeNIXL, nerr := a.nixlResumeFor(ctx, gs, tools.gpuToolText(), metadata.SourcePodIP, group, &toolPID, log)
 	if nerr != nil {
 		return nil, nerr
@@ -264,18 +267,15 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 	// span is then a sample of the cluster's learned spans
 	// (restore_span_learned.go), which are for exactly such restores.
 	firstOnNode := !hasRestoreSpan(checkpointDir)
-	spanMS, spanLearned := group.SpanMS, group.SpanLearned
-	if clockThroughGPU && spanMS == 0 && firstOnNode {
-		// A restore of its own, the first of this checkpoint on this node:
-		// the cluster's learned span, bounded by the estimate.
-		if gpu, members, size := checkpointShape(metadata); gpu != "" {
-			if ms, ok := a.learnedRestoreSpan(ctx, gpu, members, size); ok {
-				spanMS, spanLearned = ms, true
-				log.WithField("learnedSpanMs", ms).Info("criu-v2: no restore of this checkpoint on this node yet; budgeting the clocks with the cluster's learned span")
-			}
+	var gpuBudget time.Duration
+	if clockThroughGPU {
+		b, berr := a.rankClockBudget(ctx, checkpointDir, metadata, group, firstOnNode, log)
+		if berr != nil {
+			return nil, berr
 		}
+		gpuBudget = b
 	}
-	if clockArgs, budget := restoreClockArgs(checkpointDir, criuSupportsTimensBudget(a.agentCRIUHelp()), clockThroughGPU, spanMS, spanLearned); clockArgs != nil {
+	if clockArgs, budget := restoreClockArgs(checkpointDir, criuSupportsTimensBudget(a.agentCRIUHelp()), clockThroughGPU, gpuBudget); clockArgs != nil {
 		args = append(args, clockArgs...)
 		msg := "criu-v2: the restored clocks continue from the dump once the restore has taken its budget"
 		if clockThroughGPU {
@@ -331,16 +331,6 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 			log.WithField("criuRestore", spent.Round(time.Millisecond).String()).Info("criu-v2: recorded the restore's length for the next one's clock budget")
 		}
 	}
-	if group.InetAddrMap != "" {
-		// Before the unlock: a connection to a peer outside the group goes
-		// to an address of the captured instance (criu_companion.go).
-		// The pod's own captured address stays a peer when the pod kept
-		// it (restore_address.go).
-		resetDeadPeers(hostPID, keepAddresses(metadata.SourcePodIP, group.InetAddrMap), log)
-		if err := natInstanceAddresses(hostPID, group.InetAddrMap, log); err != nil {
-			return nil, fmt.Errorf("criu-v2: lead the instance's captured addresses to its restored pods: %w", err)
-		}
-	}
 
 	fabricDir := ""
 	if sess != nil {
@@ -353,14 +343,29 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 	// clockWait is how long the GPU resume waited for the dumped clock:
 	// not part of the restore's work, so not of the next one's budget.
 	var clockWait time.Duration
-	if clockThroughGPU {
-		var err error
-		if clockAt, err = dumpedMonotonic(ctx, checkpointDir); err != nil {
-			return nil, fmt.Errorf("criu-v2: read the dumped clock the restored tasks resume at: %w", err)
+	// prepare runs first in the tail: from CRIU's success on, every
+	// failure goes through it (restoreTail.run).
+	prepare := func() error {
+		if group.InetAddrMap != "" {
+			// Before the unlock: a connection to a peer outside the group
+			// goes to an address of the captured instance
+			// (criu_companion.go). The pod's own captured address stays a
+			// peer when the pod kept it (restore_address.go).
+			resetDeadPeers(hostPID, keepAddresses(metadata.SourcePodIP, group.InetAddrMap), log)
+			if err := natInstanceAddresses(hostPID, group.InetAddrMap, group.ServiceAddresses, log); err != nil {
+				return fmt.Errorf("criu-v2: lead the instance's captured addresses to its restored pods: %w", err)
+			}
 		}
+		if clockThroughGPU {
+			var err error
+			if clockAt, err = dumpedMonotonic(ctx, checkpointDir); err != nil {
+				return fmt.Errorf("criu-v2: read the dumped clock the restored tasks resume at: %w", err)
+			}
+		}
+		return nil
 	}
-	// continueTasks resumes the restored tasks the GPU resume did not, once
-	// it has: CRIU left them all stopped for the clocks (clockThroughGPU).
+	// continueTasks resumes the restored tasks the GPU resume did not, right
+	// after it: CRIU left them all stopped for the clocks (clockThroughGPU).
 	continueTasks := func() error {
 		if !clockThroughGPU {
 			return nil
@@ -436,6 +441,7 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 			}
 		}
 		toolPID = resumePID
+		toolStart, _ = procStartTime(procBase, resumePID)
 		// Run to its end under its own deadline: cut off by the agent
 		// stopping, it would leave the tree stopped without its GPU memory.
 		waited, err := gpushareResumeWithGPUsOf(context.WithoutCancel(ctx), resumePID, hostPID, gs.PIDs, gpuMap, fabricDir, holdGate, 0, clockAt, log)
@@ -452,27 +458,19 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		return nil
 	}
 
-	tail := restoreTail{
+	tail := newRestoreTail(restoreTail{
 		group: sess != nil, gpu: gs != nil, netUnlock: group.InetAddrMap != "", placeholder: placeholderInfo,
-		resumeGPU: resumeGPU, continueTasks: continueTasks,
-		awaitOpen: func() error {
-			// Every pod of the instance must be restored before any of them
-			// sends: hold the lock until the driver says so, then release it
-			// in this pod's network namespace.
-			verdict, err := sess.awaitUnlock(ctx, log)
-			return openHeldGPUOnUnlock(group.Session, verdict, err, func() error {
-				if gs == nil {
-					return nil
-				}
-				return gpushareOpen(context.WithoutCancel(ctx), toolPID, gs.PIDs, log)
-			})
-		},
+		prepare: prepare, resumeGPU: resumeGPU, continueTasks: continueTasks,
+		// Every pod of the instance must be restored before any of them
+		// sends: hold the lock until the driver says so, then release it in
+		// this pod's network namespace.
+		awaitOpen:  groupAwaitOpen(ctx, sess, procBase, gs, &toolPID, &toolStart, log),
 		unlockNet:  func() error { return netUnlock(ctx, hostPID, checkpointDir, log) },
 		resumeNIXL: resumeNIXL,
 		resumeMX: func() {
 			goResumeRestoredModelExpress(ctx, gs, tools.gpuToolText(), toolPID, a.restoredMXHostFor(ctx, gs, metadata.SourcePodIP, group, tools.gpuToolText()), log)
 		},
-	}
+	}, restoredTree{procBase: procBase, hostPID: hostPID, capture: pidnsCapture, rootPID: &toolPID, rootStart: &toolStart}, log)
 	tail.releaseMarker = clearMarker
 	err = tail.run()
 	markerKept = tail.markerKept
@@ -481,6 +479,15 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 	}
 	if err != nil {
 		return nil, err
+	}
+
+	// The engine is this tree: the restored-pod watch checks its root.
+	if rootPID, rerr := restoredRootHostPID(procBase, hostPID, pidnsCapture); rerr != nil {
+		log.WithError(rerr).Warn("criu-v2: cannot find the restored tree's root; the restored-pod watch falls back to the pod's GPU processes")
+	} else if start, serr := procStartTime(procBase, rootPID); serr != nil {
+		log.WithError(serr).Warn("criu-v2: cannot read the restored root's start time; the restored-pod watch falls back to the pod's GPU processes")
+	} else if werr := a.criuRestorer().recordRestoredRoot(placeholderInfo.ID, restoredRoot{PID: rootPID, Start: start, Namespace: group.Namespace, Pod: group.Pod}); werr != nil {
+		log.WithError(werr).Warn("criu-v2: cannot record the restored root; the restored-pod watch falls back to the pod's GPU processes")
 	}
 
 	duration := time.Since(startTime).Seconds()
@@ -536,7 +543,11 @@ func (a *Agent) gpuProcessInSamePidNS(ctx context.Context, procBase string, cont
 	if err != nil {
 		return 0, err
 	}
-	gpuPIDs, err := a.cuda.FindGPUProcesses(ctx)
+	find := a.findGPUProcesses
+	if find == nil {
+		find = a.cuda.FindGPUProcesses
+	}
+	gpuPIDs, err := find(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -803,6 +814,13 @@ type restoreTail struct {
 	unlockNet     func() error
 	resumeNIXL    func() error
 	resumeMX      func()
+	// killTree kills the restored tree of a GPU rank of a group whose
+	// tail failed (newRestoreTail).
+	killTree func()
+	// prepare is what runs between CRIU and the GPU resume: the
+	// instance's addresses led to its pods, the dumped clock read.
+	prepare func() error
+	log     *logrus.Entry
 	// releaseMarker removes the placeholder's restore marker
 	// (capture_marker.go). run hands it to a restoredNotServing failure,
 	// and sets markerKept: the marker stays until the placeholder is
@@ -826,33 +844,73 @@ type restoreTail struct {
 // restore; outside a group, it is marked restoredNotServing, for the
 // placeholder to be disposed of (a group's leader disposes of its
 // members).
+//
+// A GPU rank of a group whose tail fails, from prepare on, kills its
+// restored tree (killTree): left as it is, it would stay frozen with its
+// GPU memory, its network locked and its GPU launches held. Killed, its GPU
+// memory and engine processes are gone. The pod itself does not fail at
+// once (its idle program keeps the container running): it ends when the
+// driver deletes it, or at the session's restore timeout.
 func (t *restoreTail) run() error {
 	if t.group {
-		if t.gpu {
-			if err := t.resumeGPU(true); err != nil {
-				return err
+		err := t.prepareThen(t.runGroup)
+		if err != nil && t.gpu {
+			if t.killTree == nil {
+				log := t.log
+				if log == nil {
+					log = logrus.NewEntry(logrus.StandardLogger())
+				}
+				log.WithError(err).Error("criu-v2: the group restore failed after CRIU and this tail cannot kill the restored tree (no killTree); the rank fails, its tree stays until the pod is deleted")
+				return fmt.Errorf("%w; cannot kill the restored tree (no kill was set up)", err)
 			}
-			if err := t.continueTasks(); err != nil {
-				return err
-			}
+			t.killTree()
 		}
-		if err := t.awaitOpen(); err != nil {
-			return err
-		}
-		if t.netUnlock {
-			if err := t.unlockNet(); err != nil {
-				return err
-			}
-		}
-		if err := t.resumeNIXL(); err != nil {
-			return err
-		}
-		t.resumeMX()
-		return nil
+		return err
 	}
 	if !t.gpu {
-		return nil
+		return t.prepareThen(func() error { return nil })
 	}
+	return t.prepareThen(t.runAlone)
+}
+
+// prepareThen runs prepare, then next.
+func (t *restoreTail) prepareThen(next func() error) error {
+	if t.prepare != nil {
+		if err := t.prepare(); err != nil {
+			return err
+		}
+	}
+	return next()
+}
+
+// runGroup is run's part for a member of a group restore.
+func (t *restoreTail) runGroup() error {
+	if t.gpu {
+		if err := t.resumeGPU(true); err != nil {
+			return err
+		}
+		if err := t.continueTasks(); err != nil {
+			return err
+		}
+	}
+	if err := t.awaitOpen(); err != nil {
+		return err
+	}
+	if t.netUnlock {
+		if err := t.unlockNet(); err != nil {
+			return err
+		}
+	}
+	if err := t.resumeNIXL(); err != nil {
+		return err
+	}
+	t.resumeMX()
+	return nil
+}
+
+// runAlone is run's part for a restore on its own, of a tree under the
+// gpushare library.
+func (t *restoreTail) runAlone() error {
 	if err := t.resumeGPU(false); err != nil {
 		return err
 	}
@@ -866,4 +924,74 @@ func (t *restoreTail) run() error {
 	}
 	t.resumeMX()
 	return nil
+}
+
+// groupAwaitOpen is a group member's wait for the instance
+// (restoreTail.awaitOpen): it watches the restored tree, whose root the
+// GPU resume sets in *toolPID and *toolStart, and opens the held GPU
+// launches of gs's processes on "unlock" (awaitOpenRestored).
+func groupAwaitOpen(ctx context.Context, sess *restoreSession, procBase string, gs *GPUShareInfo, toolPID *int, toolStart *uint64, log *logrus.Entry) func() error {
+	return func() error {
+		return sess.awaitOpenRestored(ctx, restoredTreeWatch(procBase, gs != nil, toolPID, toolStart), func() error {
+			if gs == nil {
+				return nil
+			}
+			return gpushareOpen(context.WithoutCancel(ctx), *toolPID, gs.PIDs, log)
+		}, log)
+	}
+}
+
+// restoredTree names a restore's tree, for killing it when a GPU rank of a
+// group fails after CRIU: rootPID and rootStart are the root the GPU
+// resume entered (the tool's pid), set once it ran; before that the root
+// is looked up. signal kills one process if it still started at the time
+// read (pidfdKill).
+type restoredTree struct {
+	procBase  string
+	hostPID   int
+	capture   pidNSCapture
+	rootPID   *int
+	rootStart *uint64
+	signal    func(pid int, start uint64) error
+}
+
+// kill SIGKILLs the tree: the root and its descendants (killRestoredTree).
+func (r restoredTree) kill(log *logrus.Entry) (int, error) {
+	root, start := 0, uint64(0)
+	if r.rootPID != nil && r.rootStart != nil {
+		root, start = *r.rootPID, *r.rootStart
+	}
+	if root == 0 || start == 0 {
+		// The GPU resume did not run: the root CRIU restored.
+		p, err := restoredRootHostPID(r.procBase, r.hostPID, r.capture)
+		if err != nil {
+			return 0, fmt.Errorf("find the restored root: %w", err)
+		}
+		st, err := procStartTime(r.procBase, p)
+		if err != nil {
+			return 0, fmt.Errorf("read the restored root's start time: %w", err)
+		}
+		root, start = p, st
+	}
+	signal := r.signal
+	if signal == nil {
+		signal = func(pid int, start uint64) error { return pidfdKill(r.procBase, pid, start) }
+	}
+	return killRestoredTree(r.procBase, root, start, signal)
+}
+
+// newRestoreTail is steps with its killTree: the kill of tree, for a GPU
+// rank of a group whose tail fails.
+func newRestoreTail(steps restoreTail, tree restoredTree, log *logrus.Entry) *restoreTail {
+	t := steps
+	t.log = log
+	t.killTree = func() {
+		n, err := tree.kill(log)
+		if err != nil {
+			log.WithError(err).WithField("killed", n).Error("criu-v2: the group restore failed after CRIU; could not kill all of the restored tree, which stays until the pod is deleted")
+			return
+		}
+		log.WithField("killed", n).Warn("criu-v2: the group restore failed after CRIU; killed the restored tree, its GPU memory and engine processes; the pod fails once the driver deletes it")
+	}
+	return &t
 }

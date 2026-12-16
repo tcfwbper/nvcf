@@ -28,8 +28,10 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,6 +40,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/gorilla/mux"
+	"github.com/sirupsen/logrus"
 )
 
 const (
@@ -66,17 +71,19 @@ const (
 // rank); a budget too large is waited out at every resume, a restore
 // slower than its budget sees only its overrun.
 func restoreSpanBudget(dir string) time.Duration {
-	if b, err := os.ReadFile(filepath.Join(dir, restoreSpanFile)); err == nil {
-		if ms, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); err == nil && ms >= 0 {
-			return spanBudget(ms)
-		}
-	}
-	return restoreSpanEstimate(dir)
+	return restoreClockInputOf(dir).budget(0)
 }
 
 // spanBudget is the budget for a restore whose last one took ms.
 func spanBudget(ms int64) time.Duration {
-	return min(time.Duration(ms)*time.Millisecond*11/10+restoreClockSlack, restoreClockMax)
+	return min(clampMS(ms)*11/10+restoreClockSlack, restoreClockMax)
+}
+
+// clampMS is ms as a duration, within [0, restoreClockMax]: a value read
+// from a file or another node can be anything, and a larger one would wrap
+// the budget's arithmetic.
+func clampMS(ms int64) time.Duration {
+	return time.Duration(min(max(ms, 0), restoreClockMax.Milliseconds())) * time.Millisecond
 }
 
 // restoreSpanEstimate is the budget of a checkpoint not restored yet: from
@@ -86,66 +93,95 @@ func restoreSpanEstimate(dir string) time.Duration {
 	return min(restoreClockBudget(dir)+gpu+restoreGPUSlack, restoreClockMax)
 }
 
-// groupSpanUnknown is a group restore's span when a GPU rank's node has no
-// restore of its checkpoint: every rank then takes the estimate.
-const groupSpanUnknown int64 = -1
+// noLearnedSpan is a learned span that is not there: the cluster has no
+// restore of the shape, or it could not be read.
+const noLearnedSpan int64 = -1
 
-// groupSpanBudget is a GPU rank's budget. The ranks of a group restore
-// resume when their clocks reach the dump, a budget after CRIU started, and
-// they start together; with budgets of their own (each from its node's last
-// restore of its checkpoint) they would resume apart, and the first would
-// wait, network locked, for the last (the unlock comes once every pod has
-// restored). A rank placed on a node without a restore of its checkpoint
-// took the estimate, 1m52s, while the others took their last 41 s span:
-// they waited 61 s, and the leader's workload exited before the unlock.
-// So the driver hands every rank one span: the slowest rank's last
-// (groupSpanMS > 0), or groupSpanUnknown when a rank has none, for the
-// estimate; 0 is a restore on its own, with this node's record.
-//
-// A learned span (restore_span_learned.go), another checkpoint's, only
-// shortens the wait: its budget is never more than this checkpoint's
-// estimate.
-func groupSpanBudget(dir string, groupSpanMS int64, learned bool) time.Duration {
+// rankClockInput is what a node knows of the clock budget of a restore of
+// a checkpoint through a GPU reload: its last restore of the checkpoint
+// (SpanMS, when SpanKnown) and the checkpoint's estimate. A group
+// restore's driver reads it from every GPU rank's node
+// (restoreClockInputHandler) and works out the group's one budget
+// (groupClockBudget).
+type rankClockInput struct {
+	SpanMS     int64 `json:"spanMs"`
+	SpanKnown  bool  `json:"spanKnown"`
+	EstimateMS int64 `json:"estimateMs"`
+}
+
+// restoreClockInputOf is this node's rankClockInput for the checkpoint in
+// dir.
+func restoreClockInputOf(dir string) rankClockInput {
+	in := rankClockInput{EstimateMS: restoreSpanEstimate(dir).Milliseconds()}
+	if b, err := os.ReadFile(filepath.Join(dir, restoreSpanFile)); err == nil { //nolint:gosec // dir is the agent's own checkpoint directory
+		if ms, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); err == nil && ms >= 0 {
+			in.SpanMS, in.SpanKnown = ms, true
+		}
+	}
+	return in
+}
+
+// valid is whether in, read from another node, can be budgeted with.
+func (in rankClockInput) valid() bool {
+	return in.EstimateMS > 0 && (!in.SpanKnown || in.SpanMS >= 0)
+}
+
+// budget is the budget of one rank on its own: its node's last restore of
+// its checkpoint; else the cluster's learned span (learnedMS, another
+// checkpoint's), which only shortens the wait, so never past the
+// estimate; else the estimate.
+func (in rankClockInput) budget(learnedMS int64) time.Duration {
+	est := clampMS(in.EstimateMS)
 	switch {
-	case groupSpanMS > 0 && learned:
-		return min(spanBudget(groupSpanMS), restoreSpanEstimate(dir))
-	case groupSpanMS > 0:
-		return spanBudget(groupSpanMS)
-	case groupSpanMS < 0:
-		return restoreSpanEstimate(dir)
+	case in.SpanKnown:
+		return spanBudget(in.SpanMS)
+	case learnedMS > 0:
+		return min(spanBudget(learnedMS), est)
 	default:
-		return restoreSpanBudget(dir)
+		return est
 	}
 }
 
-// groupRestoreSpan is the span a group restore hands its GPU ranks: the
-// largest of their last restores (spans[i], when known[i]), or
-// groupSpanUnknown when a rank has none.
-func groupRestoreSpan(spans []int64, known []bool) int64 {
-	if len(spans) == 0 {
-		return groupSpanUnknown
-	}
-	var span int64
-	for i, ms := range spans {
-		if !known[i] {
-			return groupSpanUnknown
+// groupClockBudget is the one budget every GPU rank of a group restore
+// takes: the largest of the ranks' own budgets (rankClockInput.budget),
+// never past restoreClockMax. An input that is not valid (no estimate, a
+// negative span) fails it: left out, the budget could be too short for
+// that rank.
+//
+// The ranks resume when their clocks reach the dump, a budget after CRIU
+// started, and they start together; with budgets of their own they would
+// resume apart, and the first would run, network locked, until the last
+// had restored (the unlock comes once every pod has). A rank placed on a
+// node without a restore of its checkpoint took the estimate, 1m52s, while
+// the others took their last 41 s span: they waited 61 s, and the leader's
+// workload exited before the unlock. A learned span bounded by each
+// rank's own estimate split the ranks again: an SGLang disaggregated
+// instance's decodes (estimate 115 s) resumed a minute before its prefill
+// (learned 175 s), past the 60 s lease of the engines' etcd, and exited.
+// So the driver works the budget out once, from every rank's input, and
+// the ranks take it as given.
+func groupClockBudget(ranks []rankClockInput, learnedMS int64) (time.Duration, error) {
+	var b time.Duration
+	for k, in := range ranks {
+		if !in.valid() {
+			return 0, fmt.Errorf("GPU rank %d has an invalid clock input %+v", k, in)
 		}
-		span = max(span, ms)
+		b = max(b, in.budget(learnedMS))
 	}
-	return span
+	return min(b, restoreClockMax), nil
 }
 
 // restoreClockArgs is what CRIU is told about the restored clocks, and
 // the budget: nothing without --timens-budget; CRIU's own restore as the
-// budget, which CRIU waits out; or, through a GPU reload, the whole restore,
-// with every task left stopped for the GPU resume (groupSpanMS, see
-// groupSpanBudget).
-func restoreClockArgs(dir string, budgetSupported, throughGPU bool, groupSpanMS int64, learned bool) ([]string, time.Duration) {
+// budget, which CRIU waits out; or, through a GPU reload, gpuBudget, the
+// whole restore, with every task left stopped for the GPU resume
+// (rankClockBudget).
+func restoreClockArgs(dir string, budgetSupported, throughGPU bool, gpuBudget time.Duration) ([]string, time.Duration) {
 	switch {
 	case !budgetSupported:
 		return nil, 0
 	case throughGPU:
-		b := groupSpanBudget(dir, groupSpanMS, learned)
+		b := min(gpuBudget, restoreClockMax)
 		return []string{"--timens-budget", strconv.FormatInt(b.Milliseconds(), 10), "--leave-stopped", "--timens-no-wait"}, b
 	default:
 		b := restoreClockBudget(dir)
@@ -333,4 +369,55 @@ func hasRestoreSpan(dir string) bool {
 	}
 	ms, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
 	return err == nil && ms >= 0
+}
+
+// errNoGroupClockBudget refuses a GPU rank of a group restore whose
+// request carries no clock budget (a driver from before
+// groupRestoreClockBudgetMs): a budget of its own could resume it apart
+// from the other ranks (groupClockBudget).
+var errNoGroupClockBudget = errors.New("criu-v2: a GPU rank of a group restore needs the group's clock budget from its driver (groupRestoreClockBudgetMs); refusing the restore rather than resume it on a budget of its own")
+
+// rankClockBudget is the clock budget of a restore through a GPU reload of
+// the checkpoint in dir. A GPU rank of a group restore takes the driver's
+// one budget as given (groupClockBudget). A restore on its own takes this
+// node's (rankClockInput.budget), with the cluster's learned span when it
+// is the first of the checkpoint on this node.
+func (a *Agent) rankClockBudget(ctx context.Context, dir string, md *CheckpointMetadata, group restoreV2Group, firstOnNode bool, log *logrus.Entry) (time.Duration, error) {
+	if group.Session != "" {
+		if group.ClockBudget <= 0 {
+			return 0, errNoGroupClockBudget
+		}
+		log.WithField("groupBudget", group.ClockBudget.Round(time.Second).String()).
+			Info("criu-v2: budgeting the clocks with the group's one budget, as every GPU rank of the instance does")
+		return min(group.ClockBudget, restoreClockMax), nil
+	}
+	learned := noLearnedSpan
+	if firstOnNode {
+		if gpu, members, size := checkpointShape(md); gpu != "" {
+			if ms, ok := a.learnedRestoreSpan(ctx, gpu, members, size); ok {
+				learned = ms
+				log.WithField("learnedSpanMs", ms).Info("criu-v2: no restore of this checkpoint on this node yet; budgeting the clocks with the cluster's learned span")
+			}
+		}
+	}
+	return restoreClockInputOf(dir).budget(learned), nil
+}
+
+// restoreClockInputHandler answers a group restore's driver with this
+// node's rankClockInput for a checkpoint: its last restore here and its
+// estimate, which only this node can work out (the CRIU images and GPU
+// memory it holds).
+func (a *Agent) restoreClockInputHandler(w http.ResponseWriter, r *http.Request) {
+	id := mux.Vars(r)["id"]
+	if err := validPathSegment("checkpointId", id); err != nil {
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
+		return
+	}
+	dir := filepath.Join(a.config.CheckpointDir, id)
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		fail(w, http.StatusNotFound, codeNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(restoreClockInputOf(dir))
 }
