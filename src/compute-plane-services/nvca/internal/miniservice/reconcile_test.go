@@ -777,6 +777,24 @@ rules:
 	require.NoError(t, err)
 	require.Len(t, gotDeployments.Items, 0)
 
+	// While the utils pod is not scheduled, the install checks it again at its scheduling deadline. The fake client
+	// sets no creation time, so the deadline counts from the unschedulable condition.
+	require.True(t, utilsPod.CreationTimestamp.IsZero())
+	utilsPod.Status.Phase = corev1.PodPending
+	utilsPod.Status.Conditions = []corev1.PodCondition{{
+		Type:               corev1.PodScheduled,
+		Status:             corev1.ConditionFalse,
+		Reason:             corev1.PodReasonUnschedulable,
+		LastTransitionTime: metav1.NewTime(r.now().Add(-time.Minute)),
+	}}
+	err = r.Client.Status().Update(ctx, utilsPod)
+	require.NoError(t, err)
+	gotRes, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assertRequeueNear(t, r.K8sTimeConfig.PodScheduledThreshold-time.Minute, gotRes)
+	err = r.Client.Get(ctx, client.ObjectKeyFromObject(utilsPod), utilsPod)
+	require.NoError(t, err)
+
 	utilsPod.Status.Phase = corev1.PodPending
 	utilsPod.Status.StartTime = &metav1.Time{Time: r.now()}
 	utilsPod.Status.InitContainerStatuses = []corev1.ContainerStatus{
@@ -2764,6 +2782,22 @@ rules:
 	err = r.Client.Get(ctx, client.ObjectKey{Name: "foo", Namespace: ms.Spec.Namespace}, gotJob)
 	require.True(t, apierrors.IsNotFound(err))
 
+	// While the utils pod is not scheduled, the install checks it again at its scheduling deadline, which is the
+	// task's max queued duration. The pod was created 1 minute ago above, so the deadline counts from then.
+	utilsPod.Status.Phase = corev1.PodPending
+	utilsPod.Status.Conditions = []corev1.PodCondition{{
+		Type:   corev1.PodScheduled,
+		Status: corev1.ConditionFalse,
+		Reason: corev1.PodReasonUnschedulable,
+	}}
+	err = r.Client.Status().Update(ctx, utilsPod)
+	require.NoError(t, err)
+	gotRes, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assertRequeueNear(t, 2*time.Minute-time.Minute, gotRes)
+	err = r.Client.Get(ctx, client.ObjectKeyFromObject(utilsPod), utilsPod)
+	require.NoError(t, err)
+
 	utilsPod.Status.Phase = corev1.PodPending
 	utilsPod.Status.StartTime = &metav1.Time{Time: r.now()}
 	utilsPod.Status.InitContainerStatuses = []corev1.ContainerStatus{{
@@ -4342,6 +4376,85 @@ func TestDoUpdateWorkload(t *testing.T) {
 		assert.ErrorContains(t, err, "pods \"utils\" not found")
 		assert.Equal(t, v1alpha1.MiniServiceInstalling, ms.Status.Phase)
 		assert.Equal(t, 0, patchCalls, "expected no server-side apply patch when utils pod is missing")
+	})
+
+	// The request is a task with a 2 minute max queued duration, which is its scheduling timeout.
+	const taskSchedulingTimeout = 2 * time.Minute
+	unscheduledUtilsPod := func(created time.Time) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              common.UtilsPodName,
+				Namespace:         testNamespace,
+				CreationTimestamp: metav1.NewTime(created),
+			},
+			Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: common.InitContainerName}},
+				Containers:     []corev1.Container{{Name: common.UtilsContainerName}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodPending,
+				Conditions: []corev1.PodCondition{{
+					Type:   corev1.PodScheduled,
+					Status: corev1.ConditionFalse,
+					Reason: corev1.PodReasonUnschedulable,
+				}},
+			},
+		}
+	}
+
+	t.Run("requeues at the utils pod scheduling deadline while it is not scheduled", func(t *testing.T) {
+		c, _ := newFakeClient(testScheme,
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNamespace}},
+			unscheduledUtilsPod(time.Now().Add(-time.Minute)),
+		)
+		r, ms, icmsReq := setup(t, c)
+
+		gotRes, err := r.doUpdateWorkload(ctx, ms, icmsReq)
+		require.NoError(t, err)
+		assertRequeueNear(t, taskSchedulingTimeout-time.Minute, gotRes)
+		assert.Equal(t, v1alpha1.MiniServiceInstalling, ms.Status.Phase)
+	})
+
+	t.Run("fails when the utils pod is past its scheduling deadline", func(t *testing.T) {
+		c, _ := newFakeClient(testScheme,
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNamespace}},
+			unscheduledUtilsPod(time.Now().Add(-taskSchedulingTimeout-time.Minute)),
+		)
+		r, ms, icmsReq := setup(t, c)
+
+		gotRes, err := r.doUpdateWorkload(ctx, ms, icmsReq)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, reconcile.TerminalError(nil))
+		assert.ErrorContains(t, err, "PodStuckScheduling")
+		assert.Equal(t, reconcile.Result{}, gotRes)
+	})
+
+	t.Run("retries shortly when the scheduling deadline passes during the check", func(t *testing.T) {
+		// 30 seconds are left when the pod status is checked, but the requeue is chosen a minute later.
+		c, _ := newFakeClient(testScheme,
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNamespace}},
+			unscheduledUtilsPod(time.Now().Add(-taskSchedulingTimeout+30*time.Second)),
+		)
+		r, ms, icmsReq := setup(t, c)
+		r.now = func() time.Time { return time.Now().Add(time.Minute) }
+
+		gotRes, err := r.doUpdateWorkload(ctx, ms, icmsReq)
+		require.NoError(t, err)
+		assert.Equal(t, reconcile.Result{RequeueAfter: podDeadlineRequeueSlack}, gotRes)
+	})
+
+	t.Run("waits for a pod update when the unscheduled utils pod has no launch time", func(t *testing.T) {
+		pod := unscheduledUtilsPod(time.Time{})
+		pod.Status.Conditions = nil
+		c, _ := newFakeClient(testScheme,
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNamespace}},
+			pod,
+		)
+		r, ms, icmsReq := setup(t, c)
+
+		gotRes, err := r.doUpdateWorkload(ctx, ms, icmsReq)
+		require.NoError(t, err)
+		assert.Equal(t, reconcile.Result{}, gotRes)
 	})
 
 	t.Run("returns terminal error when utils pod status is terminal bad", func(t *testing.T) {

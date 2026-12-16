@@ -140,6 +140,7 @@ go_test(
         "revision_test.go",
         "status_karta_test.go",
         "status_test.go",
+        "status_worker_deadline_test.go",
         "tokenfetcher_test.go",
         "translate_workload_test.go",
         "transport_tls_test.go",
