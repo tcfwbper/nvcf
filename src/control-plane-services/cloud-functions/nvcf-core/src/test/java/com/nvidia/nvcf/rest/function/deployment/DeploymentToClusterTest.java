@@ -88,6 +88,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.HttpStatus;
 import org.springframework.test.context.ContextConfiguration;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -241,7 +242,9 @@ class DeploymentToClusterTest {
                 case MISSING_CLUSTER_GROUP -> "Invalid Backend 'GFN' specified";
                 case MISSING_GPUS -> "GPUs missing for Backend 'GFN'";
                 case MISSING_GPU -> "Invalid GPU 'T10' specified";
-                case WITH_ERROR_BODY_400 -> "pretend bad deployment spec";
+                case WITH_ERROR_BODY_400 ->
+                        "Upstream service 'ICMS' returned HTTP 400 Bad Request: "
+                                + "pretend bad deployment spec";
                 case WITHOUT_ERROR_BODY_500 -> "Failed to get response from 'ICMS' after retries.";
                 case MISSING_INSTANCE_TYPES, MISSING_INSTANCE_TYPE_DEFAULT ->
                         "Failed to deploy, reverting state to 'INACTIVE'";
@@ -260,7 +263,7 @@ class DeploymentToClusterTest {
                                                               requestBody,
                                                               auditEventPayloadBuilder,
                                                               x -> true))
-                            .withMessageContaining(message);
+                             .withMessageContaining(message);
 
                     break;
 
@@ -276,7 +279,14 @@ class DeploymentToClusterTest {
                                                               requestBody,
                                                               auditEventPayloadBuilder,
                                                               x -> true))
-                            .withMessageContaining(message);
+                             .satisfies(ex -> {
+                                 assertThat(ex.getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
+                                 assertThat(ex.getBody().getType())
+                                         .hasToString("urn:nv-boot:problem-details:upstream");
+                                 assertThat(ex.getBody().getDetail())
+                                         .contains(message)
+                                         .doesNotContain("ProblemDetail[", "{\"error\"");
+                             });
 
                     break;
 

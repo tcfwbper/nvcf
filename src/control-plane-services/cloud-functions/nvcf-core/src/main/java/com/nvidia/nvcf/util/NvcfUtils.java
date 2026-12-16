@@ -41,7 +41,6 @@ import lombok.NonNull;
 import lombok.experimental.UtilityClass;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
-import org.springframework.http.ProblemDetail;
 import org.springframework.util.CollectionUtils;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import tools.jackson.core.JacksonException;
@@ -181,7 +180,7 @@ public final class NvcfUtils {
                 .collect(Collectors.toSet());
     }
 
-    // Returns detail from ProblemDetails response.
+    // Extracts the message from Problem Details or a legacy {"error": "..."} response.
     public static String getDetailFromProblemDetailsResponse(
             JsonMapper jsonMapper,
             String service,
@@ -191,8 +190,14 @@ public final class NvcfUtils {
         }
 
         try {
-            var pd = jsonMapper.readValue(body, ProblemDetail.class);
-            return ((pd != null) && StringUtils.isNotBlank(pd.getDetail())) ? pd.getDetail() : body;
+            var response = jsonMapper.readTree(body);
+            var detail = response.path("detail");
+            if (detail.isString() && StringUtils.isNotBlank(detail.asString())) {
+                return detail.asString();
+            }
+            var error = response.path("error");
+            return error.isString() && StringUtils.isNotBlank(error.asString())
+                    ? error.asString() : body;
         } catch (Exception ex) {
             log.warn(INVALID_PROBLEM_DETAILS_RESPONSE, service, ex.getMessage());
             return body; // Return original response body as-is.

@@ -41,6 +41,7 @@ import com.nvidia.boot.audit.event.AuditEventPayload;
 import com.nvidia.boot.exceptions.BadRequestException;
 import com.nvidia.boot.exceptions.BootResponseException;
 import com.nvidia.boot.exceptions.ForbiddenException;
+import com.nvidia.boot.exceptions.UpstreamException;
 import com.nvidia.nvcf.icms.allocator.IcmsAllocatorService;
 import com.nvidia.nvcf.persistence.function.DeploymentBatchWriter;
 import com.nvidia.nvcf.persistence.function.FunctionsDeploymentRepository;
@@ -237,8 +238,10 @@ public class FunctionDeploymentService {
             }
             transition = functionStatusTransitionService.persist(function, deploymentId, newStatus);
         } catch (Exception ex) {
+            var detail = ex instanceof UpstreamException upstream
+                    ? upstream.getBody().getDetail() : ex.getMessage();
             var mesg = format(MESG_FAILED_CREATE_DEPLOYMENT,
-                              functionId, functionVersionId, status, ex.getMessage());
+                              functionId, functionVersionId, status, detail);
             log.error(mesg);
             function.setFunctionStatus(status);
             functionsRepository.insert(function);
@@ -247,9 +250,7 @@ public class FunctionDeploymentService {
             deleteFunctionRequestQueue(functionVersionId);
             instanceService.deleteInstances(function.getNcaId(), functionVersionId, deploymentId);
 
-            // If ICMS throws a BadRequestException, then the same type should be preserved so
-            // that exception handlers can propagate appropriate status code when a function
-            // with an invalid deployment spec is being deployed.
+            // Preserve the public status and problem type when adding rollback context.
             Exception wrappedException;
             if (ex instanceof BootResponseException) {
                 var paramTypes = new Class[] {String.class, Throwable.class};

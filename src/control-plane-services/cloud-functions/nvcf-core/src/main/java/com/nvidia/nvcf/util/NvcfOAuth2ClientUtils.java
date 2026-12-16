@@ -264,8 +264,11 @@ public final class NvcfOAuth2ClientUtils {
                                                       new UnprocessableEntityException(detail)));
                     }
                     if (status.isSameCodeAs(BAD_REQUEST)) {
-                        return Mono.error(
-                                new UpstreamException(detail, new BadRequestException(detail)));
+                        var upstreamDetail = "Upstream service '%s' returned HTTP %d %s: %s"
+                                .formatted(serviceName, status.value(),
+                                           BAD_REQUEST.getReasonPhrase(), detail);
+                        return Mono.error(new UpstreamException(upstreamDetail,
+                                                                new BadRequestException(detail)));
                     }
                     return Mono.error(new UpstreamException(detail));
                 });
