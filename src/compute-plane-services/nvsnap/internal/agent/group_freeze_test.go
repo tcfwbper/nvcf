@@ -659,3 +659,34 @@ func TestDriveInstanceFreeze_GateAbortCancelsHoldsBeforeTheAbortIsTaken(t *testi
 		t.Fatal("the companion's hold still runs while the driver waits for its agent to take the abort")
 	}
 }
+
+// The later hold must not freeze a replacement that reused the pod name.
+func TestHoldMembersChecksTheCapturedUID(t *testing.T) {
+	a := &Agent{runtime: uidRuntime{uid: otherMarkerUID}, log: guardLog().Logger}
+	router := mux.NewRouter()
+	var requests atomic.Int32
+	router.HandleFunc("/v1/group-freeze/{session}/{namespace}/{pod}", func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if got := r.URL.Query().Get("sourcePodUid"); got != markerUID {
+			t.Errorf("hold used UID %q, want %q", got, markerUID)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		rr := httptest.NewRecorder()
+		a.freezeHandler(rr, r)
+		if rr.Code != http.StatusConflict {
+			t.Errorf("stale hold status = %d, want conflict", rr.Code)
+		}
+		w.WriteHeader(rr.Code)
+	})
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	holdMembers(ctx, srv.Client(), "session", []CheckpointRequest{
+		{Namespace: "ns", PodName: "pod", SourcePodUID: markerUID},
+	}, []string{srv.URL}, false, guardLog(), cancel)
+	if requests.Load() == 0 {
+		t.Fatal("no hold attempted")
+	}
+}

@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -145,7 +146,7 @@ func teardownGone(dir string) bool {
 
 // errTeardownDirGone: the hold was not lifted, the work dir went with it
 // (the kubelet killed the pod and removed its volumes).
-var errTeardownDirGone = errors.New("the rank's work volume is gone")
+var errTeardownDirGone = report.Sentinel(report.NewCode("TEARDOWN_DIR_GONE"), report.Msg("the rank's work volume is gone"))
 
 // liftHold is liftTeardownHold; a test makes it fail.
 var liftHold = liftTeardownHold
@@ -230,7 +231,7 @@ func (c *criuAutoRestorer) driveTeardown(ctx context.Context, pod *corev1.Pod, l
 		if drove && !lifted && ctx.Err() == nil && (teardownHeld(dir) || teardownGone(dir)) {
 			metrics.ObserveTeardown(metrics.TeardownDeadline, c.a.podGPU(ctx, pod), c.instanceRanks(ctx, pod), 0)
 			log.WithField("held", time.Since(t0).Round(time.Millisecond).String()).Warn("group teardown: the grace period ran out before every rank exited; the pod is killed")
-			c.a.podEvent(pod, true, eventTeardownDeadline, "the grace period ran out before every rank of the restore exited; the pod is killed")
+			c.a.podEvent(pod, true, eventTeardownDeadline, report.Msg("the grace period ran out before every rank of the restore exited; the pod is killed"))
 		}
 	}()
 	for teardownHeld(dir) && time.Now().Before(deadline) {

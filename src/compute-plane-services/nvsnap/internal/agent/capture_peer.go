@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/gorilla/mux"
 )
 
@@ -52,13 +53,19 @@ func (a *Agent) captureManifestHandler(w http.ResponseWriter, r *http.Request) {
 	hash := mux.Vars(r)["hash"]
 	captureDir := a.captureDirFor(hash)
 	if captureDir == "" {
-		http.Error(w, "capture cache not configured on this agent", http.StatusServiceUnavailable)
+		fail(w, http.StatusServiceUnavailable, codeUnavailable, report.Msg("capture cache not configured on this agent"))
 		return
 	}
 	if _, err := os.Stat(captureDir); os.IsNotExist(err) {
-		http.Error(w, "capture not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("capture not found"))
 		return
 	}
+
+	if a.config.inPrivateDir(captureDir) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("capture not found"))
+		return
+	}
+	private := a.config.privateIDs()
 
 	type manifestFile struct {
 		Path  string `json:"path"`
@@ -71,6 +78,9 @@ func (a *Agent) captureManifestHandler(w http.ResponseWriter, r *http.Request) {
 	err := filepath.Walk(captureDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
+		}
+		if err := a.config.privateWalkDir(private, path, info); err != nil {
+			return err
 		}
 		if info.IsDir() || !info.Mode().IsRegular() {
 			return nil
@@ -88,7 +98,7 @@ func (a *Agent) captureManifestHandler(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		http.Error(w, fmt.Sprintf("walk: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -111,17 +121,17 @@ func (a *Agent) captureFileHandler(w http.ResponseWriter, r *http.Request) {
 	hash := mux.Vars(r)["hash"]
 	relPath := r.URL.Query().Get("path")
 	if relPath == "" {
-		http.Error(w, "path parameter required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("path parameter required"))
 		return
 	}
 
 	captureDir := a.captureDirFor(hash)
 	if captureDir == "" {
-		http.Error(w, "capture cache not configured on this agent", http.StatusServiceUnavailable)
+		fail(w, http.StatusServiceUnavailable, codeUnavailable, report.Msg("capture cache not configured on this agent"))
 		return
 	}
 	if _, err := os.Stat(captureDir); os.IsNotExist(err) {
-		http.Error(w, "capture not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("capture not found"))
 		return
 	}
 
@@ -130,30 +140,34 @@ func (a *Agent) captureFileHandler(w http.ResponseWriter, r *http.Request) {
 	targetFile, err := resolveWithinRoot(captureDir, relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			http.Error(w, "file not found", http.StatusNotFound)
+			fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
 		} else {
-			http.Error(w, "invalid path", http.StatusBadRequest)
+			fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("invalid path"))
 		}
 		return
 	}
 
+	if a.config.inPrivateDir(targetFile) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
+		return
+	}
 	info, err := os.Stat(targetFile)
 	if err != nil {
 		if os.IsNotExist(err) {
-			http.Error(w, "file not found", http.StatusNotFound)
+			fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
 		} else {
-			http.Error(w, fmt.Sprintf("stat: %v", err), http.StatusInternalServerError)
+			failErr(w, http.StatusInternalServerError, err, codeInternal)
 		}
 		return
 	}
 	if !info.Mode().IsRegular() {
-		http.Error(w, "not a regular file", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("not a regular file"))
 		return
 	}
 
 	f, err := os.Open(targetFile)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("open: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	defer func() { _ = f.Close() }()

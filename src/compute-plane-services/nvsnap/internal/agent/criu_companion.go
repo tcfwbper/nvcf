@@ -55,6 +55,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -528,7 +529,7 @@ func (a *Agent) peersHandler(w http.ResponseWriter, r *http.Request) {
 	v := mux.Vars(r)
 	info, err := a.runtime.FindContainerByPod(r.Context(), v["namespace"], v["pod"], r.URL.Query().Get("container"))
 	if err != nil || info == nil || info.PID == 0 {
-		http.Error(w, fmt.Sprintf("container not found: %v", err), http.StatusNotFound)
+		failErr(w, http.StatusNotFound, err, codeNotFound)
 		return
 	}
 	log := a.log.WithFields(logrus.Fields{"pod": v["namespace"] + "/" + v["pod"], "container": r.URL.Query().Get("container")})
@@ -539,7 +540,7 @@ func (a *Agent) peersHandler(w http.ResponseWriter, r *http.Request) {
 		ips, err = tcpPeersInNS(int(info.PID), both, log)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	out := make([]string, len(ips))
@@ -568,9 +569,9 @@ func fetchPeers(ctx context.Context, base, ns, pod, container string, both bool)
 		return nil, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, peerBodyLimit(resp)))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return nil, peerBodyFailure(ctx, "companion", resp.StatusCode, b)
 	}
 	var ips []string
 	return ips, json.Unmarshal(b, &ips)
@@ -736,9 +737,16 @@ func (a *Agent) instanceServiceAliases(ctx context.Context, members []*corev1.Po
 // for its connections nor dumped, so the instance is not captured.
 type companionWithoutAgentError struct{ pod, node string }
 
-func (e *companionWithoutAgentError) Error() string {
-	return "companion " + e.pod + " runs on node " + e.node + ", where no nvsnap agent runs"
+func (e *companionWithoutAgentError) Error() string { return e.Safe().String() }
+
+// Safe names the pod and its node.
+func (e *companionWithoutAgentError) Safe() report.Safe {
+	return report.Join(report.Msg("companion"), report.Name(e.pod), report.Msg("runs on node"), report.Name(e.node),
+		report.Msg(", where no nvsnap agent runs"))
 }
+
+// Code is CAPTURE_REFUSED_NO_AGENT.
+func (e *companionWithoutAgentError) Code() report.Code { return codeCaptureNoAgent }
 
 // agentNodeNames are the nodes an nvsnap agent pod is bound to.
 func (a *Agent) agentNodeNames(ctx context.Context) (map[string]bool, error) {

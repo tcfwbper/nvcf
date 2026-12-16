@@ -413,7 +413,7 @@ func Reason(text string) string {
 		return "host_memory"
 	case strings.Contains(t, ResumeStalledText):
 		return "resume_stalled"
-	case strings.Contains(t, FDIdentityText):
+	case strings.Contains(t, FDIdentityText), strings.Contains(t, "gpushare_fd_identity"):
 		return "fd_identity"
 	case strings.Contains(t, "mptcp"):
 		return "mptcp"

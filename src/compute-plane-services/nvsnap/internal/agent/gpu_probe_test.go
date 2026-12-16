@@ -22,7 +22,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -121,9 +123,16 @@ func TestGPUProbeTool(t *testing.T) {
 			t.Errorf("%s: took %s", gpu, d)
 		}
 	}
+	// What the tool said of it is in the tool log, not the error.
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
 	out, err := runGPUProbe(ctx, tool, filepath.Join(dir, "missing.so"), "GPU-ok")
-	if got := probeVerdict(out, err, true); got.result != metrics.ProbeUnknown || !strings.Contains(err.Error(), "cannot load") {
+	if got := probeVerdict(out, err, true); got.result != metrics.ProbeUnknown || strings.Contains(err.Error(), "cannot load") {
 		t.Errorf("without a driver library: %+v, %v", got, err)
+	}
+	if refs := report.RefsOf(err); len(refs) != 1 {
+		t.Errorf("no tool log for the failed probe: %v", err)
+	} else if b, rerr := os.ReadFile(toollog.Path(refs[0])); rerr != nil || !strings.Contains(string(b), "cannot load") {
+		t.Errorf("the tool log lacks the tool's words: %q, %v", b, rerr)
 	}
 }
 
@@ -258,7 +267,7 @@ func TestOnPodGPUFault(t *testing.T) {
 	if got := faulty() - before; got != 1 {
 		t.Errorf("faulty probes counted %v", got)
 	}
-	if e := event(rec); !strings.Contains(e, "Warning "+eventGPUFault) || !strings.Contains(e, "GPU-bad") {
+	if e := event(rec); !strings.Contains(e, "Warning "+eventGPUFault.String()) || !strings.Contains(e, "GPU-bad") {
 		t.Errorf("event %q", e)
 	}
 
@@ -300,8 +309,8 @@ func TestRestoreFailureCarriesGPUFaults(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { writeRestoreFailure(w, c.err) }))
 		_, err := postRestore(context.Background(), srv.Client(), srv.URL, RestoreRequest{CheckpointID: "c0"})
 		srv.Close()
-		if err == nil || !strings.Contains(err.Error(), "exit status 1") {
-			t.Fatalf("%s: %v", name, err)
+		if err == nil || strings.Contains(err.Error(), "exit status 1") {
+			t.Fatalf("%s: %v, want the failure without the cause's text", name, err)
 		}
 		f := onFaultyGPU(err)
 		switch {

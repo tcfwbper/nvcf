@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/sirupsen/logrus"
 )
 
@@ -142,7 +143,7 @@ func tokenGuard(mode AuthMode, token string, log *logrus.Logger) func(http.Handl
 			}
 			entry.Warn("Rejected unauthenticated request")
 			w.Header().Set("WWW-Authenticate", "Bearer")
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			fail(w, http.StatusUnauthorized, codeUnauthorized, report.Msg("unauthorized"))
 		})
 	}
 }
@@ -158,7 +159,7 @@ func denyAll(next http.Handler) http.Handler {
 		}
 		metrics.AgentAuthTotal.WithLabelValues(authMissing).Inc()
 		w.Header().Set("WWW-Authenticate", "Bearer")
-		http.Error(w, "unauthorized: agent has no token configured", http.StatusUnauthorized)
+		fail(w, http.StatusUnauthorized, codeUnauthorized, report.Msg("unauthorized: agent has no token configured"))
 	})
 }
 

@@ -35,8 +35,9 @@ type groupRestoreHarness struct {
 	srv      *httptest.Server
 	ckpts    map[string]*CheckpointMetadata
 	failCkpt string
-	// failText is failCkpt's restore error (default: CRIU's).
-	failText string
+	// failErr is failCkpt's restore error (default: CRIU's), replied as
+	// the agent replies it (writeRestoreFailure).
+	failErr error
 	// failOther fails more checkpoints, each with its error.
 	failOther map[string]string
 	// spans are the checkpoints' restore-span-ms on their nodes.
@@ -96,15 +97,15 @@ func (h *groupRestoreHarness) restore(w http.ResponseWriter, r *http.Request) {
 	h.requests = append(h.requests, req)
 	h.mu.Unlock()
 	if text, ok := h.failOther[req.CheckpointID]; ok {
-		http.Error(w, "restore failed: "+text, http.StatusInternalServerError)
+		writeRestoreFailure(w, errors.New("restore failed: "+text))
 		return
 	}
 	if req.CheckpointID == h.failCkpt {
-		text := h.failText
-		if text == "" {
-			text = "criu-v2 restore: exit status 1"
+		err := h.failErr
+		if err == nil {
+			err = &toolError{Tool: "criu", Step: "restore", Code: sig("CRIU_RESTORE_FAILED"), Exit: 1, err: errors.New("exit status 1")}
 		}
-		http.Error(w, "restore failed: "+text, http.StatusInternalServerError)
+		writeRestoreFailure(w, fmt.Errorf("restore failed: %w", err))
 		return
 	}
 	// The placeholder's work volume.
@@ -156,7 +157,7 @@ func (h *groupRestoreHarness) restore(w http.ResponseWriter, r *http.Request) {
 	}
 	v, err := sess.awaitUnlock(r.Context(), quietFabricLog())
 	if err := openHeldGPUOnUnlock(req.GPUShareFabricSession, v, err, func() error { return nil }); err != nil {
-		http.Error(w, "restore failed: "+err.Error(), http.StatusInternalServerError)
+		writeRestoreFailure(w, fmt.Errorf("restore failed: %w", err))
 		return
 	}
 	_ = json.NewEncoder(w).Encode(&RestoreResult{NewPodName: req.PlaceholderPodName})
@@ -330,7 +331,7 @@ func TestGroupRestore_NIXLNodeRefusalWithACompanion(t *testing.T) {
 	}
 	h := newGroupRestoreHarness(t, ckpts)
 	h.failCkpt = "c0"
-	h.failText = fmt.Errorf("%w: %w", errCheckpointUnavailable, errNIXLResumeUnavailable).Error()
+	h.failErr = fmt.Errorf("%w: %w", errNIXLResumeUnavailable, errCheckpointUnavailable)
 	groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "etcd": "10.1.0.15"})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -464,7 +465,7 @@ func learnedSpanForANewRank(t *testing.T, c0Span string, want int64, learned boo
 func TestGroupRestore_NIXLResumeUnavailableIsNotRun(t *testing.T) {
 	h := newGroupRestoreHarness(t, groupCkpts())
 	h.failCkpt = "c1"
-	h.failText = fmt.Errorf("%w: %w", errCheckpointUnavailable, errNIXLResumeUnavailable).Error()
+	h.failErr = fmt.Errorf("%w: %w", errNIXLResumeUnavailable, errCheckpointUnavailable)
 	kc := groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -484,7 +485,7 @@ func TestGroupRestore_NIXLResumeUnavailableIsNotRun(t *testing.T) {
 func TestGroupRestore_NIXLNodeRefusalReachesTheRecordAsOne(t *testing.T) {
 	h := newGroupRestoreHarness(t, groupCkpts())
 	h.failCkpt = "c1"
-	h.failText = fmt.Errorf("%w: %w", errCheckpointUnavailable, errNIXLResumeUnavailable).Error()
+	h.failErr = fmt.Errorf("%w: %w", errNIXLResumeUnavailable, errCheckpointUnavailable)
 	groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -514,7 +515,7 @@ func TestGroupRestore_NIXLRefusalDoesNotMaskAnotherFailure(t *testing.T) {
 	}
 	h := newGroupRestoreHarness(t, ckpts)
 	h.failCkpt = "c1"
-	h.failText = fmt.Errorf("%w: %w", errCheckpointUnavailable, errNIXLResumeUnavailable).Error()
+	h.failErr = fmt.Errorf("%w: %w", errNIXLResumeUnavailable, errCheckpointUnavailable)
 	h.failOther = map[string]string{"c2": "criu-v2 restore: exit status 1"}
 	groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11", "new-2": "10.1.0.12"})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

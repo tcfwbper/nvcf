@@ -30,6 +30,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/criu/mountinfo"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
 // excludeArgsForMountpoints converts a list of absolute container-side
@@ -152,11 +153,9 @@ func archiveOverlayDir(src, outFile string, excludeMountpoints, excludeGlobs []s
 	}
 	args = append(args, ".")
 	cmd := exec.Command("tar", args...) //nolint:gosec // args are internally constructed (PIDs/paths), not user input
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := runCaptured(context.Background(), "tar", "tar", cmd); err != nil {
 		_ = os.Remove(partial)
-		return fmt.Errorf("tar (-C %s): %w (stderr: %s)", src, err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("tar (-C %s): %w", src, err)
 	}
 	if err := os.Rename(partial, outFile); err != nil {
 		_ = os.Remove(partial)
@@ -215,15 +214,15 @@ func mirrorIntoMntns(ctx context.Context, srcDiff string, placeholderPID int, ex
 		if err != nil {
 			return err
 		}
-		var stderr strings.Builder
-		src.Stderr = &stderr
+		stderr := toollog.NewCapture(0)
+		src.Stderr = stderr.Err()
 		if serr := src.Start(); serr != nil {
 			return fmt.Errorf("src tar (-C %s): %w", srcDiff, serr)
 		}
 		n, err = extractTar(out, d, o)
 		_, _ = io.Copy(io.Discard, out)
 		if werr := src.Wait(); werr != nil && err == nil {
-			err = fmt.Errorf("src tar (-C %s): %w (stderr: %s)", srcDiff, werr, strings.TrimSpace(stderr.String()))
+			err = fmt.Errorf("src tar (-C %s): %w", srcDiff, toolFailed(ctx, "tar", "tar", werr, stderr))
 		}
 		if err != nil {
 			return fmt.Errorf("replay %s: %w", srcDiff, err)
@@ -322,10 +321,8 @@ func tarMount(srcPID int, mp, outFile string, exclude []string, log *logrus.Entr
 	args = append(args, ".")
 	cmd := exec.Command("tar", args...) //nolint:gosec // args are internally constructed (PIDs/paths), not user input
 	cmd.ExtraFiles = []*os.File{dir}
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("tar (-C %s): %w (stderr: %s)", src, err, stderr.String())
+	if err := runCaptured(context.Background(), "tar", "tar", cmd); err != nil {
+		return fmt.Errorf("tar (-C %s): %w", src, err)
 	}
 	if log != nil {
 		var size int64

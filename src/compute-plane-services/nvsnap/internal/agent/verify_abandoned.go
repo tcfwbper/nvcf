@@ -17,7 +17,6 @@ package agent
 
 import (
 	"context"
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +26,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/fnstatus"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 // groupAbandonedKey is when a capture being verified was found with its
@@ -69,7 +69,8 @@ func (c *criuAutoRestorer) abandonVerify(ctx context.Context, key, ns string, no
 		if d["state"] != criuGroupStateVerifying || d["sourceNamespace"] != ns || d[groupAbandonedKey] != "" {
 			return false // verified, captured again, or marked by another agent
 		}
-		d[groupAbandonedKey], d["reason"] = now.UTC().Format(time.RFC3339), abandonReason(ns, d)
+		d[groupAbandonedKey] = now.UTC().Format(time.RFC3339)
+		setFailure(d, "reason", abandonReason(ns, d))
 		marked = true
 		data = make(map[string]string, len(d))
 		for k, v := range d {
@@ -89,13 +90,14 @@ func (c *criuAutoRestorer) abandonVerify(ctx context.Context, key, ns string, no
 // namespace ns: what happens to its configuration next. Within its capture
 // attempts the next deployment captures it again (groupRecaptures); past
 // them only the record's retirement once idle (record_retire.go) does.
-func abandonReason(ns string, d map[string]string) string {
-	next := "the configuration's next deployment captures it again"
+func abandonReason(ns string, d map[string]string) report.Safe {
+	next := report.Msg("the configuration's next deployment captures it again")
 	if n, _ := strconv.Atoi(d["captures"]); n >= criuGroupMaxCaptures {
-		next = fmt.Sprintf("the configuration has used its %d capture attempts and starts cold until this record is retired, %d days after its last use",
-			criuGroupMaxCaptures, int(idleRecordAge/(24*time.Hour)))
+		next = report.Join(report.Msg("the configuration has used its"), report.Int(criuGroupMaxCaptures),
+			report.Msg("capture attempts and starts cold until this record is retired,"), report.Int(int(idleRecordAge/(24*time.Hour))),
+			report.Msg("days after its last use"))
 	}
-	return fmt.Sprintf("abandoned: namespace %s was removed before a restore of this capture served; %s", ns, next)
+	return report.Join(codeRecordAbandoned.Safe(), report.Msg("abandoned: namespace"), report.Name(ns), report.Msg("was removed before a restore of this capture served;"), next)
 }
 
 // observeAbandoned records a capture abandoned before its verification:

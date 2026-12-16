@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
@@ -132,8 +133,13 @@ func TestEndPeerReset(t *testing.T) {
 	if err := a.endPeerReset(ctx, r, true, false, "/x"); err != nil || unlocks != 1 {
 		t.Fatal("a source without outside connections was unlocked")
 	}
-	if args := netUnlockCmd(ctx, "/criu-bundle/criu", "/ck").Args; strings.Join(args, " ") !=
-		"nsenter --net=/proc/self/fd/3 -- /criu-bundle/criu net-unlock -D /ck -o net-unlock-source.log" {
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
+	work, werr := toollog.NewWork(ctx, "net-unlock")
+	if werr != nil {
+		t.Fatal(werr)
+	}
+	if args := netUnlockCmd(ctx, "/criu-bundle/criu", "/ck", work).Args; strings.Join(args, " ") !=
+		"nsenter --net=/proc/self/fd/3 -- /criu-bundle/criu net-unlock -D /ck -W "+work.Dir()+" -o net-unlock-source.log" {
 		t.Errorf("net-unlock argv %v", args)
 	}
 }

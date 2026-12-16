@@ -91,7 +91,7 @@ func TestSettleSource_UnsyncedOpenIsNotLeftSuspended(t *testing.T) {
 	if !errors.Is(err, errResumeStalled) || errors.Is(err, errSourceLeftSuspended) {
 		t.Errorf("settleSource = %v; want stalled, not left suspended", err)
 	}
-	if sourceMustBeReplacedText(err.Error()) {
+	if replacedAcrossTheWire(err) {
 		t.Errorf("an unsynced open replaces the instance: %v", err)
 	}
 	var g suspendGuard

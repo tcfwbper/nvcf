@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -123,7 +124,7 @@ func (c *criuAutoRestorer) sweepRestoreRecords(onNode map[types.UID]bool) {
 // errRestoreUnverified marks a pod whose claim could not be checked yet
 // (the capture record or the namespace unreadable): nothing is done for
 // it now, and it is checked again on its next event.
-var errRestoreUnverified = errors.New("cannot verify the restore yet")
+var errRestoreUnverified = report.Sentinel(report.NewCode("RESTORE_UNVERIFIED"), report.Msg("cannot verify the restore yet"))
 
 // loneRestoreRefusal returns why pod may not restore checkpoint id on its
 // own, "" when it may, or errRestoreUnverified when that cannot be told.

@@ -11,32 +11,44 @@ package agent
 // NICs, so each node runs one rails pod: it serves the node's checkpoint
 // directory, and runs the node's fetches beside the server.
 //
-// The agent hands a fetch to the pod through files in the checkpoint
-// directory, which both mount: <dir>/.rails-jobs/<job>.args holds the
+// The agent hands a fetch to the pod through files in the jobs directory,
+// which both mount (RailsConfig.JobsDir, JobsHostDir): <job>.args holds the
 // fetch's arguments, one per line. The pod's loop renames it to .run,
 // starts nvstor-peer, writes its pid to .pid, its stdout (the --json line)
-// to .out and its exit code to .exit. A .cancel file stops it. No exec into
-// the pod, no permission beyond creating the pod.
+// to .out, its stderr to .log and its exit code to .exit. A .cancel file
+// stops it. No exec into the pod, no permission beyond creating the pod.
+//
+// The fetch's output is tool output, and the pod serves the checkpoint
+// directory to other nodes: the jobs directory is a directory of its own,
+// under and around no served directory (CheckToolLogDir, and the chart's
+// loops), mounted by the agent and the rails pod alone. The agent removes
+// .out and .log as it reads them, keeping a failed fetch's stdout and
+// stderr in the tool log.
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// railsJobsDir is the jobs directory under the checkpoint directory.
-const railsJobsDir = ".rails-jobs"
+// legacyRailsJobsDir is where agents before RailsConfig.JobsDir kept the
+// jobs: under the checkpoint directory, which the rails pod serves
+// (removed with the stale jobs at startup).
+const legacyRailsJobsDir = ".rails-jobs"
 
 // railsJobPoll is how often the agent looks for a job's result, and
 // railsJobPodCheck how often it checks the pod running it is still there.
@@ -47,10 +59,13 @@ var (
 
 // railsPodScript is the rails pod's command: nvstor-peer serve in the
 // background ("$0" "$@"), and the loop that runs the jobs in jobsDir (the
-// pod's path) until it exits.
+// pod's path) until it exits. The jobs directory is 0700 and a job's own
+// files are made 0600 (umask 077 in a subshell) before the fetch writes
+// them; the fetch itself, and what it fetches, keep the pod's umask.
 func railsPodScript(jobsDir string) string {
 	return `J=` + jobsDir + `
 mkdir -p "$J" || exit 1
+chmod 700 "$J" || exit 1
 ulimit -l unlimited 2>/dev/null
 "$0" "$@" &
 S=$!
@@ -64,6 +79,7 @@ while kill -0 $S 2>/dev/null; do
       IFS='
 '
       set -f
+      (umask 077; : >"$j.out"; : >"$j.log"; : >"$j.pid"; : >"$j.code")
       "$0" $(cat "$j.run") >"$j.out" 2>"$j.log" &
       echo $! >"$j.pid"
       wait $!
@@ -83,6 +99,9 @@ done
 wait $S`
 }
 
+// railsJobsDir is the agent's path of the jobs directory.
+func (a *Agent) railsJobsDir() string { return a.config.Rails.JobsDir }
+
 // railsJob is one fetch handed to this node's rails pod.
 type railsJob struct {
 	dir string // the agent's path of the jobs directory
@@ -99,7 +118,7 @@ func (a *Agent) submitRailsJob(checkpointID string, args []string) (railsJob, er
 	if _, err := rand.Read(b[:]); err != nil {
 		return railsJob{}, err
 	}
-	j := railsJob{dir: filepath.Join(a.config.CheckpointDir, railsJobsDir), id: checkpointID + "-" + hex.EncodeToString(b[:])}
+	j := railsJob{dir: a.railsJobsDir(), id: checkpointID + "-" + hex.EncodeToString(b[:])}
 	if err := os.MkdirAll(j.dir, 0o700); err != nil {
 		return railsJob{}, err
 	}
@@ -127,9 +146,33 @@ func (j railsJob) remove() {
 	}
 }
 
+// readJobOutput reads a job's output file, without following a symlink,
+// within toollog.MaxBytes; nil when it cannot.
+func readJobOutput(path string) []byte {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0) //nolint:gosec // a job file the agent named
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+	b, _ := io.ReadAll(io.LimitReader(f, toollog.MaxBytes))
+	return b
+}
+
+// keepJobOutput keeps a failed fetch's stdout and stderr, as read, in one
+// tool log of ctx's record, and returns its ref (zero when both are
+// empty). The log keeps the head and end of what is past MaxBytes.
+func keepJobOutput(ctx context.Context, out, stderr []byte) report.LogRef {
+	if len(out) == 0 && len(stderr) == 0 {
+		return report.LogRef{}
+	}
+	b := make([]byte, 0, len(out)+len(stderr)+32)
+	b = append(append(append(b, "== stdout ==\n"...), out...), "\n== stderr ==\n"...)
+	return toollog.WriteBytes(ctx, "nvstor-peer-fetch.log", append(b, stderr...))
+}
+
 // errRailsPodGone marks a fetch whose rails pod ended or was deleted
 // before it finished.
-var errRailsPodGone = errors.New("the rails pod running the fetch is gone")
+var errRailsPodGone = report.Sentinel(report.NewCode("RAILS_POD_GONE"), report.Msg("the rails pod running the fetch is gone"))
 
 // waitRailsJob waits for job, run by rails pod pod, to end and reads its
 // result. On timeout or a cancelled ctx it asks the pod to stop the fetch.
@@ -141,16 +184,17 @@ func (a *Agent) waitRailsJob(ctx context.Context, pod string, j railsJob, timeou
 	lastPodCheck := time.Now()
 	for {
 		if code, err := os.ReadFile(j.path(".exit")); err == nil {
-			out, _ := os.ReadFile(j.path(".out"))
+			// The fetch's output leaves the served directory as it is read.
+			out, log := readJobOutput(j.path(".out")), readJobOutput(j.path(".log"))
+			_ = os.Remove(j.path(".out"))
+			_ = os.Remove(j.path(".log"))
 			exit, cerr := strconv.Atoi(strings.TrimSpace(string(code)))
 			if cerr != nil {
-				return nil, fmt.Errorf("rails fetch %s: exit code %q", j.id, strings.TrimSpace(string(code)))
+				return nil, &logFileError{err: report.New(codeRailsFetchFailed, report.Msg("exit code unreadable")), ref: keepJobOutput(ctx, out, log)}
 			}
-			res, perr := parseFetchOutput(exit, string(out), "")
+			res, perr := parseFetchOutput(ctx, exit, string(out), "")
 			if perr != nil {
-				if log, _ := os.ReadFile(j.path(".log")); len(log) > 0 {
-					perr = fmt.Errorf("%w; log: %s", perr, truncate(strings.TrimSpace(string(log)), 400))
-				}
+				perr = &logFileError{err: perr, ref: keepJobOutput(ctx, out, log)}
 			}
 			return res, perr
 		}
@@ -179,7 +223,7 @@ func (a *Agent) waitRailsJob(ctx context.Context, pod string, j railsJob, timeou
 // writing into its checkpoint directory: neither its files nor the
 // directory may be touched until it ends (EnsureLocal does not fall
 // through to another tier).
-var errRailsFetchRunning = errors.New("the cancelled rails fetch may still be running")
+var errRailsFetchRunning = report.Sentinel(report.NewCode("RAILS_FETCH_RUNNING"), report.Msg("the cancelled rails fetch may still be running"))
 
 // railsStopWait bounds the wait for a cancelled fetch to end; past it the
 // rails pod is deleted, which ends the fetch with it. Variables for tests.
@@ -244,7 +288,7 @@ func (a *Agent) waitRailsJobGone(ctx context.Context, pod string, j railsJob) bo
 // parseFetchOutput reads a nvstor-peer fetch's result from its exit code
 // and its --json line (the last line of out). reason names how it ended
 // when it printed nothing (a signal).
-func parseFetchOutput(exit int, out, reason string) (*railsFetchResult, error) {
+func parseFetchOutput(ctx context.Context, exit int, out, reason string) (*railsFetchResult, error) {
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	var res railsFetchResult
 	if err := json.Unmarshal([]byte(strings.TrimSpace(lines[len(lines)-1])), &res); err != nil {
@@ -259,7 +303,42 @@ func parseFetchOutput(exit int, out, reason string) (*railsFetchResult, error) {
 		if res.Error != nil {
 			msg = *res.Error
 		}
-		return nil, fmt.Errorf("nvstor-peer fetch exited %d (%s): %s", exit, kind, msg)
+		e := report.New(codeRailsFetchFailed, report.KV("exit", report.Int(exit)), report.KV("kind", railsErrorKind(kind).Safe()))
+		if msg != "" {
+			e = e.WithRefs(toollog.WriteBytes(ctx, "nvstor-peer-fetch", []byte(msg)))
+		}
+		return nil, e
 	}
 	return &res, nil
+}
+
+// The kinds of nvstor-peer's error_kind (nvstor-peer outcome.rs,
+// ErrorKind::as_str), as codes: the field is tool output, so its text is
+// never passed on, and a kind not on the list is railsKindUnrecognized.
+var (
+	railsKindOther        = report.NewCode("RAILS_KIND_OTHER")
+	railsKindUsage        = report.NewCode("RAILS_KIND_USAGE")
+	railsKindAuth         = report.NewCode("RAILS_KIND_AUTH")
+	railsKindUnavailable  = report.NewCode("RAILS_KIND_UNAVAILABLE")
+	railsKindIntegrity    = report.NewCode("RAILS_KIND_INTEGRITY")
+	railsKindDestination  = report.NewCode("RAILS_KIND_DESTINATION")
+	railsKindUnrecognized = report.NewCode("RAILS_KIND_UNRECOGNIZED")
+)
+
+func railsErrorKind(kind string) report.Code {
+	switch kind {
+	case "other":
+		return railsKindOther
+	case "usage":
+		return railsKindUsage
+	case "auth":
+		return railsKindAuth
+	case "unavailable":
+		return railsKindUnavailable
+	case "integrity":
+		return railsKindIntegrity
+	case "destination":
+		return railsKindDestination
+	}
+	return railsKindUnrecognized
 }

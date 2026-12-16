@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"os/exec"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +32,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -236,7 +236,7 @@ func (c *criuAutoRestorer) admitted(ctx context.Context, pod *corev1.Pod) bool {
 // errCheckpointUnavailable marks a restore that did not run: the
 // checkpoint could not be brought to the node. It says nothing about the
 // checkpoint itself.
-var errCheckpointUnavailable = errors.New("the checkpoint could not be brought to this node")
+var errCheckpointUnavailable = report.Sentinel(report.NewCode("CHECKPOINT_UNAVAILABLE"), report.Msg("the checkpoint could not be brought to this node"))
 
 // prefetch starts fetching the checkpoint of a placeholder scheduled on
 // this node, while its containers start: the restore finds it local.
@@ -436,6 +436,13 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		outcome = metrics.RestoreGPUFault
 	}
 	c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, outcome, err, 0, log)
+	// What the failure leaves on the record outlives the pod, deleted
+	// below (gpushare_evidence.go).
+	var evidence report.Safe
+	if groupKey != "" {
+		evidence = a.podEvidence(context.WithoutCancel(ctx), ns, pod, uid, log)
+	}
+	recordFailed := func(change func(map[string]string) bool) { record(withRestoreEvidence(evidence, change)) }
 	inPlace := false
 	switch {
 	case errors.Is(err, errNIXLResumeUnavailable):
@@ -443,15 +450,15 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		// stall (recordFailure). The pod starts cold in place, where a
 		// replacement could land on this node again.
 		log.WithError(err).Warn("CRIU auto-restore refused: this node cannot resume the pod's NIXL KV connector; the pod starts cold in place")
-		record(func(d map[string]string) bool { return recordFailure(d, id, false, err) })
+		recordFailed(func(d map[string]string) bool { return recordFailure(d, id, false, err) })
 		inPlace = a.coldInPlaceAllowed(context.WithoutCancel(ctx), ns, uid, kube, log)
 	case fault != nil:
 		log.WithError(err).Warn("CRIU auto-restore failed on a faulty GPU; it is not counted against the checkpoint, and the pod is deleted so its replacement restores again")
-		record(func(d map[string]string) bool { return recordGPUFault(d, id, fault) })
+		recordFailed(func(d map[string]string) bool { return recordGPUFault(d, id, fault) })
 	case errors.Is(err, errCheckpointUnavailable):
 		log.WithError(err).Warn("CRIU auto-restore did not run; deleting the pod so its replacement tries again")
-		record(func(d map[string]string) bool { return recordFailure(d, id, false, err) })
-	case c.failedRestoreBlocks(context.WithoutCancel(ctx), groupKey, id, err, log):
+		recordFailed(func(d map[string]string) bool { return recordFailure(d, id, false, err) })
+	case c.failedRestoreBlocks(context.WithoutCancel(ctx), groupKey, id, err, evidence, log):
 		log.WithError(err).Error("CRIU auto-restore failed; blocking the checkpoint and deleting the pod so its replacement starts fresh")
 		if merr := c.markFailed(context.WithoutCancel(ctx), id, err); merr != nil {
 			log.WithError(merr).Error("CRIU auto-restore: could not record the failed checkpoint; its next pods will try it again")
@@ -474,10 +481,9 @@ func (a *Agent) criuFailedNamespace() string {
 // markFailed records id in the blocked list.
 func (c *criuAutoRestorer) markFailed(ctx context.Context, id string, cause error) error {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
-	reason := time.Now().UTC().Format(time.RFC3339) + " " + cause.Error()
-	if len(reason) > 1024 {
-		reason = reason[:1024]
-	}
+	// What the agent may say of the error (its Codes and tool logs),
+	// bounded to 1 KiB.
+	reason := time.Now().UTC().Format(time.RFC3339) + " " + report.SafeOf(cause, codeRestoreFailed).Cut(1000).String()
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		cm, err := cms.Get(ctx, criuRestoreFailedConfigMap, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
@@ -679,8 +685,8 @@ func (c *criuAutoRestorer) considerReservePIDs(ctx context.Context, pod *corev1.
 	}
 	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if out, err := exec.CommandContext(rctx, "nsenter", criuReservePIDArgs(int(info.PID))...).CombinedOutput(); err != nil { //nolint:gosec // fixed command; the pid comes from the runtime
-		log.WithError(err).WithField("output", strings.TrimSpace(string(out))).Warn("CRIU restore: cannot raise the placeholder's next pid")
+	if err := runCaptured(rctx, "nsenter", "reserve-pids", exec.CommandContext(rctx, "nsenter", criuReservePIDArgs(int(info.PID))...)); err != nil { //nolint:gosec // fixed command; the pid comes from the runtime
+		log.WithError(err).Warn("CRIU restore: cannot raise the placeholder's next pid")
 		c.attempted.Delete("reserve-pids/" + string(pod.UID))
 		return
 	}

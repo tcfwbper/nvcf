@@ -112,7 +112,7 @@ func pathVarGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for k, v := range mux.Vars(r) {
 			if err := validRouteVar(k, v); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
+				failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 				return
 			}
 		}

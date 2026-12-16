@@ -5,10 +5,13 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"fmt"
+	"sync"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,8 +26,15 @@ func (v DataFSVerdict) Allowed() bool {
 	return v.Result == DataFSOnImageAllowed || v.Result == DataFSUnknownAllowed
 }
 
-// dataFSEventMessageMax bounds the event message (the API caps it at 1 KiB).
-const dataFSEventMessageMax = 1000
+// DataFSEventReason is the reason of the node event a blocked verdict v
+// records: NvsnapPrivateDirUnsafe for a private directory the agent cannot
+// use, NvsnapDataOnImageFS otherwise.
+func DataFSEventReason(v DataFSVerdict) string {
+	if v.Result == DataFSPrivateDirUnsafe {
+		return eventPrivateDirUnsafe.String()
+	}
+	return eventDataFSBlocked.String()
+}
 
 // RecordDataFSBlockedEvent records a Warning Event on the node when the
 // guard blocks the agent. A blocked agent runs nothing, so its refusal must
@@ -36,18 +46,18 @@ func RecordDataFSBlockedEvent(ctx context.Context, kc kubernetes.Interface, node
 	if node == "" {
 		return errors.New("no node name (NODE_NAME unset)")
 	}
-	msg := fmt.Sprintf("nvsnap-agent will not run (%s): %s", v.Result, v.Reason)
-	if len(msg) > dataFSEventMessageMax {
-		msg = msg[:dataFSEventMessageMax]
-	}
+	// The verdict's reason names paths and can carry what a mount's
+	// options held: it is kept in the tool log on the node, and the event
+	// names it.
+	msg := dataFSFailure(v).Safe().Cut(eventMessageMax)
 	now := metav1.NewTime(time.Now())
 	ev := &corev1.Event{
 		ObjectMeta: metav1.ObjectMeta{GenerateName: node + ".nvsnap-data-fs.", Namespace: metav1.NamespaceDefault},
 		// Nodes are cluster-scoped; the kubelet records their events in
 		// "default" with the node's name as UID, and so does this.
 		InvolvedObject: corev1.ObjectReference{Kind: "Node", Name: node, UID: types.UID(node)},
-		Reason:         "NvsnapDataOnImageFS",
-		Message:        msg,
+		Reason:         DataFSEventReason(v),
+		Message:        msg.String(),
 		Type:           corev1.EventTypeWarning,
 		Source:         corev1.EventSource{Component: "nvsnap-agent", Host: node},
 		FirstTimestamp: now,
@@ -71,4 +81,47 @@ func RecoverWhileBlocked(ctx context.Context, cfg Config, kc kubernetes.Interfac
 	if kc != nil {
 		go a.recoverInterruptedSources(ctx, log.WithField("subsys", "capture-marker"))
 	}
+}
+
+// dataFSFailure is the blocked verdict v as a Failure: DATA_FS_BLOCKED,
+// its result, and the tool log keeping the verdict whole (its reason, its
+// directories), written once per verdict.
+func dataFSFailure(v DataFSVerdict) report.Failure {
+	dataFSLogOnce.Do(func() {
+		if b, err := json.Marshal(v); err == nil {
+			dataFSLogRef = toollog.WriteBytes(context.Background(), "data-fs", b)
+		}
+	})
+	f := report.Fail(codeDataFSBlocked, report.Msg("nvsnap-agent will not run ("), dataFSResult(v.Result), report.Msg(")"))
+	if !dataFSLogRef.IsZero() {
+		f.Refs = []report.LogRef{dataFSLogRef}
+		f.Detail = report.Join(f.Detail, dataFSLogRef.Safe())
+	}
+	return f
+}
+
+var (
+	dataFSLogOnce sync.Once
+	dataFSLogRef  report.LogRef
+)
+
+// dataFSResult is a verdict's result as Safe text.
+func dataFSResult(r string) report.Safe {
+	switch r {
+	case DataFSOK:
+		return report.Msg(DataFSOK)
+	case DataFSShared:
+		return report.Msg(DataFSShared)
+	case DataFSOnImage:
+		return report.Msg(DataFSOnImage)
+	case DataFSOnImageAllowed:
+		return report.Msg(DataFSOnImageAllowed)
+	case DataFSUnknown:
+		return report.Msg(DataFSUnknown)
+	case DataFSUnknownAllowed:
+		return report.Msg(DataFSUnknownAllowed)
+	case DataFSPrivateDirUnsafe:
+		return report.Msg(DataFSPrivateDirUnsafe)
+	}
+	return report.Msg("other")
 }

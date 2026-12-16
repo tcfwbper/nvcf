@@ -4,16 +4,17 @@
 package agent
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/sirupsen/logrus"
-
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
 // exitError is a real *exec.ExitError (status 1).
@@ -44,45 +45,53 @@ func quiesceNeverDrained(attempts int) string {
 var suspendArgs = []string{"--timeout-ms", "120000", "--store", "/nvsnap-gpushare", "--ckpt-dir", "/nvsnap-gpushare",
 	"--fabric-map", "/nvsnap-gpushare/.fabric-s1", "suspend", "1", "934", "1150", "1152", "1154", "1156"}
 
-// TestToolError_LeadsWithWhatFailed: the busy pid, and how often, comes
-// first and survives a group record's cut of one member's error, where the
-// command line and the last lines (all "resume: ok") used to fill it.
-func TestToolError_LeadsWithWhatFailed(t *testing.T) {
-	err := &toolError{args: suspendArgs, err: exitError(t), out: quiesceNeverDrained(480)}
+// toolErrorOf is the toolError of a run of the GPU tool with args that
+// ended with err, having printed out (on stderr), as runTool makes it:
+// the output goes to the tool log of ctx's record.
+func toolErrorOf(ctx context.Context, args []string, err error, out string) *toolError {
+	c := toollog.NewCapture(toolOutputMax)
+	_, _ = c.Err().Write([]byte(out))
+	return toolFailed(ctx, gpushareToolName, toolVerb(args), err, c)
+}
+
+// toolLogCtx configures the tool log under a temp dir for the test and
+// returns a context of record rec.
+func toolLogCtx(t *testing.T, rec string) (context.Context, string) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Cleanup(toollog.Configure(dir, "n0"))
+	return toollog.WithRecord(t.Context(), rec), dir
+}
+
+// TestToolError_CodeNotOutput: a failed run's error is its Code, its exit
+// and where the output is; the output itself is only in the tool log. The
+// busy pid's line is the Code a group record keeps, where the command line
+// and the last lines (all "resume: ok") used to fill it.
+func TestToolError_CodeNotOutput(t *testing.T) {
+	ctx, _ := toolLogCtx(t, "ckpt-1")
+	out := quiesceNeverDrained(480)
+	err := toolErrorOf(ctx, suspendArgs, exitError(t), out)
 	msg := err.Error()
-	want := "nvsnap-gpu-suspend suspend: exit status 1: pid=1152 quiesce: err busy (GPU work did not drain) (480 times)"
-	if !strings.HasPrefix(msg, want) {
-		t.Fatalf("error starts %q, want %q", msg[:min(len(msg), len(want)+40)], want)
+	if !strings.HasPrefix(msg, "nvsnap-gpu-suspend suspend failed: GPUSHARE_BUSY exit=1 log=n0/ckpt-1/suspend.") {
+		t.Fatalf("error %q, want the tool, the step, the code, the exit and the log", msg)
 	}
-	if !strings.Contains(memberFailure("ns/rank-0", "500 Internal Server Error: checkpoint failed: CRIU dump failed (criu-v2): gpushare suspend: "+msg), "err busy (GPU work did not drain) (480 times)") {
-		t.Error("a group record's cut of the member's error loses the busy pid")
+	if strings.Contains(msg, "pid=") || strings.Contains(msg, "--store") {
+		t.Errorf("the error quotes the output or the command: %q", msg)
 	}
-	if !strings.Contains(msg, "(command: nvsnap-gpu-suspend --timeout-ms 120000") || !strings.Contains(msg, "; output: pid=") {
-		t.Errorf("error lost the command or the output's last lines: %q", msg)
+	if report.CodeOf(err, codeInternal) != sig("GPUSHARE_BUSY") {
+		t.Errorf("code %v", report.CodeOf(err, codeInternal))
+	}
+	f := memberFailure(report.NamespacedName("ns", "rank-0"), report.FailureOf(fmt.Errorf("checkpoint failed: %w", err), codeCheckpointFailed))
+	if !strings.Contains(f.String(), "GPUSHARE_BUSY") || strings.Contains(f.String(), "pid=") {
+		t.Errorf("a group record of the member's error: %q", f)
+	}
+	b, rerr := os.ReadFile(toollog.Path(err.LogRef))
+	if rerr != nil || string(b) != out {
+		t.Errorf("the tool log holds %d of %d bytes: %v", len(b), len(out), rerr)
 	}
 	var ee *exec.ExitError
 	if !errors.As(err, &ee) {
 		t.Error("the exit error is not reachable through the tool error")
-	}
-}
-
-func TestToolFailures(t *testing.T) {
-	cases := map[string]struct{ out, want string }{
-		"none":     {"pid=1 quiesce: ok quiesced\npid=1 resume: ok resumed\n", ""},
-		"distinct": {"pid=1 remap /in: err not in the fabric map\nremap failed; pids left SIGSTOPped\n", "pid=1 remap /in: err not in the fabric map | remap failed; pids left SIGSTOPped"},
-		"rollback": {"rolling back 2 pid(s) to RUNNING\nsuspend failed and so did the rollback\n", "rolling back 2 pid(s) to RUNNING | suspend failed and so did the rollback"},
-	}
-	for name, c := range cases {
-		if got := toolFailures(c.out); got != c.want {
-			t.Errorf("%s: %q, want %q", name, got, c.want)
-		}
-	}
-	var many strings.Builder
-	for i := 0; i < toolFailureMax+3; i++ {
-		many.WriteString("pid=" + strings.Repeat("1", i+1) + " load: err out of memory\n")
-	}
-	if got := toolFailures(many.String()); !strings.HasSuffix(got, "| 3 more") {
-		t.Errorf("more than %d distinct lines: %q, want a count of the rest", toolFailureMax, got)
 	}
 }
 
@@ -102,40 +111,13 @@ func TestToolVerb(t *testing.T) {
 // TestSuspendFailure_ToolError: a toolError still tells a rollback that
 // failed (left suspended) from one that worked.
 func TestSuspendFailure_ToolError(t *testing.T) {
-	ok := &toolError{args: suspendArgs, err: exitError(t), out: quiesceNeverDrained(2)}
+	ok := toolErrorOf(t.Context(), suspendArgs, exitError(t), quiesceNeverDrained(2))
 	if errors.Is(suspendFailure(ok), errSourceLeftSuspended) {
 		t.Error("a suspend that rolled back reads as left suspended")
 	}
-	bad := &toolError{args: suspendArgs, err: exitError(t), out: "rolling back 4 pid(s) to RUNNING\n" + suspendRollbackFailed + "\n"}
+	bad := toolErrorOf(t.Context(), suspendArgs, exitError(t), "rolling back 4 pid(s) to RUNNING\n"+suspendRollbackFailed+"\n")
 	if !errors.Is(suspendFailure(bad), errSourceLeftSuspended) {
 		t.Error("a suspend whose rollback failed does not read as left suspended")
-	}
-}
-
-// TestWriteToolOutput_KeptWithTheFailedCapture: the whole output of the
-// failed suspend is kept with the failed capture's logs.
-func TestWriteToolOutput_KeptWithTheFailedCapture(t *testing.T) {
-	root := t.TempDir()
-	dir := filepath.Join(root, "ckpt-1")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	out := quiesceNeverDrained(3)
-	err := errors.Join(errors.New("CRIU dump failed (criu-v2)"), &toolError{args: suspendArgs, err: exitError(t), out: out})
-	writeToolOutput(dir, err)
-	keepFailureLogs(root, dir, logrus.NewEntry(logrus.New()))
-	got, rerr := os.ReadFile(filepath.Join(root, failureLogsDir, "ckpt-1", "nvsnap-gpu-suspend-suspend.log"))
-	if rerr != nil {
-		t.Fatalf("the suspend's output was not kept: %v", rerr)
-	}
-	if string(got) != out {
-		t.Errorf("kept %d bytes, want the whole output (%d)", len(got), len(out))
-	}
-	// Another error: nothing written.
-	other := t.TempDir()
-	writeToolOutput(other, errors.New("criu dump: exit status 1"))
-	if ents, _ := os.ReadDir(other); len(ents) != 0 {
-		t.Errorf("wrote %d files for an error that is not the tool's", len(ents))
 	}
 }
 
@@ -146,12 +128,12 @@ func TestToolError_FDIdentityRefusalIsNamed(t *testing.T) {
 	out := "pid=1150 quiesce: err fd-identity-unavailable (kcmp denied: Operation not permitted; a seccomp profile " +
 		"without it?): NCCL's RDMA files and exported memory fds cannot be told from other files at the same numbers\n" +
 		"pid=1150 resume: ok resumed (0 multicast bind(s), 0 multicast mapping(s))\n"
-	err := &toolError{args: suspendArgs, err: exitError(t), out: out}
+	err := toolErrorOf(t.Context(), suspendArgs, exitError(t), out)
 	full := "500 Internal Server Error: checkpoint failed: CRIU dump failed (criu-v2): gpushare suspend: " + err.Error()
 	if got := metrics.Reason(full); got != "fd_identity" {
 		t.Errorf("reason %q, want fd_identity: %q", got, full)
 	}
-	if !strings.Contains(memberFailure("ns/rank-0", full), metrics.FDIdentityText) {
+	if !strings.Contains(memberFailure(report.NamespacedName("ns", "rank-0"), report.FailureOf(err, codeCheckpointFailed)).String(), "GPUSHARE_FD_IDENTITY") {
 		t.Error("a group record's cut of the member's error loses the named refusal")
 	}
 }

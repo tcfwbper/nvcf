@@ -25,6 +25,8 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelid"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 // The sharing keys of the fixtures: the NGC artifact the function's init
@@ -879,7 +881,7 @@ func TestModelVolume_RecentFailureLeavesPodAlone(t *testing.T) {
 	kc := fake.NewSimpleClientset()
 	m, _ := mvMutatorReader(t, modelvolume.ModeBlock, "", election.RoleFollower, kc)
 	uri := scoped("sr-fn", ngcFunctionKey)
-	if err := m.ModelVolume.RecordFailure(context.Background(), uri, "copy failed"); err != nil {
+	if err := m.ModelVolume.RecordFailure(context.Background(), uri, report.Msg("copy failed")); err != nil {
 		t.Fatal(err)
 	}
 	pod := ngcFunctionPod()

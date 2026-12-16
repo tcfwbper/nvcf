@@ -1000,6 +1000,7 @@ func TestLoneRestore_FailedRestoreRevokes(t *testing.T) {
 	useFakeEtcd(t, f)
 	pod := idPlaceholder("w-new", idNewIP)
 	kc := fake.NewSimpleClientset(rec, pod)
+	casConfigMaps(kc)
 	c := idAgent(kc, true).criuRestorer()
 	saved := restoreForRequest
 	t.Cleanup(func() { restoreForRequest = saved })
@@ -3267,6 +3268,10 @@ func TestLoneRestore_WaitsForATerminatingHolder(t *testing.T) {
 			rec.Data[identityHolderKey], rec.Data[identityGrantedKey], rec.Data[identityHandoffKey] = holderOf(old), holderOf(old), holderOf(old)
 			pod := idPlaceholder("w-new", idNewIP)
 			kc := fake.NewSimpleClientset(rec, old, pod)
+			// The real API server refuses a write from a stale read: without
+			// it, a failure-record write that read the record before the
+			// claim was released writes the claim back.
+			casConfigMaps(kc)
 			if gone {
 				go func() {
 					time.Sleep(400 * time.Millisecond)

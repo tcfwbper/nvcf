@@ -21,7 +21,6 @@ package agent
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/sirupsen/logrus"
 )
 
@@ -42,7 +42,7 @@ const (
 
 // errMXPauseRefused is an mx-pause that failed: a process still holds
 // RDMA outside ModelExpress, or its ModelExpress is too old to pause.
-var errMXPauseRefused = errors.New("ModelExpress could not release the worker's RDMA state")
+var errMXPauseRefused = report.Sentinel(report.NewCode("MX_PAUSE_REFUSED"), report.Msg("ModelExpress could not release the worker's RDMA state"))
 
 // gpushareMXSupported reports whether the GPU tool (its binary's text,
 // gpuToolText) has mx-pause and mx-resume. "" is false.
@@ -157,14 +157,14 @@ func pauseModelExpress(ctx context.Context, modelExpress bool, toolText string, 
 		return false, nil
 	}
 	t0 := time.Now()
-	out, err := gpushareMX(ctx, hostPID, "mx-pause", "", pids)
+	_, err = gpushareMX(ctx, hostPID, "mx-pause", "", pids)
 	if err != nil {
 		// Some processes may have paused before one refused: put them back.
 		resumeModelExpress(ctx, hostPID, "", pids, log)
 		return false, fmt.Errorf("%w: %w", errMXPauseRefused, err)
 	}
 	log.WithFields(logrus.Fields{"pids": pids, "duration": time.Since(t0).Round(time.Millisecond).String()}).
-		Info("gpushare: ModelExpress released its RDMA state for the capture: " + lastLines(out, 1))
+		Info("gpushare: ModelExpress released its RDMA state for the capture")
 	return true, nil
 }
 
@@ -174,13 +174,13 @@ func pauseModelExpress(ctx context.Context, modelExpress bool, toolText string, 
 // shares its weights with peers.
 func resumeModelExpress(ctx context.Context, hostPID int, host string, pids []int, log *logrus.Entry) {
 	t0 := time.Now()
-	out, err := gpushareMX(context.WithoutCancel(ctx), hostPID, "mx-resume", host, pids)
+	_, err := gpushareMX(context.WithoutCancel(ctx), hostPID, "mx-resume", host, pids)
 	l := log.WithFields(logrus.Fields{"pids": pids, "host": host, "duration": time.Since(t0).Round(time.Millisecond).String()})
 	if err != nil {
 		l.WithError(err).Warn("gpushare: ModelExpress did not resume; the worker serves, but no longer shares its weights with peers")
 		return
 	}
-	l.Info("gpushare: ModelExpress resumed: " + lastLines(out, 1))
+	l.Info("gpushare: ModelExpress resumed")
 }
 
 // sourceRunsOn reports whether a capture's source runs on after it: its

@@ -24,18 +24,20 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 // errLeaseExists is etcd refusing a LeaseGrant of an ID that is live:
 // another process holds the identity.
-var errLeaseExists = errors.New("etcd: lease already exists")
+var errLeaseExists = report.Sentinel(report.NewCode("LEASE_EXISTS"), report.Msg("etcd: lease already exists"))
 
 // errLeaseGrantAmbiguous is a LeaseGrant refused as a live ID by one
 // endpoint after an earlier endpoint may have granted it: the request
 // reached that endpoint and its answer was lost. The lease may be this
 // call's own grant, or another holder's; it is not known which, so it is
 // neither kept nor revoked: an unkept grant of ours expires within its TTL.
-var errLeaseGrantAmbiguous = errors.New("etcd: lease exists after a grant whose answer was lost; it may be this grant's")
+var errLeaseGrantAmbiguous = report.Sentinel(report.NewCode("LEASE_GRANT_AMBIGUOUS"), report.Msg("etcd: lease exists after a grant whose answer was lost; it may be this grant's"))
 
 // etcdCallTimeout bounds one gateway call.
 const etcdCallTimeout = 5 * time.Second

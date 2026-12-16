@@ -18,14 +18,14 @@
 #
 # Only nvsnap data directories are accepted: an --old-dir, once normalised,
 # must be named nvsnap-* or be one of checkpoints, cache, staging, overlays,
-# models, model-cache under a directory named nvsnap (the agent.dataRoot
+# models, model-cache, tool-logs, rails-jobs under a directory named nvsnap (the agent.dataRoot
 # layout), or under a root given with --old-data-root (a previous dataRoot
 # not named nvsnap; never a system, kubelet or runtime directory).
 #
 # The old directories are given, not assumed: read them from the previous
 # release (helm get values nvsnap -n nvsnap-system --all --revision <n>,
 # keys agent.hostPaths.{checkpoints,nvsnapCache,nvsnapStaging,nvsnapOverlays,
-# nvsnapModels} and agent.nodeModelCache.root).
+# nvsnapModels,toolLogs,railsJobs} and agent.nodeModelCache.root).
 #
 # Runs `kubectl debug node/<node>` with --image, which must have sh and du:
 # use the nvsnap agent image from your registry (SRC-07), not a public one.
@@ -60,7 +60,7 @@ done
 CHECK='
 import os, re, sys
 
-LAYOUT = {"checkpoints", "cache", "staging", "overlays", "models", "model-cache"}
+LAYOUT = {"checkpoints", "cache", "staging", "overlays", "models", "model-cache", "tool-logs", "rails-jobs"}
 
 def norm(p):
     p = re.sub("/+", "/", p)

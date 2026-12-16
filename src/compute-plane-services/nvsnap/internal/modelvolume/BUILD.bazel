@@ -9,6 +9,7 @@ go_library(
     importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume",
     visibility = ["//src/compute-plane-services/nvsnap:__subpackages__"],
     deps = [
+        "//src/compute-plane-services/nvsnap/internal/report",
         "@com_github_sirupsen_logrus//:logrus",
         "@io_k8s_api//batch/v1:batch",
         "@io_k8s_api//coordination/v1:coordination",
@@ -26,9 +27,13 @@ go_test(
     srcs = [
         "modelvolume_test.go",
         "reaper_test.go",
+        "record_guard_test.go",
     ],
+    # record_guard_test.go reads the package's sources.
+    data = [":go_srcs"],
     embed = [":modelvolume"],
     deps = [
+        "//src/compute-plane-services/nvsnap/internal/report",
         "@io_k8s_api//batch/v1:batch",
         "@io_k8s_api//core/v1:core",
         "@io_k8s_api//storage/v1:storage",

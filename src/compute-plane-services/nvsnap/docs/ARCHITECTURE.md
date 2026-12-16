@@ -571,6 +571,21 @@ replacements (3 each), starting cold from then on (`criu_group.go`).
 A checkpoint holds the captured processes' memory, which may include tokens,
 keys and request data.
 
+A failure's evidence on a group record (section 10) holds none of the
+workload's text: of its logs, termination messages, events and probes it keeps
+failure signatures from a fixed catalogue, where each log is (namespace, pod,
+UID, container, run), an event's reason, type, count and container (never its
+message), and a probe's shape (`internal/agent/tenant_text.go`). nvsnap's
+own failures reach the record, its Kubernetes events, its HTTP replies and its
+span statuses as codes, constant text and a reference to the tool log on the node
+(`internal/report`, `internal/toollog`): a tool's output and an error's text never
+do ([What a failure says](design/FAILURE-VISIBILITY.md#what-a-failure-says)). The
+agent's log and span attributes, which take its own text, go through a small
+redactor (`internal/redact`) as defense in depth. `internal/agent/sink_guard_test.go`
+fails the build on a sink written around its type, a tool's output sent anywhere
+but the tool log, a log read outside `scanTenantLog`, or a termination's or
+event's message read outside `tenant_text.go`.
+
 ## 10. Failure modes and recovery
 
 | Failure | What nvsnap does | Code |
@@ -585,6 +600,23 @@ keys and request data.
 | A liveness probe would restart a pod during a capture | The webhook widens probes too tight to survive the freeze, on pods a capture may freeze; an instance with a tighter probe is not captured | `internal/webhook/liveness.go` `livenessBudgetPatches`; `criu_group_guard.go` `freezeTolerated` |
 | The captured pod's model volume is missing at restore | The instance starts cold | `internal/webhook/model_volume.go` `placeholderModelPatches` |
 | An agent rollout during a capture | Captures do not start until every agent runs one revision; an agent that restarts mid-capture fails it (section 8) | `criu_group_guard.go` `agentsSettled`; `criu_group_recover.go` `recoverInterruptedCaptures` |
+
+Failure evidence: a failed capture (`criu_group.go` `captureFailed`), a
+`gpushare-failed` mark and its clearing (`criu_fallback.go`), and a failed,
+not-run or faulty-GPU restore of a pod with a group record
+(`criu_auto_restore.go` `restore`, `restored_watch.go` `failRestored`) keep, under
+their own key (`captureEvidence`, `gpushareEvidence`, `fallbackEvidence`,
+`restoreEvidence`), JSON of at most 16 KiB that outlives the namespace and the
+agent: the lead pod's last failed termination (its status read again at the
+failure), probe shapes, last 20 events, and scans of up to 3 containers' logs
+(where each is, and the failure signatures it shows; section 9). A preflight refusal (`recordRefusal`) and a
+capture whose agent restarted (`recoverInterruptedCaptures`) keep none. The reads run in parallel within one
+5 s budget before the failed pods are replaced. A restore of a pod without a
+group record keeps none. The NvsnapFunction's reason names the keys
+(`internal/fnstatus` `withEvidence`). Code: `internal/agent/gpushare_evidence.go`
+`podsFailureEvidence`; details and a `jq` reader: the runbook's "Failure
+evidence on the record" ([RUNBOOK.md](operate/RUNBOOK.md)) and
+[CRIU-CAPTURE-FALLBACK.md](design/CRIU-CAPTURE-FALLBACK.md).
 
 Starting cold in place (`internal/agent/cold_start.go`, `cmd/nvsnap-idle`):
 a lone placeholder's idle program is given the workload's argv (the pod's

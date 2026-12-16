@@ -1,0 +1,28 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "toollog",
+    srcs = [
+        "keep.go",
+        "toollog.go",
+        "work.go",
+    ],
+    importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog",
+    visibility = ["//src/compute-plane-services/nvsnap:__subpackages__"],
+    deps = ["//src/compute-plane-services/nvsnap/internal/report"],
+)
+
+go_test(
+    name = "toollog_test",
+    srcs = [
+        "bounds_test.go",
+        "capture_join_test.go",
+        "keep_names_test.go",
+        "resolve_test.go",
+        "toollog_test.go",
+        "work_bounds_test.go",
+        "work_test.go",
+    ],
+    embed = [":toollog"],
+    deps = ["//src/compute-plane-services/nvsnap/internal/report"],
+)

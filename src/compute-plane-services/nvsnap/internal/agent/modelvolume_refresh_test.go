@@ -242,7 +242,12 @@ func TestModelVolumeController_RefreshNeedsIndexAndSwitch(t *testing.T) {
 	c.deltaScan = func(string, time.Time) (int, int64, string, bool, error) { return 0, 0, "", false, nil }
 	r0 := warmFixture(t, c, "node-a", 0, 1)
 	c.Handle(ctx, r0)
-	time.Sleep(50 * time.Millisecond)
+	// Finish the index check before replacing the scanner.
+	waitUntil(t, "warm rank scan complete", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return !c.inflight["warm:"+string(r0.UID)]
+	})
 	if a := podAnn(t, kc, r0); a[modelvolume.CacheRankReadyAnnotation] != "" {
 		t.Errorf("no index, no stamps: %v", a)
 	}

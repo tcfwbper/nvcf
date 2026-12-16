@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/sirupsen/logrus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -71,7 +72,8 @@ type GroupRestoreMemberResult struct {
 	OldIP        string         `json:"oldIp,omitempty"`
 	NewIP        string         `json:"newIp,omitempty"`
 	Result       *RestoreResult `json:"result,omitempty"`
-	Error        string         `json:"error,omitempty"`
+	// Failure is the member's failure: its Code and tool logs.
+	Failure report.Failure `json:"failure,omitzero"`
 	// GPUFaults are the faulty GPUs the member's restore failed on.
 	GPUFaults []gpuFault `json:"gpuFaults,omitempty"`
 }
@@ -316,7 +318,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 			defer mu.Unlock()
 			res.Members[i].Result = r
 			if err != nil {
-				res.Members[i].Error = err.Error()
+				res.Members[i].Failure = report.FailureOf(err, codeRestoreFailed)
 				if f := onFaultyGPU(err); f != nil {
 					res.Members[i].GPUFaults = f.Faults
 				}
@@ -340,7 +342,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 		if !awaitRestored(ctx, members, ranks, done) {
 			mu.Lock()
 			for _, i := range companions {
-				res.Members[i].Error = companionNotRestored
+				res.Members[i].Failure = companionNotRestored
 				finished[i] = true
 			}
 			mu.Unlock()
@@ -365,10 +367,11 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	ex := <-exchanged
 	res.Fabric.Exchanged, res.Fabric.Handles = ex.Exchanged, ex.Handles
 
-	var failed []string
+	var failed []memberFailed
 	for _, m := range res.Members {
-		if m.Error != "" {
-			failed = append(failed, memberFailure(m.Pod, m.Error))
+		if !m.Failure.IsZero() {
+			ns, name, _ := strings.Cut(m.Pod, "/")
+			failed = append(failed, memberFailed{report.NamespacedName(ns, name), m.Failure})
 		}
 	}
 	if len(failed) == 0 {
@@ -398,9 +401,9 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 		// checkpoint is not at fault. The members' errors are strings, so
 		// the sentinel is wrapped here, for recordFailure to count a node
 		// refusal rather than a stall.
-		return res, fmt.Errorf("%w: %w: %w", errCheckpointUnavailable, errNIXLResumeUnavailable, membersFailed("group restore", res.Session, len(res.Members), failed))
+		return res, fmt.Errorf("%w: %w: %w", errCheckpointUnavailable, errNIXLResumeUnavailable, membersFailed(report.Msg("group restore"), res.Session, len(res.Members), failed))
 	}
-	failure := &groupRestoreFailure{err: membersFailed("group restore", res.Session, len(res.Members), failed)}
+	failure := &groupRestoreFailure{err: membersFailed(report.Msg("group restore"), res.Session, len(res.Members), failed)}
 	var faults []gpuFault
 	for _, m := range res.Members {
 		faults = append(faults, m.GPUFaults...)
@@ -422,8 +425,16 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 // are the target pods to replace; nothing has been restored yet.
 type addressCollision struct{ Pods []string }
 
-func (e *addressCollision) Error() string {
-	return "target pods " + strings.Join(e.Pods, ", ") + " got addresses other pods of the instance had at capture"
+func (e *addressCollision) Error() string { return e.Safe().String() }
+
+// Safe names the pods.
+func (e *addressCollision) Safe() report.Safe {
+	pods := make([]report.Safe, len(e.Pods))
+	for i, p := range e.Pods {
+		ns, name, _ := strings.Cut(p, "/")
+		pods[i] = report.NamespacedName(ns, name)
+	}
+	return report.Join(report.Msg("target pods"), report.List(pods...), report.Msg("got addresses other pods of the instance had at capture"))
 }
 
 // groupRestoreFailure is a group restore that ran and failed: the
@@ -436,6 +447,9 @@ type groupRestoreFailure struct {
 }
 
 func (e *groupRestoreFailure) Error() string { return e.err.Error() }
+
+// Safe is the failure's.
+func (e *groupRestoreFailure) Safe() report.Safe { return report.SafeOf(e.err, codeRestoreFailed) }
 
 func (e *groupRestoreFailure) Unwrap() []error {
 	if e.fault != nil {
@@ -454,34 +468,32 @@ func nixlResumeUnavailable(members []GroupRestoreMemberResult) bool {
 	refused := false
 	for _, m := range members {
 		switch {
-		case m.Error == "":
-		case strings.Contains(m.Error, errNIXLResumeUnavailable.Error()):
+		case m.Failure.IsZero():
+		case errors.Is(m.Failure.Err(), errNIXLResumeUnavailable):
 			refused = true
-		case !abortedByAPeer(m.Error):
+		case !abortedByAPeer(m.Failure):
 			return false
 		}
 	}
 	return refused
 }
 
-// companionNotRestored is the error of a companion (a member without GPU
-// state) not restored because a GPU rank of its instance did not.
-const companionNotRestored = "not restored: a GPU rank of the instance did not restore"
+// companionNotRestored is the failure of a companion (a member without
+// GPU state) not restored because a GPU rank of its instance did not.
+var companionNotRestored = report.Fail(codeCompanionNotRestore, report.Msg("not restored: a GPU rank of the instance did not restore"))
 
-// abortedByAPeer reports whether a member's restore error (text from its
-// agent) says it failed because another member did; a companion that was
-// never launched for a rank's failure counts.
-func abortedByAPeer(e string) bool {
-	return strings.Contains(e, "aborted: another pod of the instance failed to restore") ||
-		strings.Contains(e, "the other pods did not finish restoring") ||
-		e == companionNotRestored
+// abortedByAPeer reports whether a member's restore failure (by its Code,
+// from its agent) says it failed because another member did; a companion
+// that was never launched for a rank's failure counts.
+func abortedByAPeer(f report.Failure) bool {
+	return f.Code == codeGroupAborted || f.Code == codeCompanionNotRestore
 }
 
 // allRefusedAsRestored reports whether every member refused the restore
 // because its pod already runs a GPU workload.
 func allRefusedAsRestored(members []GroupRestoreMemberResult) bool {
 	for _, m := range members {
-		if !strings.Contains(m.Error, errNotPlaceholder.Error()) {
+		if !errors.Is(m.Failure.Err(), errNotPlaceholder) {
 			return false
 		}
 	}
@@ -541,7 +553,7 @@ func ensureLocalOn(ctx context.Context, client *http.Client, base, id string) er
 	b, _ := io.ReadAll(io.LimitReader(eresp.Body, 512))
 	_ = eresp.Body.Close()
 	if eresp.StatusCode != http.StatusNoContent && eresp.StatusCode != http.StatusOK {
-		return fmt.Errorf("ensure-local: %s: %s", eresp.Status, strings.TrimSpace(string(b)))
+		return fmt.Errorf("ensure-local: %w", peerBodyFailure(ctx, "ensure-local", eresp.StatusCode, b))
 	}
 	return nil
 }
@@ -624,12 +636,12 @@ func postRestore(ctx context.Context, client *http.Client, base string, req Rest
 		return nil, err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, peerBodyLimit(resp)))
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, gpuFaultFromHeader(resp.Header.Get(gpuFaultHeader), fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b))))
+		return nil, gpuFaultFromHeader(resp.Header.Get(gpuFaultHeader), peerBodyFailure(ctx, "group-restore", resp.StatusCode, b))
 	}
 	var r RestoreResult
 	if err := json.Unmarshal(b, &r); err != nil {
@@ -641,19 +653,20 @@ func postRestore(ctx context.Context, client *http.Client, base string, req Rest
 func (a *Agent) groupRestoreHandler(w http.ResponseWriter, r *http.Request) {
 	var req GroupRestoreRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("invalid request: %v", err), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
 	res, err := a.groupRestore(r.Context(), req, logrus.WithField("op", "group-restore"))
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil && res == nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
+	status := http.StatusOK
 	if err != nil {
-		w.WriteHeader(http.StatusBadGateway)
+		status = http.StatusBadGateway
 	}
-	_ = json.NewEncoder(w).Encode(res)
+	writeResult(w, status, res)
 }
 
 // awaitRestored reports whether every member in idx reports its restore

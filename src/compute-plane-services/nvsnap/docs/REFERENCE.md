@@ -101,7 +101,7 @@ where the files column says.
 | `nvsnap.io/model-capture-volume` | `CaptureVolumeAnnotation` (internal/modelvolume/modelvolume.go) | Names the pod volume the engine downloads into. |
 | `nvsnap.io/model-complete` | `CompleteLabel` (internal/modelvolume/modelvolume.go) | Is "true" on the writer claim once the download exited 0. |
 | `nvsnap.io/model-download-init` | `DownloadInitAnnotation` (internal/modelvolume/modelvolume.go) | On a writer names the init container whose exit 0 means the download completed. |
-| `nvsnap.io/model-failed` | `FailedAnnotation` (internal/modelvolume/modelvolume.go) | On the failure record carries the reason. |
+| `nvsnap.io/model-failed` | `FailedAnnotation` (internal/modelvolume/modelvolume.go) | On the failure record carries the failure's code and the ref of the tool log that holds its reason. |
 | `nvsnap.io/model-landing` | `LandingAnnotation` (internal/modelvolume/modelvolume.go) | On a pod records the mount path the model must appear at, for the agent's bind. |
 | `nvsnap.io/model-pending` | `PendingLabel` (internal/modelvolume/modelvolume.go) | Is "true" on a Block-mode reader that still needs the agent to bind the volume into its emptyDir. |
 | `nvsnap.io/model-role` | `RoleLabel` (internal/modelvolume/modelvolume.go) | Is writer \| reader on pods. |

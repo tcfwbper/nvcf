@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -74,7 +75,8 @@ func (c *criuAutoRestorer) recoverInterruptedCaptures(ctx context.Context, start
 			if d["state"] != criuGroupStateCapturing || d["startedAt"] != startedAt {
 				return false
 			}
-			d["state"], d["reason"] = criuGroupStateFailed, "the capturing agent restarted during the capture"
+			d["state"] = criuGroupStateFailed
+			setFailure(d, "reason", report.Join(codeCaptureAbandoned.Safe(), report.Msg("the capturing agent restarted during the capture")))
 			return true
 		}); err != nil {
 			log.WithError(err).Warn("CRIU group capture: cannot fail the interrupted capture's record")

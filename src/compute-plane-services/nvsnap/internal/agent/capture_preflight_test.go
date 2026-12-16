@@ -476,7 +476,8 @@ func TestProcessFindingsMPTCP(t *testing.T) {
 	})
 	fs := processFindings(proc, []int{41, 42}, "nats-0", "nats", 1<<40)
 	b := blocking(fs)
-	if len(b) != 1 || b[0].Check != "socket" || !strings.Contains(b[0].Detail, "process 42 (nats-server) holds MPTCP sockets (fd 6, fd 7)") {
+	if len(b) != 1 || b[0].Check != "socket" || !strings.Contains(b[0].Detail, "process 42 holds MPTCP sockets") ||
+		!strings.Contains(b[0].Detail, "(fd 6, fd 7)") || strings.Contains(b[0].Detail, "nats-server") {
 		t.Fatalf("want one socket block for process 42's fds 6 and 7: %+v", fs)
 	}
 	if _, ok := findingFor(fs, "memory"); !ok {

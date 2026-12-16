@@ -18,7 +18,6 @@ package agent
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -41,6 +40,8 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/hostlibs"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -49,8 +50,6 @@ const (
 	// (docker/agent/Dockerfile): the probe runs in the agent, not in
 	// the workload.
 	gpuProbeTool = "/criu-bundle/" + gpushareToolName
-	// eventGPUFault is the reason of the Warning event on the node.
-	eventGPUFault = "NvsnapGPUFault"
 	// gpuFaultHeader carries a failed restore's GPU faults (JSON) to the
 	// agent that asked for it: the error text alone is not to be parsed.
 	gpuFaultHeader = "X-Nvsnap-Gpu-Fault"
@@ -63,16 +62,30 @@ var gpuProbeTimeout = 30 * time.Second
 // gpuFaultErrors are the driver errors that make a GPU faulty: errors of
 // the hardware, never of the caller or of a GPU that is busy. MISMATCH is
 // the probe's own: the buffer read back differs from what was written.
-var gpuFaultErrors = map[string]bool{
-	"CUDA_ERROR_UNKNOWN":              true,
-	"CUDA_ERROR_ECC_UNCORRECTABLE":    true,
-	"CUDA_ERROR_HARDWARE_STACK_ERROR": true,
-	"CUDA_ERROR_ILLEGAL_INSTRUCTION":  true,
-	"CUDA_ERROR_ILLEGAL_ADDRESS":      true,
-	"CUDA_ERROR_LAUNCH_FAILED":        true,
-	"CUDA_ERROR_NVLINK_UNCORRECTABLE": true,
-	"CUDA_ERROR_SYSTEM_NOT_READY":     true,
-	"MISMATCH":                        true,
+var gpuFaultErrors = map[string]report.Safe{
+	"CUDA_ERROR_UNKNOWN":              report.Msg("CUDA_ERROR_UNKNOWN"),
+	"CUDA_ERROR_ECC_UNCORRECTABLE":    report.Msg("CUDA_ERROR_ECC_UNCORRECTABLE"),
+	"CUDA_ERROR_HARDWARE_STACK_ERROR": report.Msg("CUDA_ERROR_HARDWARE_STACK_ERROR"),
+	"CUDA_ERROR_ILLEGAL_INSTRUCTION":  report.Msg("CUDA_ERROR_ILLEGAL_INSTRUCTION"),
+	"CUDA_ERROR_ILLEGAL_ADDRESS":      report.Msg("CUDA_ERROR_ILLEGAL_ADDRESS"),
+	"CUDA_ERROR_LAUNCH_FAILED":        report.Msg("CUDA_ERROR_LAUNCH_FAILED"),
+	"CUDA_ERROR_NVLINK_UNCORRECTABLE": report.Msg("CUDA_ERROR_NVLINK_UNCORRECTABLE"),
+	"CUDA_ERROR_SYSTEM_NOT_READY":     report.Msg("CUDA_ERROR_SYSTEM_NOT_READY"),
+	"MISMATCH":                        report.Msg("MISMATCH"),
+	gpuNoDevice:                       report.Msg(gpuNoDevice),
+}
+
+// gpuProbeSteps are the steps the probe names (nvsnap-gpu-suspend.c,
+// probe): a verdict naming another is no verdict.
+var gpuProbeSteps = map[string]report.Safe{
+	"init":    report.Msg("init"),
+	"count":   report.Msg("count"),
+	"device":  report.Msg("device"),
+	"context": report.Msg("context"),
+	"alloc":   report.Msg("alloc"),
+	"write":   report.Msg("write"),
+	"read":    report.Msg("read"),
+	"free":    report.Msg("free"),
 }
 
 // gpuNoDevice is the driver offering no device for the GPU: a fault only
@@ -87,9 +100,26 @@ type gpuFault struct {
 	Error string `json:"error"`
 }
 
-func (f gpuFault) String() string {
-	return fmt.Sprintf("%s on %s (%s: %s)", f.UUID, f.Node, f.Step, f.Error)
+// probeStep is step as the probe names it, "unnamed step" for another.
+func probeStep(step string) report.Safe {
+	if s, ok := gpuProbeSteps[step]; ok {
+		return s
+	}
+	return report.Msg("unnamed step")
 }
+
+// Safe is "<uuid> on <node> (<step>: <error>)", each checked: a fault
+// can come from another node's header.
+func (f gpuFault) Safe() report.Safe {
+	step := probeStep(f.Step)
+	cerr, ok := gpuFaultErrors[f.Error]
+	if !ok {
+		cerr = report.Msg("(not-a-fault)")
+	}
+	return report.Join(report.UID(f.UUID), report.Msg("on"), report.Name(f.Node), report.Msg("("), step, report.Msg(":"), cerr, report.Msg(")"))
+}
+
+func (f gpuFault) String() string { return f.Safe().String() }
 
 // gpuFaultError is a failure that happened on faulty GPUs: it says nothing
 // about a checkpoint or the gpushare library.
@@ -98,13 +128,22 @@ type gpuFaultError struct {
 	cause  error
 }
 
-func (e *gpuFaultError) Error() string {
-	s := make([]string, len(e.Faults))
+func (e *gpuFaultError) Error() string { return e.Safe().String() }
+
+// Safe is the cause's Safe text and the faults.
+func (e *gpuFaultError) Safe() report.Safe {
+	s := make([]report.Safe, len(e.Faults))
 	for i, f := range e.Faults {
-		s[i] = f.String()
+		s[i] = f.Safe()
 	}
-	return fmt.Sprintf("%v; on faulty GPU %s", e.cause, strings.Join(s, ", "))
+	return report.Join(codeGPUFault.Safe(), report.SafeOf(e.cause, codeRestoreFailed), report.Msg("; on faulty GPU"), report.List(s...))
 }
+
+// Code is GPU_FAULT: the failure is the GPU's.
+func (e *gpuFaultError) Code() report.Code { return codeGPUFault }
+
+// Refs are the cause's tool logs.
+func (e *gpuFaultError) Refs() []report.LogRef { return report.RefsOf(e.cause) }
 
 func (e *gpuFaultError) Unwrap() error { return e.cause }
 
@@ -125,7 +164,7 @@ func writeRestoreFailure(w http.ResponseWriter, err error) {
 			w.Header().Set(gpuFaultHeader, string(b))
 		}
 	}
-	http.Error(w, fmt.Sprintf("restore failed: %v", err), http.StatusInternalServerError)
+	writeFailure(w, http.StatusInternalServerError, report.FailureOf(err, codeRestoreFailed))
 }
 
 // gpuFaultFromHeader marks cause with the GPU faults another agent sent
@@ -134,8 +173,22 @@ func gpuFaultFromHeader(v string, cause error) error {
 	if v == "" {
 		return cause
 	}
+	var sent []gpuFault
+	if err := json.Unmarshal([]byte(v), &sent); err != nil {
+		return cause
+	}
+	// Only faults this agent would name itself: a fault, at a step the
+	// probe names or at none.
 	var faults []gpuFault
-	if err := json.Unmarshal([]byte(v), &faults); err != nil || len(faults) == 0 {
+	for _, f := range sent {
+		if _, ok := gpuProbeSteps[f.Step]; !ok {
+			f.Step = ""
+		}
+		if _, ok := gpuFaultErrors[f.Error]; ok {
+			faults = append(faults, f)
+		}
+	}
+	if len(faults) == 0 {
 		return cause
 	}
 	return &gpuFaultError{Faults: faults, cause: cause}
@@ -166,7 +219,11 @@ func probeVerdict(out string, runErr error, listed bool) gpuProbeVerdict {
 	if !ok || strings.ContainsAny(name, " \t") {
 		return gpuProbeVerdict{result: metrics.ProbeUnknown}
 	}
-	if gpuFaultErrors[name] || (name == gpuNoDevice && listed) {
+	// A step the probe does not name is not said: the fault is its error.
+	if _, ok := gpuProbeSteps[step]; !ok {
+		step = ""
+	}
+	if _, fault := gpuFaultErrors[name]; (fault && name != gpuNoDevice) || (name == gpuNoDevice && listed) {
 		return gpuProbeVerdict{result: metrics.ProbeFaulty, step: step, err: name}
 	}
 	return gpuProbeVerdict{result: metrics.ProbeUnknown}
@@ -237,6 +294,10 @@ func isCharDevice(path string) bool {
 	return unix.Stat(path, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFCHR
 }
 
+// gpuProbeOutputMax bounds what runGPUProbe keeps of the probe's stdout
+// and of its stderr: their ends.
+const gpuProbeOutputMax = 64 << 10
+
 // runGPUProbe runs tool's probe of GPU uuid with driver library lib, for
 // at most gpuProbeTimeout, and returns its output and its error (with its
 // stderr).
@@ -246,13 +307,20 @@ func runGPUProbe(ctx context.Context, tool, lib, uuid string) (string, error) {
 	cmd := exec.CommandContext(ctx, tool, "--libcuda", lib, "probe") //nolint:gosec // the agent's own tool and the host's driver library
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "CUDA_VISIBLE_DEVICES=" + uuid}
 	killGroupOnCancel(cmd)
-	var out, errOut bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errOut
+	// A probe's report is a few lines; a failure's output goes to the
+	// tool log.
+	c := toollog.NewCapture(gpuProbeOutputMax)
+	cmd.Stdout, cmd.Stderr = c.Out(), c.Err()
 	err := cmd.Run()
-	if err != nil && errOut.Len() > 0 {
-		err = fmt.Errorf("%w: %s", err, lastLines(errOut.String(), 4))
+	if err == nil && c.Cut() {
+		te := toolFailed(ctx, gpushareToolName, "probe", errToolStdoutCut, c)
+		te.Code, te.Exit = codeToolStdoutCut, 0
+		return c.Stdout(), te
 	}
-	return out.String(), err
+	if err != nil {
+		return c.Stdout(), toolFailed(ctx, gpushareToolName, "probe", err, c)
+	}
+	return c.Stdout(), nil
 }
 
 // hostLibcuda finds the host's driver library from the agent: under a GPU
@@ -423,8 +491,15 @@ func (a *Agent) probeGPUs(ctx context.Context, uuids []string, log *logrus.Entry
 			out, err := gpuProbeRun(ctx, u)
 			verdicts[i] = probeVerdict(out, err, listed[u])
 			if verdicts[i].result == metrics.ProbeUnknown {
-				log.WithError(err).WithFields(logrus.Fields{"gpu": u, "output": strings.TrimSpace(out)}).
-					Info("GPU probe: cannot tell whether the GPU works; the failure counts")
+				l := log.WithField("gpu", report.UID(u).String())
+				if err != nil {
+					l = l.WithError(err)
+				} else if out != "" {
+					// A report the agent cannot read: kept with the tool's
+					// logs, not quoted.
+					l = l.WithField("log", toollog.WriteBytes(ctx, "probe", []byte(out)).String())
+				}
+				l.Info("GPU probe: cannot tell whether the GPU works; the failure counts")
 			}
 		}()
 	}
@@ -440,7 +515,8 @@ func (a *Agent) probeGPUs(ctx context.Context, uuids []string, log *logrus.Entry
 		faults = append(faults, f)
 		log.WithFields(logrus.Fields{"gpu": f.UUID, "step": f.Step, "cudaError": f.Error}).
 			Warn("GPU probe: the GPU is faulty; a failure on it is not counted against nvsnap")
-		a.nodeEvent(true, eventGPUFault, "GPU %s failed a probe without nvsnap at %s: %s; pods placed on it fail", f.UUID, f.Step, f.Error)
+		a.nodeEvent(true, eventGPUFault, report.Msg("GPU"), report.UID(f.UUID), report.Msg("failed a probe without nvsnap at"),
+			probeStep(f.Step), report.Msg(":"), gpuFaultErrors[f.Error], report.Msg("; pods placed on it fail"))
 	}
 	return faults
 }

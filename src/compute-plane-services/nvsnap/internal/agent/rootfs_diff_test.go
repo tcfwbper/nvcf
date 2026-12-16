@@ -20,13 +20,18 @@ package agent
 import (
 	"archive/tar"
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
 var osExecCommand = exec.Command
@@ -478,5 +483,46 @@ func TestReplayDiffOpts_LeavesOutMountpointsAndAgentDirs(t *testing.T) {
 	}
 	if !o.skipXattr("trusted.overlay.opaque") || o.skipXattr("user.x") {
 		t.Error("xattr skips")
+	}
+}
+
+// A tar that fails with 128 MiB of stderr: the error quotes none of
+// it, and its tool log keeps a bounded part (toollog.MaxBytes), not the
+// whole: nothing holds megabytes on the failing capture.
+func TestArchiveOverlayDirBoundsTarStderr(t *testing.T) {
+	bin := t.TempDir()
+	logs := t.TempDir()
+	t.Cleanup(toollog.Configure(logs, "n0"))
+	pad := 4096
+	script := fmt.Sprintf("#!/bin/sh\nhead -c %d /dev/zero | tr '\\0' 'x' >&2\nprintf ' password=QzStraddle0123456789abcdef ' >&2\nhead -c %d /dev/zero | tr '\\0' 'y' >&2\nexit 2\n", pad, 128<<20)
+	if err := os.WriteFile(filepath.Join(bin, "tar"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	src := t.TempDir()
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	err := archiveOverlayDir(src, filepath.Join(t.TempDir(), "out.tar"), nil, nil, nil)
+	runtime.ReadMemStats(&after)
+	// 128 MiB of stderr is not held: what is allocated is about the
+	// tool log's bound (its head and its end), whatever the output.
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 5*toollog.MaxBytes {
+		t.Errorf("a failing tar with 128 MiB of stderr allocated %d bytes", alloc)
+	}
+	if err == nil {
+		t.Fatal("archiveOverlayDir: no error from a failing tar")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "QzStr") || strings.Contains(msg, "yyyy") || strings.Contains(msg, "xxxx") {
+		t.Errorf("error quotes the tool's output: %.300q", msg)
+	}
+	refs := report.RefsOf(err)
+	if len(refs) != 1 || !strings.Contains(msg, refs[0].String()) {
+		t.Fatalf("error %q does not name its tool log", msg)
+	}
+	fi, serr := os.Stat(toollog.Path(refs[0]))
+	if serr != nil || fi.Size() > toollog.MaxBytes+1024 || fi.Mode().Perm() != 0o600 {
+		t.Errorf("tool log %v: want at most %d bytes, mode 0600", fi, toollog.MaxBytes)
 	}
 }

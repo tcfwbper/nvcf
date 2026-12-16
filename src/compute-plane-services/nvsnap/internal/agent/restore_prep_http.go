@@ -22,9 +22,9 @@ package agent
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/gorilla/mux"
 )
 
@@ -41,29 +41,29 @@ import (
 func (a *Agent) startRestorePrepHandler(w http.ResponseWriter, r *http.Request) {
 	var req PrepRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("decode body: %v", err), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
 	if req.PodUID == "" || req.CaptureHash == "" {
-		http.Error(w, "podUID and captureHash are required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("podUID and captureHash are required"))
 		return
 	}
 	if a.prepJobs == nil {
 		// Agent constructed without a prep manager (test path or
 		// a deployment that left it disabled). Return 503 so the
 		// init container backs off rather than tight-looping.
-		http.Error(w, "restore-prep manager not initialized", http.StatusServiceUnavailable)
+		fail(w, http.StatusServiceUnavailable, codeUnavailable, report.Msg("restore-prep manager not initialized"))
 		return
 	}
 	if why := a.overlayScopeMismatch(r.Context(), req.PodUID, req.CaptureHash); why != "" {
 		if a.log != nil {
 			a.log.WithField("pod", req.PodUID).WithField("reason", why).Warn("restore prep refused")
 		}
-		http.Error(w, "restore prep refused: "+why, http.StatusForbidden)
+		fail(w, http.StatusForbidden, codeForbidden, report.Msg("restore prep refused: the capture is not of this pod's scope"))
 		return
 	}
 	status := a.prepJobs.Start(r.Context(), req)
-	respondJSON(w, http.StatusAccepted, status)
+	respondJSON(w, true, status)
 }
 
 // statusRestorePrepHandler handles GET /v1/restore/prep/{pod-uid}.
@@ -79,19 +79,19 @@ func (a *Agent) startRestorePrepHandler(w http.ResponseWriter, r *http.Request) 
 func (a *Agent) statusRestorePrepHandler(w http.ResponseWriter, r *http.Request) {
 	podUID := mux.Vars(r)["pod-uid"]
 	if podUID == "" {
-		http.Error(w, "pod-uid required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("pod-uid required"))
 		return
 	}
 	if a.prepJobs == nil {
-		http.Error(w, "restore-prep manager not initialized", http.StatusServiceUnavailable)
+		fail(w, http.StatusServiceUnavailable, codeUnavailable, report.Msg("restore-prep manager not initialized"))
 		return
 	}
 	status, ok := a.prepJobs.Status(podUID)
 	if !ok {
-		http.Error(w, "no prep job for pod-uid", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("no prep job for pod-uid"))
 		return
 	}
-	respondJSON(w, http.StatusOK, status)
+	respondJSON(w, false, status)
 }
 
 // cleanupRestorePrepHandler handles DELETE /v1/restore/prep/{pod-uid}.
@@ -101,7 +101,7 @@ func (a *Agent) statusRestorePrepHandler(w http.ResponseWriter, r *http.Request)
 func (a *Agent) cleanupRestorePrepHandler(w http.ResponseWriter, r *http.Request) {
 	podUID := mux.Vars(r)["pod-uid"]
 	if podUID == "" {
-		http.Error(w, "pod-uid required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("pod-uid required"))
 		return
 	}
 	if a.prepJobs == nil {
@@ -110,7 +110,7 @@ func (a *Agent) cleanupRestorePrepHandler(w http.ResponseWriter, r *http.Request
 	}
 	if err := a.prepJobs.Cleanup(podUID); err != nil {
 		a.log.WithError(err).WithField("podUID", podUID).Warn("cleanup prep")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

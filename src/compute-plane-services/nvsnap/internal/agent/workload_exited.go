@@ -33,16 +33,18 @@ import (
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 // errWorkloadExited marks a dump that failed because the workload's
 // process had ended.
-var errWorkloadExited = errors.New(metrics.WorkloadExitedText)
+var errWorkloadExited = report.Sentinel(codeWorkloadExited, report.Msg(metrics.WorkloadExitedText))
 
 // errNoGPUProcess is the error of a multi-node instance's pod that has no
 // process on the GPU under the gpushare library to capture.
 func errNoGPUProcess(session string) error {
-	return fmt.Errorf("gpushare: fabric session %s, but no process of this pod runs on the GPU under %s", session, gpushareLibName)
+	return report.New(codeNoGPUProcess, report.Msg("gpushare: fabric session"), report.Name(session),
+		report.Msg("but "+metrics.NoGPUProcessText+" under "+gpushareLibName))
 }
 
 // procStat is what the agent reads of a process's /proc/<pid>/stat.
@@ -118,36 +120,21 @@ func workloadExitedErr(err error, procBase string, pid int, start uint64) error 
 	return markWorkloadExited(err)
 }
 
-// workloadExitedReplaced is the text of a workload that exited during a
+// workloadExitedReplaced is said of a workload that exited during a
 // capture that had suspended it: the capture's driver replaces its pods
-// as it does a source it could not resume (sourceMustBeReplacedText).
+// as it does a source it could not resume (sourceMustBeReplaced).
 const workloadExitedReplaced = "the instance is replaced"
 
-// exitedError is a capture's err once the workload is known to have
-// exited during it, when err said the workload could not be resumed: the
-// workload's exit is the cause, and err's account of it is kept as what
-// the capture saw. It still matches err (errors.Is), so that its pods are
-// replaced as before.
-type exitedError struct {
-	msg   string
-	cause error
-}
-
-func (e *exitedError) Error() string   { return e.msg }
-func (e *exitedError) Unwrap() []error { return []error{errWorkloadExited, e.cause} }
-
 // markWorkloadExited marks err as the workload's exit. An err that said
-// the workload could not be resumed no longer says so: it exited.
+// the workload could not be resumed no longer says so: it exited. It
+// still matches err (errors.Is), so that its pods are replaced as before.
 func markWorkloadExited(err error) error {
 	if !errors.Is(err, errSourceLeftSuspended) {
 		return fmt.Errorf("%w: %w", errWorkloadExited, err)
 	}
-	saw := strings.ReplaceAll(err.Error(), errSourceLeftSuspended.Error()+": ", "")
-	saw = strings.ReplaceAll(saw, errSourceLeftSuspended.Error(), "")
-	return &exitedError{
-		msg:   fmt.Sprintf("%s (its process ended; the GPU tool, in its pid namespace, ended with it); %s; what the capture saw: %s", errWorkloadExited, workloadExitedReplaced, saw),
-		cause: err,
-	}
+	return report.New(codeWorkloadExitedReplaced,
+		report.Msg(metrics.WorkloadExitedText+" (its process ended; the GPU tool, in its pid namespace, ended with it); "+workloadExitedReplaced)).
+		Wrap(errors.Join(errWorkloadExited, err))
 }
 
 // workloadExitGrace bounds the wait for the workload's process to end
@@ -167,7 +154,7 @@ func toolLostWorkload(err error) bool {
 	if errors.As(te.err, &ee) && !ee.Exited() {
 		return true
 	}
-	return strings.Contains(te.out, "err no reply") || strings.Contains(te.out, "Connection reset by peer")
+	return te.hasCode(codeNoReply) || te.hasCode(codeConnReset)
 }
 
 // awaitEnded waits up to grace for process pid (started at start) to end.

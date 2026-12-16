@@ -33,6 +33,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/yaml"
@@ -417,16 +418,16 @@ func TestGpushareSyncOpen_ArgsAndSupport(t *testing.T) {
 // The tool says when it let the launches through before every node
 // resumed; the resume then fails as stalled (the workload runs).
 func TestResumeOutputErr(t *testing.T) {
-	if err := resumeOutputErr("pid=7 open: ok opened\nsync-open: every node resumed: launches let through\n"); err != nil {
+	if err := resumeOutputErr(t.Context(), "pid=7 open: ok opened\nsync-open: every node resumed: launches let through\n"); err != nil {
 		t.Errorf("synced open: %v", err)
 	}
-	if err := resumeOutputErr("thawed all pids\n"); err != nil {
+	if err := resumeOutputErr(t.Context(), "thawed all pids\n"); err != nil {
 		t.Errorf("plain resume: %v", err)
 	}
 	line := "sync-open: the driver answered abort (a node did not resume); " + openUnsyncedText
-	err := resumeOutputErr("pid=7 open: ok opened\n" + line + "\nthawed all pids\n")
-	if !errors.Is(err, errResumeStalled) || !strings.Contains(err.Error(), line) {
-		t.Errorf("unsynced open: %v; want stalled with the tool's line", err)
+	err := resumeOutputErr(t.Context(), "pid=7 open: ok opened\n"+line+"\nthawed all pids\n")
+	if !errors.Is(err, errResumeStalled) || !report.HasCode(err, codeOpenUnsynced) || strings.Contains(err.Error(), "driver answered") {
+		t.Errorf("unsynced open: %v; want stalled, coded, without the tool's line", err)
 	}
 }
 
@@ -451,14 +452,14 @@ func TestResumeSource_UnsyncedOpenIsStalled(t *testing.T) {
 	}
 	out += "sync-open: no verdict in /f/o after 180000 ms; " + openUnsyncedText + "\n"
 	err := settleSource(true, true, false, func() error { return resumeSource(t.Context(), 1, []int{7}, "/f", gpushareSyncOpenWait, log) })
-	if !errors.Is(err, errResumeStalled) || errors.Is(err, errSourceLeftSuspended) || !strings.Contains(err.Error(), "no verdict") {
-		t.Fatalf("unsynced resume: %v; want stalled with the tool's line, not left suspended", err)
+	if !errors.Is(err, errResumeStalled) || errors.Is(err, errSourceLeftSuspended) || !report.HasCode(err, codeOpenUnsynced) {
+		t.Fatalf("unsynced resume: %v; want stalled and coded, not left suspended", err)
 	}
 	// The stop failed after the suspend: the resume goes through the
 	// holder, which opens at once and says so.
 	out = "sync-open: only after stop; " + openUnsyncedText + "\nresume requested (signal 10)\nthawed all pids\n"
 	err = settleSource(true, true, false, func() error { return resumeSource(t.Context(), 1, []int{7}, "/f", gpushareSyncOpenWait, log) })
-	if !errors.Is(err, errResumeStalled) || errors.Is(err, errSourceLeftSuspended) || !strings.Contains(err.Error(), "only after stop") {
+	if !errors.Is(err, errResumeStalled) || errors.Is(err, errSourceLeftSuspended) || !report.HasCode(err, codeOpenUnsynced) {
 		t.Fatalf("resume through the holder: %v; want stalled, not left suspended", err)
 	}
 }

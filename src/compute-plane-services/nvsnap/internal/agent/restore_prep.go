@@ -43,6 +43,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 )
 
 // PrepState is the lifecycle of one per-pod overlay-prep job.
@@ -161,7 +162,7 @@ type PrepJobManager struct {
 // moved off the admission path.
 func NewPrepJobManager(prep preparer, log logrus.FieldLogger) *PrepJobManager {
 	if log == nil {
-		log = logrus.New()
+		log = redact.NewLogger()
 	}
 	return &PrepJobManager{prep: prep, log: log, workersPerJob: 16}
 }

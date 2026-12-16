@@ -68,11 +68,23 @@ const (
 	DataFSUnknown = "unknown"
 	// DataFSUnknownAllowed: as DataFSUnknown, with the escape hatch set.
 	DataFSUnknownAllowed = "unknown_allowed"
+	// DataFSPrivateDirUnsafe: a private directory (the tool log, the rails
+	// jobs) could not be made private (Config.SecurePrivateDirs); the
+	// agent does not run.
+	DataFSPrivateDirUnsafe = "private_dir_unsafe"
 )
 
 // DataFSResults lists every result, so that each series exists from the
 // first scrape and an alert on one does not misfire as absent.
-var DataFSResults = []string{DataFSOK, DataFSShared, DataFSOnImage, DataFSOnImageAllowed, DataFSUnknown, DataFSUnknownAllowed}
+var DataFSResults = []string{DataFSOK, DataFSShared, DataFSOnImage, DataFSOnImageAllowed, DataFSUnknown, DataFSUnknownAllowed, DataFSPrivateDirUnsafe}
+
+// PrivateDirsVerdict is the blocked verdict of a private directory that
+// could not be made private (err, from Config.SecurePrivateDirs): the
+// agent stays up and not ready, as for its data on the image filesystem,
+// rather than restart in a loop.
+func PrivateDirsVerdict(err error) DataFSVerdict {
+	return DataFSVerdict{Result: DataFSPrivateDirUnsafe, Reason: "a private directory cannot be made private: " + err.Error()}
+}
 
 // DataDir is one nvsnap data directory, as the agent sees it.
 type DataDir struct {
@@ -564,11 +576,11 @@ func readyHandler(w http.ResponseWriter, _ *http.Request) {
 // nvsnap-server's agent health check reads; liveness is a TCP check, so the
 // pod stays up, not ready, instead of restarting in a loop.
 func dataFSBlockedHandler(v DataFSVerdict) http.Handler {
-	body, _ := json.Marshal(v)
+	// The verdict's paths and reason stay in the tool log on the node: the
+	// reply names it (dataFSFailure).
+	f := dataFSFailure(v)
 	blocked := func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write(body)
+		writeFailure(w, http.StatusServiceUnavailable, f)
 	}
 	// Routed and instrumented like the running agent (RED metrics), with
 	// bounded route labels: /metrics, /health, /ready, and "/" for any
@@ -606,6 +618,7 @@ func (c Config) DataDirs() []DataDir {
 		{Name: "checkpoints", Path: c.CheckpointDir},
 		{Name: "cache", Path: c.RootfsCapture.CacheDir},
 		{Name: "overlays", Path: c.OverlayRoot},
+		{Name: "tool-logs", Path: c.toolLogDir()},
 	}
 	if c.ModelVolume.Enabled {
 		root := c.ModelVolume.HostRoot
@@ -616,6 +629,9 @@ func (c Config) DataDirs() []DataDir {
 	}
 	if c.NodeModelCache.Enabled {
 		dirs = append(dirs, DataDir{Name: "model-cache", Path: c.NodeModelCache.Root})
+	}
+	if c.Rails.Image != "" && c.Rails.JobsDir != "" {
+		dirs = append(dirs, DataDir{Name: "rails-jobs", Path: c.Rails.JobsDir})
 	}
 	return dirs
 }

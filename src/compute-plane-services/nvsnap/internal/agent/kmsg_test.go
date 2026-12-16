@@ -11,8 +11,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 )
 
 // kmsgRecord is one /dev/kmsg record: "prio,seq,usec,flags;message", then
@@ -133,10 +131,10 @@ func TestXidFaultError(t *testing.T) {
 	if !strings.Contains(msg, "3 line(s)") || !strings.Contains(msg, "PCI:0008:06:00") {
 		t.Errorf("error does not say what and how many: %q", msg)
 	}
-	if got := metrics.Reason("CRIU dump failed (criu-v2): " + msg); got != "gpu_xid" {
+	if got := metricReason(err, codeCheckpointFailed); got != "gpu_xid" {
 		t.Errorf("reason %q, want gpu_xid", got)
 	}
-	if sourceMustBeReplaced(err) || sourceMustBeReplacedText(msg) {
+	if sourceMustBeReplaced(err) || replacedAcrossTheWire(err) {
 		t.Error("a GPU fault replaces the workload's pods")
 	}
 	if !strings.Contains(xidFaultError(faults, true).Error(), "more") {

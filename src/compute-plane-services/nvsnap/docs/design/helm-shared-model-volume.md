@@ -705,12 +705,14 @@ succeeded Jobs, so the failure left no record and the readers waited
 out their 30 min deadline. The agent on the Job's node now opens the
 primary's root (1777) through the Job pod's kubelet mount, the writer
 waits until its landing is writable instead of crashing into the
-backoff, and a failed Job is recorded with its reason and the download
-container's last words, with the writer view retired and the primary
+backoff, and a failed Job is recorded with a code (`MODEL_DOWNLOAD_FAILED`)
+and the ref of a tool log on the agent's node that holds its reason and
+the download container's last words (the function's own init, so tenant
+text: it stays on the node), with the writer view retired and the primary
 claim kept for the retry. Readers already admitted hold views and wait
 on the completion marker; the Job's node now writes a failure marker
-next to it with the reason, the reader's wait init sees it through the
-view and logs the reason, and the agent recreates every waiting reader:
+next to it with the same code and ref, the reader's wait init sees it
+through the view and logs it, and the agent recreates every waiting reader:
 their landing is a read-only view, so a fallback download cannot run in
 place, and admitted again they see the failure record and keep their own
 download. The next writer removes the marker before it downloads. A successful retry

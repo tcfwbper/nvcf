@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelcache"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 // Streaming a model download in progress from the node that downloads it
@@ -386,7 +387,7 @@ type streamer struct {
 	mayWrite func() bool
 }
 
-var errHelperDownloads = errors.New("model cache: the pod downloads on its own")
+var errHelperDownloads = report.Sentinel(report.NewCode("HELPER_DOWNLOADS"), report.Msg("model cache: the pod downloads on its own"))
 
 type copied struct {
 	from  modelcache.LiveEntry // the source's file when it was copied

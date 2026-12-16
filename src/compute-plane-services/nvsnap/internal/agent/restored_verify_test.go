@@ -50,7 +50,8 @@ func TestRestoreServed(t *testing.T) {
 		{"one gone, past the deadline: left to verify", []corev1.Pod{restoredPod("a", now.Add(-restoredServeDeadline-time.Minute), time.Time{})}, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			served, why := restoreServed(tc.pods, uids, now)
+			served, w := restoreServed(tc.pods, uids, now)
+			why := w.String()
 			if served != tc.served || (tc.failsWith == "") != (why == "") || !strings.Contains(why, tc.failsWith) {
 				t.Errorf("restoreServed = %v, %q; want %v, %q", served, why, tc.served, tc.failsWith)
 			}

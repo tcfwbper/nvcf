@@ -16,16 +16,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/treecopy"
 	"io"
 	"net/http"
 	"net/url"
 	"sync"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/treecopy"
+
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -38,7 +39,7 @@ import (
 // errL2Unavailable reports that the checkpoint has no ready L2 copy, or
 // that L2 is not configured on this agent: not a failure, the caller
 // fetches from peers instead.
-var errL2Unavailable = errors.New("no ready L2 copy")
+var errL2Unavailable = report.Sentinel(report.NewCode("L2_UNAVAILABLE"), report.Msg("no ready L2 copy"))
 
 // l2CatalogTimeout bounds each catalog request of an L2 fetch.
 const l2CatalogTimeout = 15 * time.Second
@@ -90,8 +91,7 @@ func (a *Agent) fetchFromL2(ctx context.Context, checkpointID, localDir string) 
 	span.SetAttributes(attribute.String("nvsnap.checkpoint_id", checkpointID))
 	fail := func(err error) error {
 		if !errors.Is(err, errL2Unavailable) {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, "l2 fetch failed")
+			spanFailed(span, report.Join(report.Msg("l2 fetch failed"), report.SafeOf(err, codeInternal)))
 		}
 		return err
 	}

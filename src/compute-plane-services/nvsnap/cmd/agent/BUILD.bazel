@@ -13,6 +13,7 @@ go_library(
     deps = [
         "//src/compute-plane-services/nvsnap/internal/agent",
         "//src/compute-plane-services/nvsnap/internal/checkpointstore",
+        "//src/compute-plane-services/nvsnap/internal/redact",
         "//src/compute-plane-services/nvsnap/internal/treecopy",
         "@com_github_sirupsen_logrus//:logrus",
         "@io_k8s_client_go//kubernetes",
@@ -31,17 +32,32 @@ go_test(
     name = "agent_test",
     srcs = [
         "capture_write_test.go",
+        "chart_tool_log_test.go",
         "data_fs_blocked_test.go",
         "data_fs_env_test.go",
         "describe_exec_test.go",
         "pidns_exec_test.go",
+        "private_dirs_test.go",
         "removed_flags_test.go",
     ],
+    data = ["testdata/chart-tool-log-cases.json"],
     embed = [":agent_lib"],
     deps = [
         "//src/compute-plane-services/nvsnap/internal/agent",
         "@com_github_sirupsen_logrus//:logrus",
         "@com_github_sirupsen_logrus//hooks/test",
+        "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
+        "@io_k8s_client_go//kubernetes/fake",
         "@org_golang_x_sys//unix",
     ],
+)
+
+# Sources read by internal/agent's redaction guard (redact_guard_test.go).
+filegroup(
+    name = "go_srcs",
+    srcs = glob(
+        ["*.go"],
+        exclude = ["*_test.go"],
+    ),
+    visibility = ["//src/compute-plane-services/nvsnap/internal/agent:__pkg__"],
 )

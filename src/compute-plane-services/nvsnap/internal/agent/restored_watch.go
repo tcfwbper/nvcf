@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -185,15 +186,20 @@ func (c *criuAutoRestorer) failRestored(ctx context.Context, pod *corev1.Pod, re
 	}
 	id := ref.checkpoint
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "checkpoint": id})
-	// Only a record of this checkpoint is touched (recordFailure).
+	// Only a record of this checkpoint is touched (recordFailure), with
+	// the pod's evidence, which outlives it (gpushare_evidence.go).
+	var evidence report.Safe
+	if pod.Annotations[webhook.CRIUGroupAnnotation] != "" {
+		evidence = c.a.podsFailureEvidence(ctx, []*corev1.Pod{pod}, log)
+	}
 	if fault := onFaultyGPU(cause); fault != nil {
 		log.WithError(cause).Warn("CRIU restore failed after it ran, on a faulty GPU; it is not counted against the checkpoint, and the pod is deleted so its replacement restores again")
 		if key := pod.Annotations[webhook.CRIUGroupAnnotation]; key != "" {
-			if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool { return recordGPUFault(d, id, fault) }); err != nil && !apierrors.IsNotFound(err) {
+			if err := c.updateGroupRecord(ctx, key, withRestoreEvidence(evidence, func(d map[string]string) bool { return recordGPUFault(d, id, fault) })); err != nil && !apierrors.IsNotFound(err) {
 				log.WithError(err).Warn("CRIU restore: cannot update the group record")
 			}
 		}
-	} else if c.failedRestoreBlocks(ctx, pod.Annotations[webhook.CRIUGroupAnnotation], id, cause, log) {
+	} else if c.failedRestoreBlocks(ctx, pod.Annotations[webhook.CRIUGroupAnnotation], id, cause, evidence, log) {
 		log.WithError(cause).Error("CRIU restore failed after it ran; blocking the checkpoint and deleting the pod so its replacement starts fresh")
 		if err := c.markFailed(ctx, id, cause); err != nil {
 			log.WithError(err).Error("CRIU restore: could not block the checkpoint")

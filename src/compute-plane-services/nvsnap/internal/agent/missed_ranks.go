@@ -8,6 +8,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -22,9 +23,6 @@ const (
 	missedNotAdmitted = "not-admitted"
 	missedOptedOut    = "opted-out"
 )
-
-// eventNotAdmitted is the event on such a rank, once per pod.
-const eventNotAdmitted = "NvsnapNotAdmitted"
 
 // missedRanks returns the GPU pods of leader's instance of size ranks that
 // carry no nvsnap identity, with why. An instance of one pod has no other
@@ -64,11 +62,11 @@ func (c *criuAutoRestorer) reportMissed(missed map[*corev1.Pod]string, log *logr
 		fl := log.WithFields(logrus.Fields{"rank": p.Name, "reason": why})
 		if why == missedOptedOut {
 			fl.Warn("CRIU group capture: skipped; a rank of the instance opts out of nvsnap, so the instance cannot be captured")
-			c.a.podEvent(p, true, eventNotAdmitted, "this pod opts out of nvsnap (%s=%s); its instance cannot be captured", webhook.InjectLabel, webhook.InjectDisabled)
+			c.a.podEvent(p, true, eventNotAdmitted, report.Msg("this pod opts out of nvsnap ("+webhook.InjectLabel+"="+webhook.InjectDisabled+"); its instance cannot be captured"))
 			continue
 		}
 		fl.Warn("CRIU group capture: skipped; a rank of the instance was admitted without the nvsnap webhook (unreachable when the pod was created), so the instance cannot be captured until its pods are replaced")
-		c.a.podEvent(p, true, eventNotAdmitted, "this pod was admitted without the nvsnap webhook; its instance cannot be captured until its pods are replaced")
+		c.a.podEvent(p, true, eventNotAdmitted, report.Msg("this pod was admitted without the nvsnap webhook; its instance cannot be captured until its pods are replaced"))
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -202,10 +203,17 @@ type fakeRules struct {
 	fail    string
 }
 
+// ipFails is how nsenterRun reports ip failing with line on stderr: a
+// real command run through runCaptured, whose error holds no output.
+func ipFails(line string) error {
+	cmd := exec.Command("sh", "-c", `printf '%s\n' "$1" >&2; exit 2`, "sh", line)
+	return runCaptured(context.Background(), "nsenter", toolStep("ip"), cmd)
+}
+
 func (f *fakeRules) ns(_ int, argv ...string) error {
 	cmd := strings.Join(argv, " ")
 	if f.fail != "" && strings.Contains(cmd, f.fail) {
-		return errors.New("RTNETLINK answers: Operation not permitted")
+		return ipFails("RTNETLINK answers: Operation not permitted")
 	}
 	switch {
 	case argv[0] == "sysctl":
@@ -217,7 +225,7 @@ func (f *fakeRules) ns(_ int, argv ...string) error {
 		want := argv[4] + " " + strings.Join(argv[5:], " ")
 		i := slices.Index(f.rules, want)
 		if i < 0 {
-			return errors.New("RTNETLINK answers: " + errNoSuchRule)
+			return ipFails("RTNETLINK answers: No such file or directory")
 		}
 		f.rules = slices.Delete(f.rules, i, i+1)
 	}

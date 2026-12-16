@@ -18,6 +18,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 const uri = "hf://Qwen/Qwen2.5-32B-Instruct"
@@ -328,10 +330,10 @@ func TestProvisioner_FailureRecord(t *testing.T) {
 	if st, _ := p.Lookup(ctx, uri); st.Failed {
 		t.Error("no record yet")
 	}
-	if err := p.RecordFailure(ctx, uri, "copy failed"); err != nil {
+	if err := p.RecordFailure(ctx, uri, report.Msg("copy failed")); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.RecordFailure(ctx, uri, "again"); err != nil {
+	if err := p.RecordFailure(ctx, uri, report.Msg("again")); err != nil {
 		t.Errorf("record is idempotent: %v", err)
 	}
 	st, err := p.Lookup(ctx, uri)
@@ -607,7 +609,7 @@ func TestClaimDownload_OneOwnerAcrossNamespaces(t *testing.T) {
 	}
 
 	// A recorded failure releases ownership.
-	if err := p.RecordFailure(ctx, uri, "boom"); err != nil {
+	if err := p.RecordFailure(ctx, uri, report.Msg("boom")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := kc.CoordinationV1().Leases(p.Cfg.SystemNamespace()).Get(ctx, p.Cfg.DownloadOwnerName(uri), metav1.GetOptions{}); !apierrors.IsNotFound(err) {

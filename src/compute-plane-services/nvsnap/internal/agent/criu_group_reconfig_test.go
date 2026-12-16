@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -268,7 +269,7 @@ func TestGPUShareFailureRecordsTheFailingConfiguration(t *testing.T) {
 	}
 	// It fails under the library, again on the same bundle.
 	for i := 0; i < 2; i++ {
-		if marked, err := c.markGPUShareFailed(ctx, key, fbBundle, "exit 1", "", b0, 0); err != nil || !marked {
+		if marked, err := c.markGPUShareFailed(ctx, key, fbBundle, report.Msg("exit 1"), report.Safe{}, b0, 0); err != nil || !marked {
 			t.Fatalf("mark = %v, %v", marked, err)
 		}
 	}

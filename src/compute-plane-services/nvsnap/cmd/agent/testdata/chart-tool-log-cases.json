@@ -1,0 +1,710 @@
+[
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/nvsnap",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/d/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--overlay-root=/d/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "ok",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "--set agent.dataRoot=/d --set agent.hostPaths.checkpoints=/var/lib/nvsnap --set agent.hostPaths.toolLogs=/srv/tl",
+  "name": "reviewer-checkpoints-host"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/d/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/d/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--model-volume",
+   "--model-volume-host-root=/var/lib/nvsnap",
+   "--overlay-root=/d/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "container",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "--set agent.dataRoot=/d --set agent.modelVolume.enabled=true --set agent.hostPaths.nvsnapModels=/var/lib/nvsnap",
+  "name": "reviewer-model-volume-on"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/d/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/d/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--overlay-root=/d/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "ok",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "--set agent.dataRoot=/d --set agent.hostPaths.nvsnapModels=/var/lib/nvsnap",
+  "name": "reviewer-model-volume-off"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/nvsnap",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "container",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.nvsnapCache=/var/lib/nvsnap",
+  "name": "container-cache"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/nvsnap/tool-logs/o",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "container",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.nvsnapOverlays=/var/lib/nvsnap/tool-logs/o",
+  "name": "container-overlays"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/nvsnap",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "container",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.nodeModelCache.enabled=true --set agent.nodeModelCache.root=/var/lib/nvsnap",
+  "name": "container-model-cache"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/nvsnap/tool-logs/b"
+  ],
+  "chart": "container",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.l2.hostBundleRoot=/var/lib/nvsnap/tool-logs/b",
+  "name": "container-bundle"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "ok",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml",
+  "name": "defaults"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "ok",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/cache-logs",
+  "name": "prefix-sibling"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rails-image=set",
+   "--rails-jobs-dir=/var/lib/nvsnap/rails-jobs",
+   "--rails-jobs-host-dir=/var/lib/kubelet/nvsnap/rails-jobs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "ok",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.rails.enabled=true",
+  "name": "rails-jobs-default"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rails-image=set",
+   "--rails-jobs-dir=/var/lib/nvsnap/rails-jobs",
+   "--rails-jobs-host-dir=/var/lib/kubelet/nvsnap/checkpoints/jobs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "host",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.railsJobs=/var/lib/kubelet/nvsnap/checkpoints/jobs",
+  "name": "rails-jobs-host-under-checkpoints"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rails-image=set",
+   "--rails-jobs-dir=/var/lib/nvsnap/rails-jobs",
+   "--rails-jobs-host-dir=/var/lib/kubelet",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "host",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.railsJobs=/var/lib/kubelet",
+  "name": "rails-jobs-host-around-checkpoints"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rails-image=set",
+   "--rails-jobs-dir=/var/lib/nvsnap/rails-jobs",
+   "--rails-jobs-host-dir=/var/lib/kubelet/nvsnap/tool-logs/jobs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "host",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.railsJobs=/var/lib/kubelet/nvsnap/tool-logs/jobs",
+  "name": "rails-jobs-host-under-tool-logs"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rails-image=set",
+   "--rails-jobs-dir=/var/lib/nvsnap/rails-jobs",
+   "--rails-jobs-host-dir=/var/lib/kubelet/nvsnap/cache/jobs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "host",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.railsJobs=/var/lib/kubelet/nvsnap/cache/jobs",
+  "name": "rails-jobs-host-under-cache"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rails-image=set",
+   "--rails-jobs-dir=/var/lib/nvsnap/rails-jobs",
+   "--rails-jobs-host-dir=/var/lib/kubelet/nvsnap/rails-jobs",
+   "--rootfs-cache-dir=/var/lib/nvsnap/rails-jobs/c",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "container",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.nvsnapCache=/var/lib/nvsnap/rails-jobs/c",
+  "name": "rails-jobs-container-cache"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "ok",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.railsJobs=/var/lib/kubelet/nvsnap/checkpoints/jobs",
+  "name": "rails-off-jobs-under-checkpoints"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "mount",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.nvsnapStaging=/var/lib/nvsnap/tool-logs",
+  "name": "mount-staging-equal"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "mount",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.nvsnapStaging=/var/lib/nvsnap/tool-logs/s",
+  "name": "mount-staging-under"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rails-image=set",
+   "--rails-jobs-dir=/var/lib/nvsnap/rails-jobs",
+   "--rails-jobs-host-dir=/var/lib/kubelet/nvsnap/rails-jobs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "mount",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.nvsnapStaging=/var/lib/nvsnap",
+  "name": "mount-staging-around-rails-jobs"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "ok",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/models/logs",
+  "name": "tl-in-models-off"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--model-volume",
+   "--model-volume-host-root=/var/lib/kubelet/nvsnap/models",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "host",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.modelVolume.enabled=true --set agent.nodeModelCache.enabled=false --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/models/logs",
+  "name": "tl-in-models-on"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "ok",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.nodeModelCache.enabled=false --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/model-cache/logs",
+  "name": "tl-in-modelcache-off"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "mount",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.containerdSock=/var/lib/nvsnap/tool-logs/x.sock",
+  "name": "mount-sock-in-tool-logs"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rails-image=set",
+   "--rails-jobs-dir=/var/lib/nvsnap/rails-jobs",
+   "--rails-jobs-host-dir=/var/lib/kubelet/nvsnap/rails-jobs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "mount",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.containerdSock=/var/lib/x.sock",
+  "name": "mount-sock-around-rails-jobs"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "ok",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml",
+  "name": "mount-sock-default"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "host",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/checkpoints/.logs",
+  "name": "host-0"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "host",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/checkpoints/",
+  "name": "host-1"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/tool-logs/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "host",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.checkpoints=/var/lib/kubelet/nvsnap/tool-logs/checkpoints",
+  "name": "host-2"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "host",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/cache/logs",
+  "name": "host-3"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "host",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/overlays/logs",
+  "name": "host-4"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "host",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/staging/logs",
+  "name": "host-5"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "host",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/model-cache/logs",
+  "name": "host-6"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--model-volume",
+   "--model-volume-host-root=/var/lib/kubelet/nvsnap/tool-logs/models",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "host",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.nvsnapModels=/var/lib/kubelet/nvsnap/tool-logs/models --set agent.modelVolume.enabled=true --set agent.nodeModelCache.enabled=false",
+  "name": "host-7"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "host",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.toolLogs=/var/lib/kubelet/pods/x/logs",
+  "name": "host-8"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/var/lib/containerd/nvsnap-bundle"
+  ],
+  "chart": "host",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0,/var/lib/nvsnap/previous-checkpoints/1"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.toolLogs=/mnt/old-ckpt/logs --set agent.previousCheckpointDirs={/mnt/old-ckpt}",
+  "name": "host-9"
+ },
+ {
+  "args": [
+   "--cuda-checkpoint-path=/criu-bundle/cuda-checkpoint",
+   "--criu-path=/criu-bundle/criu",
+   "--checkpoint-host-dir=/var/lib/kubelet/nvsnap/checkpoints",
+   "--tool-log-dir=/var/lib/nvsnap/tool-logs",
+   "--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache",
+   "--pod-cache-dir=/opt/nvsnap",
+   "--node-model-cache-root=/var/lib/kubelet/nvsnap/model-cache",
+   "--overlay-root=/var/lib/kubelet/nvsnap/overlays",
+   "--webhook-host-bundle-root=/mnt/bundle"
+  ],
+  "chart": "host",
+  "env": {
+   "NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/nvsnap/previous-checkpoints/0"
+  },
+  "helm": "-f examples/values-crio.yaml --set agent.hostPaths.toolLogs=/mnt/bundle/logs --set agent.l2.hostBundleRoot=/mnt/bundle",
+  "name": "host-10"
+ }
+]

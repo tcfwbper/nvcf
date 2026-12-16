@@ -101,7 +101,7 @@ pod is prepared for capture or restore, and every pod starts cold.
 | Value | Default | What it decides |
 |---|---|---|
 | `agent.captureMethod` | `cachedir` | `cachedir` captures caches and the model, of pods labelled `nvsnap.io/capture: "true"` (or picked by the election); `criu` captures the processes ([ARCHITECTURE.md §2](../ARCHITECTURE.md#2-the-two-capture-methods-and-how-one-is-chosen)) |
-| `agent.image.tag` | `v0.2.70-rminject1` | The agent build. Older than every build in [BENCHMARKS.md](../BENCHMARKS.md) and [SUPPORT.md](../SUPPORT.md), which used pre-release `v0.2.75` to `v0.2.92` builds |
+| `agent.image.tag` | `v0.2.70-rminject1` | The agent build. Older than every build in [BENCHMARKS.md](../BENCHMARKS.md) and [SUPPORT.md](../SUPPORT.md), which used pre-release `v0.2.75` to `v0.2.92` builds. The chart passes `--tool-log-dir` (and `--rails-jobs-dir` with rails on), which the default build does not have: set a build that has them, or the agent exits at start on every node |
 | `agent.criuCaptureOptIn` | `[]` | Under `criu`, which multi-pod instances are captured, by pod label (for example `function-id`); an entry without `values` opts in every pod carrying the label |
 | `webhook.injectScope` | `all` | `all` namespaces not labelled `nvsnap.io/inject=false`, or `optIn`: only namespaces labelled `nvsnap.io/inject=true` |
 | `agent.modelVolume.enabled` | `false` | One model volume per model artifact and tenant |
@@ -133,8 +133,26 @@ cluster's bulk data by itself:
 | Restore overlays | `<dataRoot>/overlays` | `agent.hostPaths.nvsnapOverlays` |
 | Model volume binds (`agent.modelVolume`) | `<dataRoot>/models` | `agent.hostPaths.nvsnapModels` |
 | Node model cache (`agent.nodeModelCache`) | `<dataRoot>/model-cache` | `agent.nodeModelCache.root` |
+| Tool logs: a failed tool's output, on the node only ([Reading a tool log](RUNBOOK.md#reading-a-tool-log)) | `<dataRoot>/tool-logs` | `agent.hostPaths.toolLogs` |
+| Rails jobs (`agent.rails`): what rails fetches print, on the node only | `<dataRoot>/rails-jobs` | `agent.hostPaths.railsJobs` |
 
-When every override is set, `agent.dataRoot` is not needed.
+When every override is set, `agent.dataRoot` is not needed. A release that
+set every path before the tool log directory existed, and no
+`agent.dataRoot`, sets `agent.hostPaths.toolLogs` on upgrade: the render
+asks for `agent.dataRoot` otherwise. The chart refuses a tool log path that
+contains, or lies under, any host directory served off the node or mounted
+into pods: the checkpoints and earlier checkpoint directories, the cache,
+staging, overlays, model volumes (when on), node model cache (when on),
+kubelet pods directory and bundle root. It also refuses a cache, staging,
+overlays, model volume (when on), node model cache (when on), runtime
+storage, runtime socket directory or bundle root path that contains, or
+lies under,
+`/var/lib/nvsnap/tool-logs`: the agent mounts those at their host path,
+beside its tool logs there. With
+`agent.rails.enabled`, the same holds for the rails jobs
+(`agent.hostPaths.railsJobs`, `/var/lib/nvsnap/rails-jobs` in the agent),
+which also must not nest with the tool logs; a release with rails on and no
+`agent.dataRoot` sets `agent.hostPaths.railsJobs` on upgrade.
 
 The data never goes on the container runtime's image filesystem
 (`/var/lib/containerd`, `/var/lib/containers`). Image pulls and nvsnap's

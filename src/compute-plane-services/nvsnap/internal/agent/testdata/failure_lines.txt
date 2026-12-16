@@ -1,0 +1,48 @@
+# Failure lines that the "first errors" quoting showed in our group
+# records and gpushare tool errors (2026-10 to 2026-12, ~/nvsnap-state
+# notes), digits kept as recorded. Each line maps to a specific Code
+# (TestCatalogue_EveryRecordedFailureLineHasACode). Format: CODE<TAB>line.
+CRIU_ROOT_TASK_GONE	(00.012345) Error (criu/seize.c:1073): The root task 7 does not exist
+CRIU_DUMP_FAILED	(01.200000) Error (criu/cr-dump.c:2040): Dumping FAILED.
+CRIU_RESTORE_FAILED	(00.160180) Error (criu/cr-restore.c:2382): Restoring FAILED.
+CRIU_CGROUP_UNREADABLE	(00.000812) Error (criu/seize.c:571): Unable to open /host/sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod12b4/freezer.state
+CRIU_CGROUPD	(00.300000) Error (criu/cgroup.c:1912): cg: cgroupd: recv req error: No such file or directory
+CRIU_TUN	Error (criu/tun.c:85): tun: Unable to create tun: No such file or directory
+CRIU_DUMP_FILES	(01.500000) Error (criu/cr-dump.c:1612): Dump files (pid: 1452) failed with -1
+CRIU_FILE_MISSING	(00.400000) Error (criu/files-reg.c:2120): Can't open file opt/nvsnap/cache/.triton/cache/TYJ5D7R3/__triton_launcher.so on restore: No such file or directory
+CRIU_FILE_MISSING	Error (criu/files-reg.c:1834): Can't lookup mount=28 for fd=0 path=/dev/null
+CRIU_FILE_MISSING	Error (criu/files-reg.c:1712): Can't link opt/nvsnap/cache/.triton/cache/C6NLTLQ/__triton_launcher.so -> opt/nvsnap/cache/.triton/cache/C6NLTLQ/link_remap.1
+CRIU_FILE_MISSING	Error (criu/files-reg.c:1290): File opt/nvsnap/cache/.triton/cache/7MNH4OL/__triton_launcher.so has bad size 1048 (expect 2048)
+CRIU_DETACH	Error (compel/src/lib/infect.c:1234): Unable to detach from 1452: No such process
+CRIU_MOUNT_SHARING	Error (criu/mount.c:1083): mnt: Mount 1342 ./dev/shm (master_id: 12 shared_id: 0) has unreachable sharing. Try --enable-external-masters.
+CRIU_FILE_TYPE	Error (criu/files-ext.c:98): Can't dump file 63 of that type [2001] (chr 511:0)
+CRIU_ACTION_SCRIPT	Error (criu/action-scripts.c:94): Script /var/lib/nvsnap/checkpoints/dddfb8a/.dump-hook/action.sh exited with 1
+CRIU_ACTION_SCRIPT	Error (criu/action-scripts.c:142): One of more action scripts failed
+CRIU_ACTION_SCRIPT	Error (criu/util.c:651): /var/lib/nvsnap/checkpoints/dddfb8a/.dump-hook/action.sh exited with 1
+CRIU_IO_URING	Error (criu/io_uring.c:212): io_uring: io_uring: can't set /proc/sys/kernel/ns_last_pid to 1452: Invalid argument
+CRIU_FD_OPEN	Error (criu/files.c:1224): Unable to open fd=40 id=0x1a3
+CRIU_TASK_EXITED	Error (criu/cr-restore.c:1518): 1452 exited, status=1
+CRIU_VM_ID	Error (criu/cr-dump.c:1291): Can't make VM id for 1452
+CRIU_DEVICE_MAPPING	Error (criu/proc_parse.c:712): handle_device_vma plugin failed: No such file or directory
+CRIU_DEVICE_MAPPING	Error (criu/proc_parse.c:640): Can't handle non-regular mapping on 1452's map 7f00
+CRIU_SOCKET	Error (criu/sk-inet.c:1): bind failed
+GPUSHARE_NO_REPLY	pid=1452 open: err no reply (Resource temporarily unavailable)
+GPUSHARE_NO_REPLY	pid=1452 resume: err no reply (Connection reset by peer)
+GPUSHARE_NO_REPLY	pid=1452 poll: err no reply (Connection reset by peer)
+GPUSHARE_NO_REPLY	pid=1452 hold: err no reply
+GPUSHARE_BUSY	pid=1452 quiesce: err busy (GPU work did not drain)
+GPUSHARE_LOAD_OOM	pid=1452 load: err load allocation 0x7e00+2097152: CUDA_ERROR_OUT_OF_MEMORY
+GPUSHARE_LOAD_FAILED	pid=1452 load: err load shared allocation 0x7a7e00+2097152: CUDA_ERROR_INVALID_VALUE
+GPUSHARE_LOAD_FAILED	pid=1452 load: err load shared allocation 0x7aa000+2097152 (cuMemCreate on device 1, handle type 8): CUDA_ERROR_INVALID_VALUE
+GPUSHARE_UCX_RELEASE	pid=1 quiesce: err UCX cannot be released: 3 endpoints still connected
+GPUSHARE_RDMA_DEVICE_MISSING	pid=1452 load: err RDMA device rdma_vf_rail0 is not here
+GPUSHARE_NIXL_BACKEND	pid=1452 nixl resume 10.0.8.12: err nixlBackendError: NIXL_ERR_BACKEND; 0 RDMA device files open
+GPUSHARE_NIXL_UCX_VERSION	pid=1452 nixl pause: err RuntimeError: UCX 1.18.0 is not 1.19 or 1.20: restored into another pod, it would not connect
+GPUSHARE_MX_VERSION	pid=1452 mx pause: err RuntimeError: needs ModelExpress >= 0.7
+GPUSHARE_RDMA_STILL_OPEN	pid=1452 nixl pause: err RuntimeError: RDMA device files still open after the release
+GPUSHARE_RDMA_STILL_OPEN	pid=1452 nixl pause: err 8 RDMA device files still open
+GPUSHARE_RDMA_STILL_OPEN	pid=7 mx pause: err 2 RDMA device file(s) still open, 0 mapped (/dev/infiniband/uverbs0): CRIU cannot dump them
+GPUSHARE_VOTE_ABORTED	quiesce: the vote was aborted at attempt 31: rolling back
+GPUSHARE_ROLLED_BACK	suspend failed; rolled back, the workload runs as before
+GPUSHARE_ROLLBACK_FAILED	suspend failed and so did the rollback: pid 1452 stays suspended
+GPUSHARE_OPEN_UNSYNCED	pid=1452 GPU launches let through before every node resumed (abort)

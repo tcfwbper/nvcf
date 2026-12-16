@@ -57,7 +57,6 @@ import (
 	"github.com/gorilla/mux"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sys/unix"
@@ -67,6 +66,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -679,9 +680,11 @@ func (a *Agent) fetchInPodNetns(ctx context.Context, pod *corev1.Pod, checkpoint
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errRailsUnavailable, err)
 	}
-	var out, stderr bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &limitedBuffer{buf: &stderr, max: 64 << 10}
+	// The fetch's output is tool output: collected in a Capture, bounded,
+	// and kept in the tool log when the fetch fails.
+	c := toollog.NewCapture(64 << 10)
+	cmd.Stdout = c.Out()
+	cmd.Stderr = c.Err()
 	a.log.WithFields(map[string]interface{}{"checkpoint_id": checkpointID, "pod": pod.Namespace + "/" + pod.Name,
 		"devices": nicNames(nics), "sources": sources}).Info("rails: fetch started in the restoring pod's network namespace")
 	done, err := startPinned(cmd)
@@ -700,11 +703,15 @@ func (a *Agent) fetchInPodNetns(ctx context.Context, pod *corev1.Pod, checkpoint
 	} else if werr != nil {
 		exit = -1
 	}
-	reason := strings.TrimSpace(lastLine(stderr.String()))
+	reason := ""
 	if fctx.Err() != nil {
 		reason = "timed out after " + timeout.String()
 	}
-	return parseFetchOutput(exit, out.String(), reason)
+	res, perr := parseFetchOutput(ctx, exit, c.Stdout(), reason)
+	if perr != nil {
+		perr = &logFileError{err: perr, ref: toollog.Write(ctx, "nvstor-peer-fetch", c)}
+	}
+	return res, perr
 }
 
 func lastLine(s string) string {
@@ -795,23 +802,23 @@ func (a *Agent) railsPodServeHandler(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 	var req podServeRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || id == "" {
-		http.Error(w, "checkpoint id and until required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("checkpoint id and until required"))
 		return
 	}
 	if !a.config.Rails.podNICs() {
-		http.Error(w, "rails over pod NICs is off", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("rails over pod NICs is off"))
 		return
 	}
 	// pathVarGuard checks it on the agent's router; checked here too, as
 	// the id becomes a path under the checkpoint directory.
 	if err := validPathSegment("id", id); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
 	addr, err := a.podServe(r.Context(), id, req.Until)
 	if err != nil {
 		a.log.WithError(err).WithField("checkpoint_id", id).Info("rails: cannot serve the checkpoint from a pod's NICs")
-		http.Error(w, err.Error(), http.StatusConflict)
+		failErr(w, http.StatusConflict, err, codeConflict)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -1031,7 +1038,7 @@ func (s *railsPodServes) reserve(id string, pod types.UID, maxServes int) (*rail
 
 // errServeBusy: the checkpoint has a server that runs, is being started or
 // is being stopped.
-var errServeBusy = errors.New("the checkpoint has a server running, starting or stopping")
+var errServeBusy = report.Sentinel(report.NewCode("SERVE_BUSY"), report.Msg("the checkpoint has a server running, starting or stopping"))
 
 // settle replaces placeholder ph of id with srv (nil: the start failed)
 // and wakes the requests waiting for it. srv is complete (its size
@@ -1296,7 +1303,7 @@ func waitPodServeListening(ctx context.Context, srv *railsPodServe, ready string
 		select {
 		case <-srv.done:
 			// Read after the exit: Wait has copied all of stderr.
-			return serveExitError(srv.cmd, stderr.String())
+			return serveExitError(ctx, srv.cmd, stderr.String())
 		case <-ctx.Done():
 		case <-time.After(poll):
 		}
@@ -1307,17 +1314,17 @@ func waitPodServeListening(ctx context.Context, srv *railsPodServe, ready string
 }
 
 // serveExitError is the error of a nvstor-peer serve that exited before
-// listening: its exit status and the last line it wrote to stderr (its
-// reason), so the cause reaches the agent's log.
-func serveExitError(cmd *exec.Cmd, stderr string) error {
-	status := "exited"
+// listening: its exit status, and its stderr kept in the tool log.
+func serveExitError(ctx context.Context, cmd *exec.Cmd, stderr string) error {
+	exit := -1
 	if cmd.ProcessState != nil {
-		status = cmd.ProcessState.String()
+		exit = cmd.ProcessState.ExitCode()
 	}
-	if why := strings.TrimSpace(lastLine(stderr)); why != "" {
-		return fmt.Errorf("nvstor-peer serve exited before listening (%s): %s", status, why)
+	e := report.New(codeRailsServeExited, report.Msg("nvstor-peer serve exited before listening"), report.KV("exit", report.Int(exit)))
+	if strings.TrimSpace(stderr) == "" {
+		return report.New(codeRailsServeExited, report.Msg("nvstor-peer serve exited before listening, nothing on stderr"), report.KV("exit", report.Int(exit)))
 	}
-	return fmt.Errorf("nvstor-peer serve exited before listening (%s), nothing on stderr", status)
+	return e.WithRefs(toollog.WriteBytes(ctx, "nvstor-peer-serve", []byte(stderr)))
 }
 
 // podServeMayStart: a server may be started, or published once listening,
@@ -1448,8 +1455,7 @@ func requestPodServe(ctx context.Context, client *http.Client, base, id string, 
 		trace.WithAttributes(attribute.String("checkpoint_id", id)))
 	defer func() {
 		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, "ask a source agent for a pod-NIC server")
+			spanFailed(span, report.Join(report.Msg("ask a source agent for a pod-NIC server"), report.SafeOf(err, codeInternal)))
 		}
 		span.End()
 	}()
@@ -1467,11 +1473,11 @@ func requestPodServe(ctx context.Context, client *http.Client, base, id string, 
 	defer func() { _ = resp.Body.Close() }()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return "", peerBodyFailure(ctx, "pod-serve", resp.StatusCode, b)
 	}
 	var out podServeResponse
 	if err := json.Unmarshal(b, &out); err != nil || out.Address == "" {
-		return "", fmt.Errorf("no server address in %q", strings.TrimSpace(string(b)))
+		return "", report.New(codePeerFailed, report.Msg("no server address in the reply")).WithRefs(toollog.WriteBytes(ctx, "pod-serve", b))
 	}
 	if _, _, err := net.SplitHostPort(out.Address); err != nil {
 		return "", fmt.Errorf("server address %q: %w", out.Address, err)

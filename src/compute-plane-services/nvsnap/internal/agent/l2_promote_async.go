@@ -56,6 +56,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
@@ -149,7 +150,7 @@ func runL2PromoteAsync(backend checkpointstore.Backend, log *logrus.Entry, in l2
 			Info("L2 promote starting (async)")
 
 		if _, err := backend.Put(ctx, in.Hash, []checkpointstore.CaptureSource{src}, manifest); err != nil {
-			span.RecordError(err)
+			spanNoted(span, report.SafeOf(err, codeInternal))
 			// Best-effort: state writer already wrote "failed" before
 			// returning the error. Restore-side resolver checks
 			// pvc_promote_state and falls back to peer cascade.

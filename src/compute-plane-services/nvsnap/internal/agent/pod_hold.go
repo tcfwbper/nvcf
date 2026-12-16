@@ -33,6 +33,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/sirupsen/logrus"
 )
 
@@ -268,7 +269,7 @@ func (a *Agent) heldTargetSince(key string) (clocks, bool) {
 var holdRegistered func(key string)
 
 // errHoldReleased refuses a hold whose capture already released it.
-var errHoldReleased = errors.New("pod hold: the capture already released this hold")
+var errHoldReleased = report.Sentinel(report.NewCode("HOLD_RELEASED"), report.Msg("pod hold: the capture already released this hold"))
 
 // releaseHold thaws every container a hold froze. A key without a hold is
 // remembered as released, so a hold arriving after it does not freeze.
@@ -460,12 +461,15 @@ func (a *Agent) recoverPodHolds(log *logrus.Entry) {
 
 // holdMember holds a member pod of capture session (the freeze handler's
 // hold phase): it finds the member's container and freezes its pod.
-func (a *Agent) holdMember(ctx context.Context, session, ns, pod, container string, keep bool) error {
+func (a *Agent) holdMember(ctx context.Context, session, ns, pod, container, uid string, keep bool) error {
 	info, err := a.runtime.FindContainerByPod(ctx, ns, pod, container)
 	if err != nil {
 		return fmt.Errorf("find container %s of %s/%s: %w", container, ns, pod, err)
 	}
 	log := a.log.WithFields(logrus.Fields{"pod": ns + "/" + pod, "session": session})
+	if uid != "" && info.Labels["io.kubernetes.pod.uid"] != uid {
+		return errSourcePodChanged
+	}
 	return a.holdPod(holdKey(session, ns, pod), int(info.PID), keep, log)
 }
 

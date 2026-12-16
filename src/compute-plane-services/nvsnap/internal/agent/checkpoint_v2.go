@@ -62,6 +62,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -179,42 +180,51 @@ func procOwner(procBase string, pid int) (uid, gid int, err error) {
 // errSourceLeftSuspended marks a capture whose source workload could not
 // be resumed: it holds no GPU memory and serves nothing, while its pod
 // still reads Ready.
-var errSourceLeftSuspended = errors.New("gpushare: the source workload could not be resumed and stays suspended")
+var errSourceLeftSuspended = report.Sentinel(codeSourceLeftSuspended, report.Msg("gpushare: the source workload could not be resumed and stays suspended"))
 
 // errSourceLeftLocked marks a capture whose dump was killed before CRIU
 // released the workload's network lock (an nftables table in the pod's
 // network namespace, named by a run id only CRIU knew): the workload no
 // longer reaches its peers, and the caller replaces it.
-var errSourceLeftLocked = errors.New("criu: the dump was killed before it released the workload's network lock")
+var errSourceLeftLocked = report.Sentinel(codeSourceLeftLocked, report.Msg("criu: the dump was killed before it released the workload's network lock"))
 
 // sourceMustBeReplaced reports whether a capture left its source unusable
-// (suspended, or with its network locked): its pods are replaced.
+// (suspended, or with its network locked): its pods are replaced. A
+// peer's reply says so by its Code (peerFailure); a source that exited
+// while suspended (markWorkloadExited) is replaced too.
 func sourceMustBeReplaced(err error) bool {
-	return errors.Is(err, errSourceLeftSuspended) || errors.Is(err, errSourceLeftLocked)
+	return !sourceReplacementCode(err).IsZero()
 }
 
-// sourceMustBeReplacedText is sourceMustBeReplaced on an error's text, as
-// it comes back from another node's agent; a source that exited while
-// suspended (markWorkloadExited) is replaced too.
-func sourceMustBeReplacedText(s string) bool {
-	return strings.Contains(s, errSourceLeftSuspended.Error()) || strings.Contains(s, errSourceLeftLocked.Error()) ||
-		strings.Contains(s, errWorkloadExited.Error()) && strings.Contains(s, workloadExitedReplaced)
+// An exited workload can wrap the original suspension failure. Preserve
+// that more specific result across the peer boundary.
+func sourceReplacementCode(err error) report.Code {
+	switch {
+	case report.HasCode(err, codeWorkloadExitedReplaced):
+		return codeWorkloadExitedReplaced
+	case errors.Is(err, errSourceLeftSuspended):
+		return codeSourceLeftSuspended
+	case errors.Is(err, errSourceLeftLocked):
+		return codeSourceLeftLocked
+	default:
+		return report.Code{}
+	}
 }
 
 // runDump runs a CRIU dump (name args...) to its end, under its own
 // deadline rather than its caller's context: killed half-way, CRIU leaves
 // the workload stopped behind its network lock. A dump the deadline kills
 // is reported as errSourceLeftLocked.
-func runDump(ctx context.Context, deadline time.Duration, env []string, name string, args ...string) ([]byte, error) {
+func runDump(ctx context.Context, deadline time.Duration, env []string, name string, args ...string) error {
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadline)
 	defer cancel()
 	cmd := exec.CommandContext(dctx, name, args...) //nolint:gosec // nsenter and CRIU, with arguments the agent builds
 	cmd.Env = env
-	out, err := cmd.CombinedOutput()
+	err := runCaptured(ctx, "criu", "dump", cmd)
 	if err != nil && dctx.Err() != nil {
-		return out, fmt.Errorf("%w (after %s): %w", errSourceLeftLocked, deadline, err)
+		return fmt.Errorf("%w (after %s): %w", errSourceLeftLocked, deadline, err)
 	}
-	return out, err
+	return err
 }
 
 // dumpV2Opts are the choices of one dumpV2.
@@ -281,8 +291,12 @@ func (a *Agent) dumpV2(ctx context.Context, containerInfo *containerd.ContainerI
 	// A process already gone here is the workload's exit too.
 	initStart, initGone := initialStart(procBase, hostPID)
 	dumped := false
+	var finishSource func(error)
 	defer func() {
 		retErr = dumpFailure(retErr, stoppedByDump(dumped, leaveRunning), procBase, hostPID, initStart, initGone)
+		if finishSource != nil {
+			finishSource(retErr)
+		}
 	}()
 
 	// 1. The tools run from the node bundle mounted read-only in the
@@ -300,12 +314,11 @@ func (a *Agent) dumpV2(ctx context.Context, containerInfo *containerd.ContainerI
 	// until the dump ends, for the next run of the agent should this one
 	// stop mid-dump (capture_marker.go).
 	if uid := containerInfo.Labels["io.kubernetes.pod.uid"]; uid != "" {
-		clearMarker, merr := a.markCapturing(captureMarker{Namespace: containerInfo.Labels["io.kubernetes.pod.namespace"],
-			Pod: containerInfo.Labels["io.kubernetes.pod.name"], UID: uid})
-		if merr != nil {
-			return nil, merr
+		finishSource, err = a.trackDumpSource(ctx, captureMarker{Namespace: containerInfo.Labels["io.kubernetes.pod.namespace"],
+			Pod: containerInfo.Labels["io.kubernetes.pod.name"], UID: uid}, o.Freeze != nil || fabricSession != "", log)
+		if err != nil {
+			return nil, err
 		}
-		defer clearMarker()
 	} else {
 		log.Warn("criu-v2: the container belongs to no pod; an agent restart mid-dump would not recover it")
 	}
@@ -876,41 +889,6 @@ func nsPidOf(procBase string, pid int) (int, error) {
 		}
 	}
 	return 0, fmt.Errorf("no NSpid line for %d", pid)
-}
-
-func tailOfFile(path string, n int) string {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "(no " + filepath.Base(path) + ")"
-	}
-	return tailOfText(string(b), n)
-}
-
-// tailOfText is tailOfFile on a log's content.
-func tailOfText(content string, n int) string {
-	lines := strings.Split(strings.TrimSpace(content), "\n")
-	// CRIU's first errors name the cause; the tail is how it gave up
-	// ("Unfreezing tasks", "Dumping FAILED"). Report both.
-	var first []string
-	for i, l := range lines {
-		if i >= len(lines)-n {
-			break
-		}
-		if strings.Contains(l, "Error (") {
-			first = append(first, l)
-			if len(first) == 3 {
-				break
-			}
-		}
-	}
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	tail := strings.Join(lines, " | ")
-	if len(first) > 0 {
-		return "first errors: " + strings.Join(first, " | ") + " ... " + tail
-	}
-	return tail
 }
 
 func criuSupportsDirectImageIO(help string) bool {

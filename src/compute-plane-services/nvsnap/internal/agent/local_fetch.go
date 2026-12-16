@@ -20,6 +20,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 const fetchingDirName = ".fetching"
@@ -68,7 +70,7 @@ func beginLocalFetch(checkpointDir, id string) error {
 // errSourceSpanKept: a done fetch could not drop the source node's restore
 // span. The checkpoint is still marked done: fetching it again would cost
 // far more than budgeting this restore with that node's span.
-var errSourceSpanKept = errors.New("the fetched checkpoint keeps the source node's restore span")
+var errSourceSpanKept = report.Sentinel(report.NewCode("SOURCE_SPAN_KEPT"), report.Msg("the fetched checkpoint keeps the source node's restore span"))
 
 // endLocalFetch records the fetch's outcome: done, or emptied for the
 // next try. A done fetch first drops what the source node kept of its

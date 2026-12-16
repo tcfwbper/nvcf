@@ -32,9 +32,9 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
@@ -172,7 +172,7 @@ func (a *Agent) EnsureLocal(ctx context.Context, checkpointID string) (retErr er
 	// This ID becomes a directory that the cascade below creates, deletes
 	// and writes files into. Everything downstream trusts it.
 	if err := validPathSegment("checkpoint id", checkpointID); err != nil {
-		span.SetStatus(codes.Error, err.Error())
+		spanFailed(span, report.SafeOf(err, codeInternal))
 		return err
 	}
 
@@ -275,8 +275,7 @@ func (a *Agent) EnsureLocal(ctx context.Context, checkpointID string) (retErr er
 		a.log.WithField("checkpoint_id", checkpointID).Info("EnsureLocal: FSStore hit, copying from shared mount")
 		fsStart := time.Now()
 		if err := a.fsStore.fetchToLocal(fsCtx, checkpointID, localDir); err != nil {
-			fsSpan.RecordError(err)
-			fsSpan.SetStatus(codes.Error, "fsstore copy failed")
+			spanFailed(fsSpan, report.Join(report.Msg("fsstore copy failed"), report.SafeOf(err, codeInternal)))
 			fsSpan.End()
 			a.log.WithError(err).WithField("checkpoint_id", checkpointID).
 				Warn("FSStore copy failed; falling through to peer cascade")
@@ -323,13 +322,11 @@ func (a *Agent) EnsureLocal(ctx context.Context, checkpointID string) (retErr er
 	if small {
 		// The peers were tried first and failed; the shared tiers too.
 		err := fmt.Errorf("checkpoint %s: no tier delivered it", checkpointID)
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "all tiers failed")
+		spanFailed(span, report.Join(report.Msg("all tiers failed"), report.SafeOf(err, codeInternal)))
 		return err
 	}
 	if err := a.fetchFromPeers(ctx, checkpointID, localDir, sources); err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "all tiers failed")
+		spanFailed(span, report.Join(report.Msg("all tiers failed"), report.SafeOf(err, codeInternal)))
 		return err
 	}
 	fetched = true
@@ -409,8 +406,7 @@ func (a *Agent) fetchFromPeers(ctx context.Context, checkpointID, localDir strin
 		peerErr := a.fetchFromPeer(peerCtx, peer.AgentURL, alts, checkpointID, localDir)
 		a.peerLoad.dec(peer.AgentURL)
 		if peerErr != nil {
-			peerSpan.RecordError(peerErr)
-			peerSpan.SetStatus(codes.Error, "peer fetch failed")
+			spanFailed(peerSpan, report.Join(report.Msg("peer fetch failed"), report.SafeOf(peerErr, codeInternal)))
 			peerSpan.End()
 			log.WithError(peerErr).Warn("peer fetch failed; trying next")
 			// Clear the partial download, keeping the directories.

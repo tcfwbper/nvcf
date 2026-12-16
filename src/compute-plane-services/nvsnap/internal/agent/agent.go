@@ -25,7 +25,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	corev1 "k8s.io/api/core/v1"
 	"net/http"
 	"net/http/pprof"
 	"os"
@@ -38,10 +37,11 @@ import (
 	"syscall"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -54,6 +54,8 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/objectstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime"
 	_ "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime/crio" // register CRI-O factory
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tenant"
@@ -69,6 +71,11 @@ type Config struct {
 	// own tenant.
 	TenantLabel   string
 	CheckpointDir string
+	// ToolLogDir holds the tool logs (internal/toollog): what a tool
+	// printed, kept on the node. It is a directory of its own, under no
+	// directory the agent serves or copies off the node (servedDirs,
+	// toollog_root_test.go). Empty is DefaultToolLogDir.
+	ToolLogDir string
 	// RecordDir holds the records startup recovery reads (recoveryRecords:
 	// pod holds, capture markers), in a directory no data root change can
 	// move or hide (the chart mounts the host's /run/nvsnap). Empty keeps
@@ -354,6 +361,10 @@ type Agent struct {
 		seen map[string]time.Time
 	}
 
+	// tenantScans bounds the tenant log scans in flight and keeps a run's
+	// scan for the next reader of the same run (tenant_text.go).
+	tenantScans tenantScanState
+
 	// identityDisabledSeen holds the identity records admission found
 	// with identity restore off, each counted once (identityRecordVisible).
 	identityDisabledSeen sync.Map
@@ -531,10 +542,24 @@ type Agent struct {
 	prewarmed sync.Map
 }
 
+// newAgentLogger is the agent's logger. Every entry is redacted
+// (internal/redact) before any hook or the formatter sees it: a log field
+// can hold a workload's log, or an error naming a signed URL.
+// (redact_guard_test.go fails when New builds its logger otherwise.)
+//
+// The standard logger redacts too: the package's own logrus calls
+// (logrus.WithField) and the components that fall back to
+// logrus.StandardLogger write the same log.
+func newAgentLogger() *logrus.Logger {
+	redact.Install(logrus.StandardLogger())
+	log := redact.NewLogger()
+	log.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
+	return log
+}
+
 // New creates a new agent
 func New(cfg Config) (*Agent, error) {
-	log := logrus.New()
-	log.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
+	log := newAgentLogger()
 	level, _ := logrus.ParseLevel(cfg.LogLevel)
 	log.SetLevel(level)
 
@@ -641,6 +666,13 @@ func New(cfg Config) (*Agent, error) {
 // Run starts the agent
 func (a *Agent) Run(ctx context.Context) error {
 	metrics.RegisterAgent()
+	// The output of the tools the agent runs stays on the node, in the
+	// tool log directory (internal/toollog). Failed captures' logs an
+	// earlier agent kept under a served checkpoint directory, this one or
+	// an earlier one, move there, and the restore work directories it
+	// left there go.
+	ConfigureToolLog(a.config)
+	a.moveLegacyToolOutput()
 	// Every agent exports nvsnap_build_info, whatever its capture method,
 	// so a missing series means an agent is not scraped.
 	a.publishBuildInfo()
@@ -663,6 +695,264 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 	}()
 
+	router := a.newRouter()
+
+	// Node-local model cache: its peer routes and its controller.
+	a.startNodeModelCache(ctx, router)
+
+	a.server = &http.Server{
+		Addr:              a.config.ListenAddr,
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	// Handle shutdown
+	go func() {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		<-sigCh
+		a.log.Info("Shutting down...")
+		_ = a.server.Shutdown(context.Background())
+	}()
+
+	// nvsnap#63: L2 per-capture PVC backend. Constructed when
+	// agent.L2.StorageClass is set in the helm values. Drives the
+	// rwx-<hash> writer Job + snapshot + rox-<hash> reader PVC pipeline
+	// after every successful CRIU dump (see internal/agent/checkpoint.go
+	// for the call site). Empty StorageClass → l2Backend stays nil
+	// and the CRIU path skips the promote step.
+	//
+	// MUST run BEFORE startRootfsCapture (v0.0.49): the rootfs Backend
+	// chain in buildAgentBackend appends a.l2Backend when non-nil so
+	// every rootfs capture also produces the L2 PVC for fan-out. The
+	// previous order (rootfs first, L2 second) silently dropped L2 from
+	// the rootfs path.
+	l2, err := a.startL2Backend(ctx, a.config.L2)
+	if err != nil {
+		a.log.WithError(err).Error("L2 backend failed to start; multi-node restore will use L3 peer cascade only")
+	}
+	a.l2Backend = l2
+
+	// Optional rootfs-only capture loop (off by default; opt-in via Config.RootfsCapture).
+	backend, err := a.startRootfsCapture(ctx, a.config.RootfsCapture)
+	if err != nil {
+		a.log.WithError(err).Error("rootfs-only capture failed to start; continuing without it")
+	}
+	a.captureBackend = backend
+	// Optional in-agent admission webhook (off by default; opt-in via
+	// Config.Webhook). Reuses the capture-loop's Backend so manifests
+	// + cache data + injected pod fragments stay consistent.
+	if err := a.startWebhook(ctx, a.config.Webhook, backend); err != nil {
+		a.log.WithError(err).Error("agent admission webhook failed to start; continuing without it")
+	}
+	if err := a.startCRIUAutoRestore(ctx); err != nil {
+		a.log.WithError(err).Error("CRIU auto-restore failed to start; CRIU captures will not restore into new pods")
+	}
+	a.startCaptureInventory(ctx)
+	a.startDriverReport(ctx)
+	a.startGPUShareStoreReaper(ctx)
+	a.sweepRailsPods(ctx)
+	a.startRailsServeReaper(ctx)
+	if a.modelVolume != nil {
+		// Completes writer volumes and binds them into pending readers on
+		// this node (docs/design/helm-shared-model-volume.md).
+		mvc := &ModelVolumeController{
+			Kube:              a.kubeClient,
+			Provisioner:       a.modelVolume,
+			Minter:            a.modelMinter,
+			NodeName:          a.config.NodeName,
+			HostRoot:          a.modelHostRoot(),
+			HolderImage:       a.config.L2.WriterImage,
+			HolderPullSecrets: l2PullSecrets(a.config.L2),
+			Copier:            NewAgentCopier("/host", a.log.WithField("subsys", "modelvolume.copy")),
+			Cache:             a.cacheVolume,
+			RefreshDisabled:   a.config.ModelVolume.RefreshDisabled,
+			RefreshCooldown:   a.config.ModelVolume.RefreshCooldown,
+			Log:               a.log.WithField("subsys", "modelvolume"),
+		}
+		a.mvc = mvc
+		go func() {
+			if err := mvc.Run(ctx); err != nil {
+				a.log.WithError(err).Error("model volume controller stopped")
+			}
+		}()
+		// Read-only PVs whose namespace is gone and primaries whose copy
+		// never completed; idempotent, so every agent may run it.
+		reaper := &modelvolume.Reaper{Kube: a.kubeClient, Log: a.log.WithField("subsys", "modelvolume.reaper"), Retention: a.config.ModelVolume.Retention}
+		go reaper.Run(ctx, a.config.ModelVolume.ReapInterval)
+	}
+
+	// nvsnap#194: OverlayFS cleanup-on-pod-delete + startup sweep. Safe
+	// to call regardless of whether the webhook is enabled — if no
+	// pod ever triggers Prepare, the watcher is a no-op. kubeClient
+	// is populated by startRootfsCapture when --rootfs-capture is on;
+	// nil-tolerated below (Sweep still runs).
+	if err := a.startOverlayWatcher(ctx, a.kubeClient); err != nil {
+		a.log.WithError(err).Error("overlay watcher failed to start; orphan overlays will accumulate until next agent restart")
+	}
+
+	// Cross-cluster auto-pull poller (off by default; opt-in via
+	// --replication-poll-interval). No-op unless replication is enabled
+	// and the interval is > 0. Only the elected leader pulls per tick.
+	a.startReplicationPoller(ctx)
+
+	a.log.WithField("addr", a.config.ListenAddr).Info("Starting NVSNAP agent")
+	if err := a.server.ListenAndServe(); err != http.ErrServerClosed {
+		return err
+	}
+	return nil
+}
+
+// Close cleans up resources
+func (a *Agent) Close() error {
+	if a.runtime != nil {
+		_ = a.runtime.Close()
+	}
+	if a.objectStoreClose != nil {
+		_ = a.objectStoreClose()
+	}
+	return nil
+}
+
+// Health check handler
+func (a *Agent) healthHandler(w http.ResponseWriter, r *http.Request) {
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"status":   "healthy",
+		"nodeName": a.config.NodeName,
+	})
+}
+
+// Checkpoint handler
+func (a *Agent) checkpointHandler(w http.ResponseWriter, r *http.Request) {
+	var req CheckpointRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
+		return
+	}
+
+	metrics.ActiveOperations.WithLabelValues("checkpoint").Inc()
+	start := time.Now()
+
+	result, err := a.Checkpoint(r.Context(), req)
+
+	metrics.ActiveOperations.WithLabelValues("checkpoint").Dec()
+	duration := time.Since(start).Seconds()
+	workload := req.PodName // best available label
+	ns := req.Namespace
+	if ns == "" {
+		ns = "default"
+	}
+
+	if err != nil {
+		var redirect *BackendRedirectError
+		if errors.As(err, &redirect) {
+			// Not a failure — the agent is telling the caller to re-issue
+			// the capture via the rootfs path (label the pod nvsnap.io/capture=true).
+			// 422 is the right status: request was valid but we won't act on it.
+			metrics.CheckpointTotal.WithLabelValues("redirected", workload, ns).Inc()
+			a.log.WithField("backend", string(redirect.Backend)).
+				Warn("Checkpoint redirected to rootfs capture path")
+			writeRedirect(w, redirect.Backend)
+			return
+		}
+		metrics.CheckpointTotal.WithLabelValues("failed", workload, ns).Inc()
+		a.log.WithError(err).Error("Checkpoint failed")
+		writeFailure(w, http.StatusInternalServerError, checkpointFailure(err))
+		return
+	}
+
+	metrics.CheckpointTotal.WithLabelValues("success", workload, ns).Inc()
+	metrics.CheckpointDuration.WithLabelValues(workload).Observe(duration)
+	if result != nil {
+		metrics.CheckpointSize.WithLabelValues(workload).Observe(float64(result.CheckpointSize))
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(result)
+}
+
+// Restore handler
+// restoreForRequest runs a restore: a /v1/restore request's, or an
+// automatic one's (criu_auto_restore.go). A variable for tests.
+var restoreForRequest = (*Agent).restoreProbed
+
+func (a *Agent) restoreHandler(w http.ResponseWriter, r *http.Request) {
+	var req RestoreRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
+		return
+	}
+
+	metrics.ActiveOperations.WithLabelValues("restore").Inc()
+	start := time.Now()
+
+	result, err := restoreForRequest(a, r.Context(), req)
+
+	metrics.ActiveOperations.WithLabelValues("restore").Dec()
+	duration := time.Since(start).Seconds()
+	workload := req.CheckpointID
+
+	if err != nil {
+		metrics.RestoreTotal.WithLabelValues("failed", workload, "default").Inc()
+		a.log.WithError(err).Error("Restore failed")
+		// A restored engine left taking no requests is disposed of, as the
+		// automatic restores do, rather than left to the caller. A group's
+		// member is its leader's to dispose of. In the background: the
+		// disposal may retry for minutes, and the caller has its answer now.
+		var ns *restoredNotServingError
+		if req.GPUShareFabricSession == "" && errors.As(err, &ns) && ns.Pod != "" {
+			// The restore's marker stays until then: an agent that stops
+			// before the disposal replaces the pod on its next run.
+			go func(ctx context.Context) {
+				if a.disposeFailedPlaceholder(ctx, ns.Namespace, ns.Pod, ns.UID, ns.Container,
+					a.log.WithFields(logrus.Fields{"checkpointId": req.CheckpointID, "pod": ns.Namespace + "/" + ns.Pod})) {
+					releaseNotServing(err)
+				}
+			}(context.WithoutCancel(r.Context()))
+		}
+		writeRestoreFailure(w, err)
+		return
+	}
+
+	metrics.RestoreTotal.WithLabelValues("success", workload, "default").Inc()
+	metrics.RestoreDuration.WithLabelValues(workload).Observe(duration)
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(result)
+}
+
+// List checkpoints handler
+func (a *Agent) deleteCheckpointHandler(w http.ResponseWriter, r *http.Request) {
+	id := mux.Vars(r)["id"]
+	dir := filepath.Join(a.config.CheckpointDir, id)
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
+		return
+	}
+	// A copy a pod on this node restores from, or restored from, stays: a
+	// delete cascaded from another node's reaper (dropCatalogRow) must not
+	// pull it from under a restore. Its own node retires it once no pod
+	// holds it.
+	if pod, err := a.podRestoringFrom(r.Context(), id); err != nil || pod != "" {
+		why := report.Join(report.Msg("checkpoint kept: pod"), report.Name(pod), report.Msg("on this node restores from it"))
+		if err != nil {
+			why = report.Join(report.Msg("checkpoint kept: cannot tell whether a pod on this node restores from it:"), report.SafeOf(err, codeInternal))
+		}
+		fail(w, http.StatusConflict, codeConflict, why)
+		return
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
+		return
+	}
+	a.log.WithField("id", id).Info("Deleted checkpoint")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// newRouter is the agent's API: every route but the node model cache's,
+// which startNodeModelCache adds once its cache runs. Behind it, in order:
+// the route metrics, the bearer guard, and pathVarGuard.
+func (a *Agent) newRouter() *mux.Router {
 	router := mux.NewRouter()
 
 	// RED metrics for every route: rate and status via APIRequestsTotal,
@@ -809,268 +1099,13 @@ func (a *Agent) Run(ctx context.Context) error {
 	router.HandleFunc("/v1/restore/prep/{pod-uid}", a.statusRestorePrepHandler).Methods("GET")
 	router.HandleFunc("/v1/restore/prep/{pod-uid}", a.cleanupRestorePrepHandler).Methods("DELETE")
 
-	// Node-local model cache: its peer routes and its controller.
-	a.startNodeModelCache(ctx, router)
-
-	a.server = &http.Server{
-		Addr:              a.config.ListenAddr,
-		Handler:           router,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
-	// Handle shutdown
-	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		<-sigCh
-		a.log.Info("Shutting down...")
-		_ = a.server.Shutdown(context.Background())
-	}()
-
-	// nvsnap#63: L2 per-capture PVC backend. Constructed when
-	// agent.L2.StorageClass is set in the helm values. Drives the
-	// rwx-<hash> writer Job + snapshot + rox-<hash> reader PVC pipeline
-	// after every successful CRIU dump (see internal/agent/checkpoint.go
-	// for the call site). Empty StorageClass → l2Backend stays nil
-	// and the CRIU path skips the promote step.
-	//
-	// MUST run BEFORE startRootfsCapture (v0.0.49): the rootfs Backend
-	// chain in buildAgentBackend appends a.l2Backend when non-nil so
-	// every rootfs capture also produces the L2 PVC for fan-out. The
-	// previous order (rootfs first, L2 second) silently dropped L2 from
-	// the rootfs path.
-	l2, err := a.startL2Backend(ctx, a.config.L2)
-	if err != nil {
-		a.log.WithError(err).Error("L2 backend failed to start; multi-node restore will use L3 peer cascade only")
-	}
-	a.l2Backend = l2
-
-	// Optional rootfs-only capture loop (off by default; opt-in via Config.RootfsCapture).
-	backend, err := a.startRootfsCapture(ctx, a.config.RootfsCapture)
-	if err != nil {
-		a.log.WithError(err).Error("rootfs-only capture failed to start; continuing without it")
-	}
-	a.captureBackend = backend
-	// Optional in-agent admission webhook (off by default; opt-in via
-	// Config.Webhook). Reuses the capture-loop's Backend so manifests
-	// + cache data + injected pod fragments stay consistent.
-	if err := a.startWebhook(ctx, a.config.Webhook, backend); err != nil {
-		a.log.WithError(err).Error("agent admission webhook failed to start; continuing without it")
-	}
-	if err := a.startCRIUAutoRestore(ctx); err != nil {
-		a.log.WithError(err).Error("CRIU auto-restore failed to start; CRIU captures will not restore into new pods")
-	}
-	a.startCaptureInventory(ctx)
-	a.startDriverReport(ctx)
-	a.startGPUShareStoreReaper(ctx)
-	a.sweepRailsPods(ctx)
-	a.startRailsServeReaper(ctx)
-	if a.modelVolume != nil {
-		// Completes writer volumes and binds them into pending readers on
-		// this node (docs/design/helm-shared-model-volume.md).
-		mvc := &ModelVolumeController{
-			Kube:              a.kubeClient,
-			Provisioner:       a.modelVolume,
-			Minter:            a.modelMinter,
-			NodeName:          a.config.NodeName,
-			HostRoot:          a.modelHostRoot(),
-			HolderImage:       a.config.L2.WriterImage,
-			HolderPullSecrets: l2PullSecrets(a.config.L2),
-			Copier:            NewAgentCopier("/host", a.log.WithField("subsys", "modelvolume.copy")),
-			Cache:             a.cacheVolume,
-			RefreshDisabled:   a.config.ModelVolume.RefreshDisabled,
-			RefreshCooldown:   a.config.ModelVolume.RefreshCooldown,
-			Log:               a.log.WithField("subsys", "modelvolume"),
-		}
-		a.mvc = mvc
-		go func() {
-			if err := mvc.Run(ctx); err != nil {
-				a.log.WithError(err).Error("model volume controller stopped")
-			}
-		}()
-		// Read-only PVs whose namespace is gone and primaries whose copy
-		// never completed; idempotent, so every agent may run it.
-		reaper := &modelvolume.Reaper{Kube: a.kubeClient, Log: a.log.WithField("subsys", "modelvolume.reaper"), Retention: a.config.ModelVolume.Retention}
-		go reaper.Run(ctx, a.config.ModelVolume.ReapInterval)
-	}
-
-	// nvsnap#194: OverlayFS cleanup-on-pod-delete + startup sweep. Safe
-	// to call regardless of whether the webhook is enabled — if no
-	// pod ever triggers Prepare, the watcher is a no-op. kubeClient
-	// is populated by startRootfsCapture when --rootfs-capture is on;
-	// nil-tolerated below (Sweep still runs).
-	if err := a.startOverlayWatcher(ctx, a.kubeClient); err != nil {
-		a.log.WithError(err).Error("overlay watcher failed to start; orphan overlays will accumulate until next agent restart")
-	}
-
-	// Cross-cluster auto-pull poller (off by default; opt-in via
-	// --replication-poll-interval). No-op unless replication is enabled
-	// and the interval is > 0. Only the elected leader pulls per tick.
-	a.startReplicationPoller(ctx)
-
-	a.log.WithField("addr", a.config.ListenAddr).Info("Starting NVSNAP agent")
-	if err := a.server.ListenAndServe(); err != http.ErrServerClosed {
-		return err
-	}
-	return nil
-}
-
-// Close cleans up resources
-func (a *Agent) Close() error {
-	if a.runtime != nil {
-		_ = a.runtime.Close()
-	}
-	if a.objectStoreClose != nil {
-		_ = a.objectStoreClose()
-	}
-	return nil
-}
-
-// Health check handler
-func (a *Agent) healthHandler(w http.ResponseWriter, r *http.Request) {
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"status":   "healthy",
-		"nodeName": a.config.NodeName,
-	})
-}
-
-// Checkpoint handler
-func (a *Agent) checkpointHandler(w http.ResponseWriter, r *http.Request) {
-	var req CheckpointRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("invalid request: %v", err), http.StatusBadRequest)
-		return
-	}
-
-	metrics.ActiveOperations.WithLabelValues("checkpoint").Inc()
-	start := time.Now()
-
-	result, err := a.Checkpoint(r.Context(), req)
-
-	metrics.ActiveOperations.WithLabelValues("checkpoint").Dec()
-	duration := time.Since(start).Seconds()
-	workload := req.PodName // best available label
-	ns := req.Namespace
-	if ns == "" {
-		ns = "default"
-	}
-
-	if err != nil {
-		var redirect *BackendRedirectError
-		if errors.As(err, &redirect) {
-			// Not a failure — the agent is telling the caller to re-issue
-			// the capture via the rootfs path (label the pod nvsnap.io/capture=true).
-			// 422 is the right status: request was valid but we won't act on it.
-			metrics.CheckpointTotal.WithLabelValues("redirected", workload, ns).Inc()
-			a.log.WithField("backend", string(redirect.Backend)).
-				Warn("Checkpoint redirected to rootfs capture path")
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnprocessableEntity)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"redirect": "rootfs",
-				"backend":  string(redirect.Backend),
-				"reason":   redirect.Error(),
-			})
-			return
-		}
-		metrics.CheckpointTotal.WithLabelValues("failed", workload, ns).Inc()
-		a.log.WithError(err).Error("Checkpoint failed")
-		http.Error(w, fmt.Sprintf("checkpoint failed: %v", err), http.StatusInternalServerError)
-		return
-	}
-
-	metrics.CheckpointTotal.WithLabelValues("success", workload, ns).Inc()
-	metrics.CheckpointDuration.WithLabelValues(workload).Observe(duration)
-	if result != nil {
-		metrics.CheckpointSize.WithLabelValues(workload).Observe(float64(result.CheckpointSize))
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(result)
-}
-
-// Restore handler
-// restoreForRequest runs a restore: a /v1/restore request's, or an
-// automatic one's (criu_auto_restore.go). A variable for tests.
-var restoreForRequest = (*Agent).restoreProbed
-
-func (a *Agent) restoreHandler(w http.ResponseWriter, r *http.Request) {
-	var req RestoreRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("invalid request: %v", err), http.StatusBadRequest)
-		return
-	}
-
-	metrics.ActiveOperations.WithLabelValues("restore").Inc()
-	start := time.Now()
-
-	result, err := restoreForRequest(a, r.Context(), req)
-
-	metrics.ActiveOperations.WithLabelValues("restore").Dec()
-	duration := time.Since(start).Seconds()
-	workload := req.CheckpointID
-
-	if err != nil {
-		metrics.RestoreTotal.WithLabelValues("failed", workload, "default").Inc()
-		a.log.WithError(err).Error("Restore failed")
-		// A restored engine left taking no requests is disposed of, as the
-		// automatic restores do, rather than left to the caller. A group's
-		// member is its leader's to dispose of. In the background: the
-		// disposal may retry for minutes, and the caller has its answer now.
-		var ns *restoredNotServingError
-		if req.GPUShareFabricSession == "" && errors.As(err, &ns) && ns.Pod != "" {
-			// The restore's marker stays until then: an agent that stops
-			// before the disposal replaces the pod on its next run.
-			go func(ctx context.Context) {
-				if a.disposeFailedPlaceholder(ctx, ns.Namespace, ns.Pod, ns.UID, ns.Container,
-					a.log.WithFields(logrus.Fields{"checkpointId": req.CheckpointID, "pod": ns.Namespace + "/" + ns.Pod})) {
-					releaseNotServing(err)
-				}
-			}(context.WithoutCancel(r.Context()))
-		}
-		writeRestoreFailure(w, err)
-		return
-	}
-
-	metrics.RestoreTotal.WithLabelValues("success", workload, "default").Inc()
-	metrics.RestoreDuration.WithLabelValues(workload).Observe(duration)
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(result)
-}
-
-// List checkpoints handler
-func (a *Agent) deleteCheckpointHandler(w http.ResponseWriter, r *http.Request) {
-	id := mux.Vars(r)["id"]
-	dir := filepath.Join(a.config.CheckpointDir, id)
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		http.Error(w, "checkpoint not found", http.StatusNotFound)
-		return
-	}
-	// A copy a pod on this node restores from, or restored from, stays: a
-	// delete cascaded from another node's reaper (dropCatalogRow) must not
-	// pull it from under a restore. Its own node retires it once no pod
-	// holds it.
-	if pod, err := a.podRestoringFrom(r.Context(), id); err != nil || pod != "" {
-		why := "pod " + pod + " on this node restores from it"
-		if err != nil {
-			why = "cannot tell whether a pod on this node restores from it: " + err.Error()
-		}
-		http.Error(w, "checkpoint kept: "+why, http.StatusConflict)
-		return
-	}
-	if err := os.RemoveAll(dir); err != nil {
-		http.Error(w, fmt.Sprintf("failed to delete: %v", err), http.StatusInternalServerError)
-		return
-	}
-	a.log.WithField("id", id).Info("Deleted checkpoint")
-	w.WriteHeader(http.StatusNoContent)
+	return router
 }
 
 func (a *Agent) listCheckpointsHandler(w http.ResponseWriter, r *http.Request) {
 	entries, err := os.ReadDir(a.config.CheckpointDir)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to list checkpoints: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1119,7 +1154,7 @@ func (a *Agent) listCheckpointsHandler(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) listContainersHandler(w http.ResponseWriter, r *http.Request) {
 	containers, err := a.runtime.ListContainers(r.Context())
 	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to list containers: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1131,7 +1166,7 @@ func (a *Agent) listContainersHandler(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) gpuProcessesHandler(w http.ResponseWriter, r *http.Request) {
 	pids, err := a.cuda.FindGPUProcesses(r.Context())
 	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to get GPU processes: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1146,14 +1181,14 @@ func (a *Agent) gpuProcessesHandler(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) getPlaceholderManifestHandler(w http.ResponseWriter, r *http.Request) {
 	var req PlaceholderManifestRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("invalid request: %v", err), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
 
 	manifest, err := a.GeneratePlaceholderManifest(r.Context(), req)
 	if err != nil {
 		a.log.WithError(err).Error("Generate manifest failed")
-		http.Error(w, fmt.Sprintf("generate manifest failed: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1170,7 +1205,7 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 
 	// Validate checkpoint exists
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
-		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return
 	}
 
@@ -1179,7 +1214,7 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 	if relPath != "" {
 		cleaned := filepath.Clean(relPath)
 		if strings.Contains(cleaned, "..") {
-			http.Error(w, "invalid path", http.StatusBadRequest)
+			fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("invalid path"))
 			return
 		}
 		targetDir = filepath.Join(checkpointDir, cleaned)
@@ -1188,23 +1223,30 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 	// Double-check the resolved path is still under checkpointDir
 	absTarget, err := filepath.Abs(targetDir)
 	if err != nil || !strings.HasPrefix(absTarget, checkpointDir) {
-		http.Error(w, "invalid path", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("invalid path"))
 		return
 	}
 	serves, ok := a.peerServes(w, r, id, true)
 	if !ok {
 		return
 	}
+	// The agent's private output is never listed, whatever aliases it
+	// under a served tree (inPrivateDir).
+	if a.config.inPrivateDir(targetDir) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("failed to read directory"))
+		return
+	}
+	private := a.config.privateIDs()
 	relDir, _ := filepath.Rel(checkpointDir, targetDir)
 	relDir = filepath.ToSlash(relDir)
 	if !serves(relDir, true) {
-		http.Error(w, "failed to read directory", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("failed to read directory"))
 		return
 	}
 
 	entries, err := os.ReadDir(targetDir)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to read directory: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1217,6 +1259,9 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 	for _, entry := range entries {
 		info, err := entry.Info()
 		if err != nil || !serves(path.Join(relDir, entry.Name()), entry.IsDir()) {
+			continue
+		}
+		if id, ok := idOf(filepath.Join(targetDir, entry.Name())); (ok && private[id]) || a.config.legacyPrivateAt(filepath.Join(targetDir, entry.Name())) {
 			continue
 		}
 		files = append(files, fileEntry{
@@ -1260,13 +1305,18 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 	id := mux.Vars(r)["id"]
 	checkpointDir := filepath.Join(a.config.CheckpointDir, id)
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
-		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return
 	}
 	serves, ok := a.peerServes(w, r, id, true)
 	if !ok {
 		return
 	}
+	if a.config.inPrivateDir(checkpointDir) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
+		return
+	}
+	private := a.config.privateIDs()
 
 	type manifestFile struct {
 		Path  string `json:"path"`
@@ -1279,6 +1329,9 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 
 	err := filepath.Walk(checkpointDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
+			return err
+		}
+		if err := a.config.privateWalkDir(private, path, info); err != nil {
 			return err
 		}
 		if info.IsDir() || !info.Mode().IsRegular() {
@@ -1300,7 +1353,7 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		return nil
 	})
 	if err != nil {
-		http.Error(w, fmt.Sprintf("walk: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1331,11 +1384,11 @@ func (a *Agent) peerServes(w http.ResponseWriter, r *http.Request, id string, fr
 	case serves == nil:
 		_, span := tracing.Tracer().Start(r.Context(), peerCachedirRefusedSpan,
 			trace.WithAttributes(attribute.String("nvsnap.checkpoint", id), attribute.String("nvsnap.peer_route", r.URL.Path)))
-		span.SetStatus(codes.Error, "cachedir capture refused")
+		spanFailed(span, report.Msg("cachedir capture refused"))
 		span.End()
 		a.log.WithFields(logrus.Fields{"checkpoint": id, "route": r.URL.Path}).
 			Info("peer API: not serving a cachedir capture the receiving side would refuse (invalid or incomplete)")
-		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return nil, false
 	}
 	return serves, true
@@ -1351,12 +1404,12 @@ func (a *Agent) peerServes(w http.ResponseWriter, r *http.Request, id string, fr
 func (a *Agent) ensureLocalHandler(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 	if id == "" {
-		http.Error(w, "checkpoint id required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("checkpoint id required"))
 		return
 	}
 	if err := a.EnsureLocal(r.Context(), id); err != nil {
 		a.log.WithError(err).WithField("checkpoint_id", id).Warn("ensure-local cascade failed")
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		failErr(w, http.StatusBadGateway, err, codeBadGateway)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1375,12 +1428,12 @@ func (a *Agent) ensureLocalHandler(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) ensureCaptureLocalHandler(w http.ResponseWriter, r *http.Request) {
 	hash := mux.Vars(r)["hash"]
 	if hash == "" {
-		http.Error(w, "capture hash required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("capture hash required"))
 		return
 	}
 	if err := a.EnsureCaptureLocal(r.Context(), hash); err != nil {
 		a.log.WithError(err).WithField("hash", hash).Warn("ensure-capture-local cascade failed")
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		failErr(w, http.StatusBadGateway, err, codeBadGateway)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1391,7 +1444,7 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 	id := mux.Vars(r)["id"]
 	relPath := r.URL.Query().Get("path")
 	if relPath == "" {
-		http.Error(w, "path parameter required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("path parameter required"))
 		return
 	}
 
@@ -1399,13 +1452,13 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 
 	// Validate checkpoint exists
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
-		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return
 	}
 	if serves, ok := a.peerServes(w, r, id, false); !ok {
 		return
 	} else if !serves(filepath.ToSlash(relPath), false) {
-		http.Error(w, "file not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
 		return
 	}
 
@@ -1414,20 +1467,24 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 	targetFile, err := resolveWithinRoot(checkpointDir, relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			http.Error(w, "file not found", http.StatusNotFound)
+			fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
 		} else {
-			http.Error(w, "invalid path", http.StatusBadRequest)
+			fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("invalid path"))
 		}
 		return
 	}
 
+	if a.config.inPrivateDir(targetFile) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
+		return
+	}
 	info, err := os.Stat(targetFile)
 	if err != nil {
-		http.Error(w, "file not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
 		return
 	}
 	if info.IsDir() {
-		http.Error(w, "path is a directory", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("path is a directory"))
 		return
 	}
 
@@ -1438,7 +1495,7 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 	// receiver saturate network bandwidth on a single file).
 	f, err := os.Open(targetFile)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to open file: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	defer func() { _ = f.Close() }()

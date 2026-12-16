@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -811,5 +812,43 @@ func TestAgentTolerates(t *testing.T) {
 		if got := agentTolerates(tc.tolerations, n); got != tc.want {
 			t.Errorf("%s: %v, want %v", name, got, tc.want)
 		}
+	}
+}
+
+// A peer's error reply is read to peerErrorBodyMax, its 200 to
+// peerBodyMax: an error that quotes a megabytes-long reply is redacted on
+// every sink it reaches, at seconds a MiB, while a 200's JSON is decoded
+// whole.
+func TestFetchPeers_ErrorBodyBounded(t *testing.T) {
+	ips := make([]string, 0, 40000)
+	for i := 0; i < cap(ips); i++ {
+		ips = append(ips, fmt.Sprintf("10.%d.%d.%d", i>>16, (i>>8)&255, i&255))
+	}
+	okBody, err := json.Marshal(ips)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(okBody) <= peerErrorBodyMax || len(okBody) > peerBodyMax {
+		t.Fatalf("a 200 of %d bytes does not test the limits", len(okBody))
+	}
+	var fail atomic.Bool
+	fail.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if fail.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, strings.Repeat("e", 2<<20))
+			return
+		}
+		_, _ = w.Write(okBody)
+	}))
+	defer srv.Close()
+	_, err = fetchPeers(context.Background(), srv.URL, "fn", "etcd", "etcd", false)
+	if err == nil || len(err.Error()) > peerErrorBodyMax+256 {
+		t.Errorf("error of a 2 MiB error reply: %d bytes; want at most %d", len(fmt.Sprint(err)), peerErrorBodyMax+256)
+	}
+	fail.Store(false)
+	got, err := fetchPeers(context.Background(), srv.URL, "fn", "etcd", "etcd", false)
+	if err != nil || len(got) != len(ips) {
+		t.Errorf("a %d-byte 200: %d addresses, %v; want %d", len(okBody), len(got), err, len(ips))
 	}
 }

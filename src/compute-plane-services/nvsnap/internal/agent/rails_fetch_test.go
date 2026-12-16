@@ -30,6 +30,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -98,7 +100,9 @@ func TestRailsPods_CommonSpec(t *testing.T) {
 // gets the larger of the serve and fetch budgets.
 func TestRailsServePod(t *testing.T) {
 	until := time.Date(2026, 10, 23, 22, 0, 0, 0, time.UTC)
-	pod := railsServePod(testRailsConfig(), "src-node", "/var/lib/containerd/nvsnap-checkpoints", testOwner, until)
+	cfg := testRailsConfig()
+	cfg.JobsHostDir = "/var/lib/kubelet/nvsnap/rails-jobs"
+	pod := railsServePod(cfg, "src-node", "/var/lib/containerd/nvsnap-checkpoints", testOwner, until)
 	if pod.Name != "nvsnap-rails-serve-src-node" || pod.GenerateName != "" {
 		t.Errorf("name %q generateName %q, want the node's fixed name", pod.Name, pod.GenerateName)
 	}
@@ -118,8 +122,16 @@ func TestRailsServePod(t *testing.T) {
 	if c.VolumeMounts[0].ReadOnly {
 		t.Error("the rails pod mounts the checkpoints read-only; its fetches could not land")
 	}
-	if c.Command[0] != "/bin/sh" || !strings.Contains(c.Command[2], "/data/.rails-jobs") || c.Command[3] != "nvstor-peer" {
+	if c.Command[0] != "/bin/sh" || !strings.Contains(c.Command[2], "J="+railsJobsMountPath+"\n") || c.Command[3] != "nvstor-peer" {
 		t.Errorf("command %q, want the jobs loop around nvstor-peer", c.Command)
+	}
+	// The jobs directory is its own volume, mounted apart from the
+	// served root (/data): nothing a fetch prints lies under it.
+	if len(pod.Spec.Volumes) != 2 || pod.Spec.Volumes[1].HostPath == nil || pod.Spec.Volumes[1].HostPath.Path != cfg.JobsHostDir {
+		t.Errorf("volumes %+v, want the checkpoints and the jobs directory %s", pod.Spec.Volumes, cfg.JobsHostDir)
+	}
+	if len(c.VolumeMounts) != 2 || c.VolumeMounts[1].MountPath != railsJobsMountPath || pathWithin(railsJobsMountPath, railsMountPath) || pathWithin(railsMountPath, railsJobsMountPath) {
+		t.Errorf("mounts %+v, want the jobs directory at %s, apart from %s", c.VolumeMounts, railsJobsMountPath, railsMountPath)
 	}
 	if c.ReadinessProbe == nil {
 		t.Error("serve pod has no readiness probe; the fetch would start before it listens")
@@ -209,7 +221,7 @@ func TestFreeSpaceAllows(t *testing.T) {
 }
 
 func TestParseFetchOutput(t *testing.T) {
-	res, err := parseFetchOutput(0, "copied 3 files\n"+`{"ok":true,"exit_code":0,"error":null,"error_kind":null,"files":3,"bytes":1073741824,"seconds":0.5,"retries":0,"reconnects":0,"failovers":0,"source":"10.0.0.1:9890","content_digest":"ab","attributes":"mode+mtime+owner","setid_kept":false,"setid_cleared":0,"version":"0.1.0","commit":"fd09ff3"}`+"\n", "")
+	res, err := parseFetchOutput(t.Context(), 0, "copied 3 files\n"+`{"ok":true,"exit_code":0,"error":null,"error_kind":null,"files":3,"bytes":1073741824,"seconds":0.5,"retries":0,"reconnects":0,"failovers":0,"source":"10.0.0.1:9890","content_digest":"ab","attributes":"mode+mtime+owner","setid_kept":false,"setid_cleared":0,"version":"0.1.0","commit":"fd09ff3"}`+"\n", "")
 	if err != nil || res.Files != 3 || res.Bytes != 1<<30 || res.Version != "0.1.0" {
 		t.Fatalf("success: %+v %v", res, err)
 	}
@@ -217,19 +229,22 @@ func TestParseFetchOutput(t *testing.T) {
 		t.Errorf("rate %s, want 2.00", g)
 	}
 
-	_, err = parseFetchOutput(4, `{"ok":false,"exit_code":4,"error":"all sources busy","error_kind":"unavailable","files":0,"bytes":0}`, "")
-	if err == nil || !strings.Contains(err.Error(), "unavailable") || !strings.Contains(err.Error(), "all sources busy") {
+	_, err = parseFetchOutput(t.Context(), 4, `{"ok":false,"exit_code":4,"error":"all sources busy","error_kind":"unavailable","files":0,"bytes":0}`, "")
+	// The kind is the tool's word, the message its text: only the first
+	// is said, the second goes to the tool log.
+	if err == nil || !strings.Contains(err.Error(), "kind=RAILS_KIND_UNAVAILABLE") || strings.Contains(err.Error(), "all sources busy") ||
+		!report.HasCode(err, codeRailsFetchFailed) {
 		t.Errorf("exit 4: %v", err)
 	}
 
 	// Killed by a signal: no JSON line, the exit code decides.
-	_, err = parseFetchOutput(143, "", "")
+	_, err = parseFetchOutput(t.Context(), 143, "", "")
 	if err == nil || !strings.Contains(err.Error(), "143") {
 		t.Errorf("killed: %v", err)
 	}
 
 	// A zero exit with a line that says otherwise is a failure.
-	if _, err = parseFetchOutput(0, `{"ok":false,"exit_code":1,"error":"x","error_kind":"other"}`, ""); err == nil {
+	if _, err = parseFetchOutput(t.Context(), 0, `{"ok":false,"exit_code":1,"error":"x","error_kind":"other"}`, ""); err == nil {
 		t.Error("ok:false accepted")
 	}
 }
@@ -277,10 +292,9 @@ type railsCluster struct {
 }
 
 // runJobs plays the rails pod's jobs loop (railsPodScript) over the jobs
-// directory under dir until the test ends.
-func (c *railsCluster) runJobs(t *testing.T, dir string) {
+// directory jd until the test ends.
+func (c *railsCluster) runJobs(t *testing.T, jd string) {
 	t.Helper()
-	jd := filepath.Join(dir, railsJobsDir)
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	t.Cleanup(func() { close(stop); <-done })
@@ -400,16 +414,26 @@ func (c *railsCluster) deletedNames() []string {
 	return slices.Clone(c.deleted)
 }
 
+// keepJobsDir is cfg with a's rails jobs directory, the one its cluster's
+// jobs loop (runJobs) watches.
+func keepJobsDir(a *Agent, cfg RailsConfig) RailsConfig {
+	cfg.JobsDir, cfg.JobsHostDir = a.config.Rails.JobsDir, a.config.Rails.JobsHostDir
+	return cfg
+}
+
 func railsAgent(t *testing.T, catalogURL string, c *railsCluster) (a *Agent, dir string) {
 	t.Helper()
 	a, dir = receiverAgent(t, catalogURL)
 	a.config.Rails = testRailsConfig()
+	// The jobs directory, apart from the checkpoints, as the chart mounts it.
+	a.config.Rails.JobsDir = t.TempDir()
+	a.config.Rails.JobsHostDir = a.config.Rails.JobsDir
 	// A roomy disk, whatever the one the test runs on holds.
 	orig := diskSpace
 	t.Cleanup(func() { diskSpace = orig })
 	diskSpace = func(string) (uint64, uint64, error) { return 900 << 30, 1000 << 30, nil }
 	a.kubeClient = c.kube
-	c.runJobs(t, dir)
+	c.runJobs(t, a.config.Rails.JobsDir)
 	return a, dir
 }
 
@@ -461,7 +485,7 @@ func TestEnsureLocal_RailsSuccess(t *testing.T) {
 	if len(c.deletedNames()) != 0 {
 		t.Errorf("deleted %v; the rails pods are their nodes' agents' to reap", c.deletedNames())
 	}
-	if left, _ := filepath.Glob(filepath.Join(dir, railsJobsDir, "*")); len(left) != 0 {
+	if left, _ := filepath.Glob(filepath.Join(a.config.Rails.JobsDir, "*")); len(left) != 0 {
 		t.Errorf("job files left: %v", left)
 	}
 	if atomic.LoadInt32(peerAdds) != 1 {
@@ -528,7 +552,7 @@ func TestEnsureLocal_RailsFetchFailsFallsThrough(t *testing.T) {
 	if len(c.deletedNames()) != 0 {
 		t.Errorf("deleted %v; a failed fetch leaves the rails pods to their nodes' agents", c.deletedNames())
 	}
-	if left, _ := filepath.Glob(filepath.Join(dir, railsJobsDir, "*")); len(left) != 0 {
+	if left, _ := filepath.Glob(filepath.Join(a.config.Rails.JobsDir, "*")); len(left) != 0 {
 		t.Errorf("job files left: %v", left)
 	}
 }
@@ -589,7 +613,7 @@ func TestFetchOverRails_CleansUpAfterCancel(t *testing.T) {
 	if len(c.jobArgs()) != 1 {
 		t.Errorf("%d fetches handed over, want 1", len(c.jobArgs()))
 	}
-	if left, _ := filepath.Glob(filepath.Join(dir, railsJobsDir, "*")); len(left) != 0 {
+	if left, _ := filepath.Glob(filepath.Join(a.config.Rails.JobsDir, "*")); len(left) != 0 {
 		t.Errorf("job files left after the cancel: %v", left)
 	}
 }
@@ -632,7 +656,7 @@ func TestFetchOverRails_KeepsStagingOfAFetchThatMayRun(t *testing.T) {
 		t.Fatalf("staging removed while the fetch may run: %v", err)
 	}
 	// It ends.
-	jobs, _ := filepath.Glob(filepath.Join(dir, railsJobsDir, "*.run"))
+	jobs, _ := filepath.Glob(filepath.Join(a.config.Rails.JobsDir, "*.run"))
 	for _, j := range jobs {
 		_ = os.WriteFile(strings.TrimSuffix(j, ".run")+".exit", []byte("143\n"), 0o600)
 	}
@@ -819,5 +843,19 @@ func TestRailsHostNICMode(t *testing.T) {
 func TestRailsKeepFreeDefaultAboveEvictionLine(t *testing.T) {
 	if got := (RailsConfig{}).keepFreePercent(); got < 20 {
 		t.Fatalf("default keep-free %d%%, want at least 20%% (kubelet nodefs eviction at 10%%)", got)
+	}
+}
+
+// nvstor-peer's error_kind is tool output: a known kind becomes its code,
+// any other value the fixed RAILS_KIND_UNRECOGNIZED, and its text reaches
+// neither the error nor its Failure.
+func TestParseFetchOutput_KindIsACode(t *testing.T) {
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
+	for kind, want := range map[string]string{"unavailable": "kind=RAILS_KIND_UNAVAILABLE", "zqkindcanary": "kind=RAILS_KIND_UNRECOGNIZED"} {
+		_, err := parseFetchOutput(t.Context(), 3, `{"ok":false,"exit_code":3,"error":"x","error_kind":"`+kind+`"}`, "")
+		b, _ := report.FailureOf(err, report.Unknown).MarshalJSON()
+		if !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "zqkindcanary") || strings.Contains(string(b), "zqkindcanary") {
+			t.Errorf("kind %q: error %q, failure %s; want %s and no tool text", kind, err, b, want)
+		}
 	}
 }

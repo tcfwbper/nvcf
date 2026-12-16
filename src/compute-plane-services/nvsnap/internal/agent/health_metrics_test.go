@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 )
@@ -267,8 +268,8 @@ func TestObserveRefusalCountsNotCapturable(t *testing.T) {
 	}
 	m0, o0 := mptcp(), other()
 	log := c.a.log.WithField("t", 1)
-	c.observeRefusal(context.Background(), "k", &p, 1, "preflight: w-0: process 7 (nats-server) holds MPTCP sockets (fd 4)", log)
-	c.observeRefusal(context.Background(), "k", &p, 1, "no nvsnap agent came after 10m0s: n1", log)
+	c.observeRefusal(context.Background(), "k", &p, 1, report.Msg("preflight: w-0: process 7 (nats-server) holds MPTCP sockets (fd 4)"), log)
+	c.observeRefusal(context.Background(), "k", &p, 1, report.Msg("no nvsnap agent came after 10m0s: n1"), log)
 	if mptcp() != m0+1 || other() != o0+1 {
 		t.Errorf("not_capturable_total mptcp %v other %v, want %v and %v", mptcp(), other(), m0+1, o0+1)
 	}

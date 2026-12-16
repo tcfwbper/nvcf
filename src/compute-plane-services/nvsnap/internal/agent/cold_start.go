@@ -36,6 +36,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -57,7 +58,7 @@ func coldStarted(pod *corev1.Pod) bool {
 // idle program was not given the workload's argv (an older webhook, or a
 // capture that did not record it), or the pod's containers would not be
 // restarted in place.
-var errNoColdStart = errors.New("the placeholder cannot start its workload in place")
+var errNoColdStart = report.Sentinel(report.NewCode("NO_COLD_START"), report.Msg("the placeholder cannot start its workload in place"))
 
 // disposeFailedPlaceholder gets placeholder ns/name (uid, when known),
 // whose restore failed, going again. Deleting it leaves its replacement to

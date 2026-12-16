@@ -5,11 +5,13 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/sirupsen/logrus"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,6 +21,7 @@ import (
 // A blocked agent runs nothing, so the refusal must reach the cluster
 // without it: a Warning Event on the node, recorded once at startup.
 func TestRecordDataFSBlockedEventOnNode(t *testing.T) {
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
 	kc := fake.NewSimpleClientset()
 	v := DataFSVerdict{Result: DataFSOnImage, Reason: "checkpoints /var/lib/containers/x is on the image filesystem"}
 	if err := RecordDataFSBlockedEvent(context.Background(), kc, "node-a", v); err != nil {
@@ -38,8 +41,10 @@ func TestRecordDataFSBlockedEventOnNode(t *testing.T) {
 	if e.InvolvedObject.Kind != "Node" || e.InvolvedObject.Name != "node-a" {
 		t.Errorf("event involves %s/%s, want Node/node-a", e.InvolvedObject.Kind, e.InvolvedObject.Name)
 	}
-	if !strings.Contains(e.Message, "on_image_fs") || !strings.Contains(e.Message, v.Reason) {
-		t.Errorf("event message %q lacks the result or reason", e.Message)
+	// The verdict's reason names paths on the node: it is in the tool
+	// log the message names, not the message.
+	if !strings.Contains(e.Message, "on_image_fs") || strings.Contains(e.Message, v.Reason) || !strings.Contains(e.Message, "log=") {
+		t.Errorf("event message %q: want the result and the log, not the reason", e.Message)
 	}
 }
 
@@ -110,6 +115,32 @@ func TestRecoverWhileBlockedThawsHoldsAfterTheRootMoved(t *testing.T) {
 	for _, c := range held {
 		if frozenState(t, c) != "0" {
 			t.Errorf("%s still frozen after the agent restarted with a new data root", c)
+		}
+	}
+}
+
+// The blocked agent's event reason names its cause: a private directory
+// that could not be made private is not data on the image filesystem.
+func TestRecordDataFSBlockedEvent_ReasonMatchesResult(t *testing.T) {
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
+	for _, c := range []struct {
+		v    DataFSVerdict
+		want string
+	}{
+		{DataFSVerdict{Result: DataFSOnImage, Reason: "on the image fs"}, "NvsnapDataOnImageFS"},
+		{PrivateDirsVerdict(errors.New("not 0700")), "NvsnapPrivateDirUnsafe"},
+	} {
+		v, want := c.v, c.want
+		kc := fake.NewSimpleClientset()
+		if err := RecordDataFSBlockedEvent(context.Background(), kc, "node-a", v); err != nil {
+			t.Fatal(err)
+		}
+		evs, err := kc.CoreV1().Events(metav1.NamespaceDefault).List(context.Background(), metav1.ListOptions{})
+		if err != nil || len(evs.Items) != 1 {
+			t.Fatalf("%s: %v %v", v.Result, evs, err)
+		}
+		if got := evs.Items[0].Reason; got != want {
+			t.Errorf("%s: event reason %s, want %s", v.Result, got, want)
 		}
 	}
 }

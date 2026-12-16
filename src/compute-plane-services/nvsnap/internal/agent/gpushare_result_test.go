@@ -27,7 +27,7 @@ func runFakeToolArgs(t *testing.T, args []string, stderr string, code int) (stri
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), "sh", "-c", `printf '%s' "$1" >&2; exit "$2"`, //nolint:gosec // a fixed script of this test
 		"tool", stderr, strconv.Itoa(code))
-	return runTool(cmd, args)
+	return runTool(t.Context(), cmd, args)
 }
 
 // resultLine is a v1 result line with the given fields.
@@ -276,8 +276,8 @@ func TestToolResult_LastLineCounts(t *testing.T) {
 // The result line is not a failure line of its own in the error's summary.
 func TestToolFailures_SkipsTheResultLine(t *testing.T) {
 	out := "suspend failed; rolled back, the workload runs as before\n" + resultLine("failed", "resumed", "lock")
-	if got := toolFailures(out); strings.Contains(got, "nvsnap-result") {
-		t.Errorf("toolFailures = %q, lists the result line", got)
+	if got := toolErrorOf(t.Context(), suspendArgs, exitError(t), out).Error(); strings.Contains(got, "nvsnap-result") {
+		t.Errorf("error = %q, lists the result line", got)
 	}
 }
 
@@ -316,7 +316,7 @@ func TestToolResult_FailedWait(t *testing.T) {
 	for _, line := range []string{"", `nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class":"lock"}`} {
 		cmd := exec.CommandContext(t.Context(), "sh", "-c", `printf '%s' "$1" >&2; exit 0`, "tool", line) //nolint:gosec // fixed script and test inputs
 		cmd.Stdin = iotest.ErrReader(exec.ErrWaitDelay)
-		_, err := runTool(cmd, []string{"suspend", "7"})
+		_, err := runTool(t.Context(), cmd, []string{"suspend", "7"})
 		if !errors.Is(err, exec.ErrWaitDelay) || cmd.ProcessState == nil || !cmd.ProcessState.Success() {
 			t.Fatalf("want a pipe error after exit 0, got %v (%v)", err, cmd.ProcessState)
 		}
@@ -326,7 +326,7 @@ func TestToolResult_FailedWait(t *testing.T) {
 	}
 	cmd := exec.CommandContext(t.Context(), "./missing")
 	cmd.Dir = t.TempDir()
-	_, err := runTool(cmd, []string{"suspend", "7"})
+	_, err := runTool(t.Context(), cmd, []string{"suspend", "7"})
 	if err == nil || cmd.Process != nil || sourceMustBeReplaced(suspendFailure(err)) {
 		t.Fatalf("a tool that never started cannot suspend the source, got %v", err)
 	}

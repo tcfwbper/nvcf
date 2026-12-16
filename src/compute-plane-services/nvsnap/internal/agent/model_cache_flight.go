@@ -21,7 +21,6 @@ import (
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	coordv1 "k8s.io/api/coordination/v1"
@@ -31,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelcache"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -291,7 +291,7 @@ func (c *nodeModelCache) renewLoop(ctx context.Context, f *flight) {
 	}
 }
 
-var errNotHolder = errors.New("model cache: the Lease is held by another")
+var errNotHolder = report.Sentinel(report.NewCode("NOT_HOLDER"), report.Msg("model cache: the Lease is held by another"))
 
 // listed reports whether this node is a source of key: its copy is
 // published and others can fetch it.
@@ -811,7 +811,7 @@ func (c *nodeModelCache) addLiveRoutes(r *mux.Router) {
 func (c *nodeModelCache) liveSourceFor(w http.ResponseWriter, r *http.Request) *liveSource {
 	key := mux.Vars(r)["key"]
 	if !modelcache.ValidKey(key) {
-		http.Error(w, "bad key", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("bad key"))
 		return nil
 	}
 	c.mu.Lock()
@@ -824,7 +824,7 @@ func (c *nodeModelCache) liveSourceFor(w http.ResponseWriter, r *http.Request) *
 	// The reader names the pod it chose; this node's source may be another
 	// pod's volume (the node's first waiting pod is its only relay).
 	if uid := r.URL.Query().Get("uid"); uid != "" && uid != src.uid {
-		http.Error(w, "not this pod's source", http.StatusGone)
+		fail(w, http.StatusGone, codeNotFound, report.Msg("not this pod's source"))
 		return nil
 	}
 	return src
@@ -886,8 +886,7 @@ func (h *httpLiveClient) View(ctx context.Context) (liveView, error) {
 		err = h.c.getJSON(ctx, b, &v)
 	}
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		spanFailed(span, report.SafeOf(err, codeInternal))
 		var se *peerStatusError
 		if errors.As(err, &se) && se.code == http.StatusGone {
 			// The node serves another pod's volume: no source here.
@@ -907,8 +906,7 @@ func (h *httpLiveClient) Open(ctx context.Context, rel string) (io.ReadCloser, e
 	ctx, span := tracing.Tracer().Start(ctx, "model_cache.live_file")
 	span.SetAttributes(attribute.String("nvsnap.model_cache.key", h.key), attribute.String("nvsnap.peer", h.node))
 	fail := func(err error) (io.ReadCloser, error) {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		spanFailed(span, report.SafeOf(err, codeInternal))
 		span.End()
 		return nil, err
 	}

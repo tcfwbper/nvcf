@@ -234,6 +234,115 @@ imagePullSecrets:
 {{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.nvsnapOverlays "sub" "overlays" "key" "agent.hostPaths.nvsnapOverlays" "ctx" .) -}}
 {{- end }}
 
+{{- define "nvsnap.agent.toolLogsPath" -}}
+{{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.toolLogs "sub" "tool-logs" "key" "agent.hostPaths.toolLogs" "ctx" .) -}}
+{{- end }}
+
+{{- /* The host directories whose contents are served off the node,
+       copied by L2 or mounted into pods (the chart side of the agent's
+       Config.servedDirs), one "<key>=<path>" per line: the checkpoints,
+       the earlier checkpoint directories, the cache, staging, overlays,
+       model volumes (with agent.modelVolume on), node model cache (with
+       agent.nodeModelCache on: the agent counts them only then), kubelet
+       pods directory and bundle root. A data path left to derive is listed
+       only with a dataRoot to derive it from, so a render without one
+       fails where it did before. Paths are compared as written: a
+       template cannot see the host's symlinks or mounts. The kubelet
+       resolves a hostPath's symlinks when it mounts it, so a host alias
+       reaches the agent as two mounts of one tree, which the agent's
+       startup check refuses (Config.CheckToolLogDir reads the mount
+       table). */ -}}
+{{- define "nvsnap.agent.servedHostPaths" -}}
+{{- $hp := .Values.agent.hostPaths }}
+{{- $mc := .Values.agent.nodeModelCache | default dict }}
+{{- $out := list }}
+{{- $keys := list "checkpoints" "nvsnapCache" "nvsnapStaging" "nvsnapOverlays" }}
+{{- if (.Values.agent.modelVolume).enabled }}{{ $keys = append $keys "nvsnapModels" }}{{ end }}
+{{- range $k := $keys }}
+{{- if or (index $hp $k) $.Values.agent.dataRoot }}
+{{- $out = append $out (printf "agent.hostPaths.%s=%s" $k (include (printf "nvsnap.agent.%sPath" (get (dict "checkpoints" "checkpoints" "nvsnapCache" "cache" "nvsnapStaging" "staging" "nvsnapOverlays" "overlays" "nvsnapModels" "models") $k)) $)) }}
+{{- end }}
+{{- end }}
+{{- if and $mc.enabled (or $mc.root .Values.agent.dataRoot) }}
+{{- $out = append $out (printf "agent.nodeModelCache.root=%s" (include "nvsnap.agent.modelCachePath" .)) }}
+{{- end }}
+{{- range splitList "," (include "nvsnap.agent.previousCheckpointDirs" .) }}
+{{- if . }}{{ $out = append $out (printf "agent.previousCheckpointDirs=%s" .) }}{{ end }}
+{{- end }}
+{{- $out = append $out (printf "agent.nodeModelCache.kubeletPodsDir=%s" ($mc.kubeletPodsDir | default "/var/lib/kubelet/pods")) }}
+{{- $out = append $out (printf "agent.l2.hostBundleRoot=%s" (.Values.agent.l2.hostBundleRoot | default "/var/lib/containerd/nvsnap-bundle")) }}
+{{- join "\n" $out }}
+{{- end }}
+
+{{/*
+The agent container's served directories that a value can move, one
+"--flag=path" per line, for the flags the chart renders with these values:
+the agent compares its --tool-log-dir (/var/lib/nvsnap/tool-logs) against
+them (Config.CheckToolLogDir in internal/agent/tool_run.go), so the chart
+refuses what the agent would. The others are fixed paths beside the tool
+logs (/var/lib/nvsnap/checkpoints, previous-checkpoints/<i>, kubelet-pods,
+/run/nvsnap-rails). The host side is nvsnap.agent.servedHostPaths.
+*/}}
+{{- define "nvsnap.agent.servedContainerPaths" -}}
+{{- $out := list (printf "--rootfs-cache-dir=%s" (include "nvsnap.agent.cachePath" .)) (printf "--overlay-root=%s" (include "nvsnap.agent.overlaysPath" .)) }}
+{{- if and .Values.agent.modelVolume .Values.agent.modelVolume.enabled }}
+{{- $out = append $out (printf "--model-volume-host-root=%s" (include "nvsnap.agent.modelsPath" .)) }}
+{{- end }}
+{{- if and .Values.agent.nodeModelCache .Values.agent.nodeModelCache.enabled }}
+{{- $out = append $out (printf "--node-model-cache-root=%s" (include "nvsnap.agent.modelCachePath" .)) }}
+{{- end }}
+{{- with .Values.agent.l2.hostBundleRoot }}
+{{- $out = append $out (printf "--webhook-host-bundle-root=%s" .) }}
+{{- end }}
+{{- join "\n" $out }}
+{{- end }}
+
+{{/*
+Other host directories the agent container mounts at their host path,
+which the agent does not compare (it has no flag for them), one
+"<key>=<path>" per line: two mounts must not nest with the agent's
+private directories there either.
+*/}}
+{{- define "nvsnap.agent.mountedContainerPaths" -}}
+{{- $out := list (printf "agent.hostPaths.nvsnapStaging=%s" (include "nvsnap.agent.stagingPath" .)) }}
+{{- with .Values.agent.hostPaths.containerdStorage }}
+{{- $out = append $out (printf "agent.hostPaths.containerdStorage=%s" .) }}
+{{- end }}
+{{- with .Values.agent.hostPaths.containerdSock }}
+{{- $out = append $out (printf "agent.hostPaths.containerdSock(dir)=%s" (dir .)) }}
+{{- end }}
+{{- join "\n" $out }}
+{{- end }}
+
+{{/*
+The agent's private directories (bytes it did not write, kept on the
+node), one "name=path" per line: in the agent container, as the agent's
+flags (Config.privateDirs in internal/agent/tool_run.go), and on the host,
+as the values keys. The rails jobs only with rails on.
+*/}}
+{{- define "nvsnap.agent.privateContainerPaths" -}}
+{{- $out := list "--tool-log-dir=/var/lib/nvsnap/tool-logs" }}
+{{- if (.Values.agent.rails).enabled }}
+{{- $out = append $out "--rails-jobs-dir=/var/lib/nvsnap/rails-jobs" }}
+{{- end }}
+{{- join "\n" $out }}
+{{- end }}
+
+{{- define "nvsnap.agent.privateHostPaths" -}}
+{{- $out := list }}
+{{- if or .Values.agent.hostPaths.toolLogs .Values.agent.dataRoot }}
+{{- $out = append $out (printf "agent.hostPaths.toolLogs=%s" (include "nvsnap.agent.toolLogsPath" .)) }}
+{{- end }}
+{{- if (.Values.agent.rails).enabled }}
+{{- $out = append $out (printf "agent.hostPaths.railsJobs=%s" (include "nvsnap.agent.railsJobsPath" .)) }}
+{{- end }}
+{{- join "\n" $out }}
+{{- end }}
+
+{{- define "nvsnap.agent.railsJobsPath" -}}
+{{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.railsJobs "sub" "rails-jobs" "key" "agent.hostPaths.railsJobs" "ctx" .) -}}
+{{- end }}
+
 {{- define "nvsnap.agent.modelsPath" -}}
 {{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.nvsnapModels "sub" "models" "key" "agent.hostPaths.nvsnapModels" "ctx" .) -}}
 {{- end }}

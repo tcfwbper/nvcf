@@ -25,13 +25,13 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -42,7 +42,7 @@ import (
 
 // errResumeStalled marks a leave-running capture whose workload did not
 // run again after its resume.
-var errResumeStalled = errors.New(metrics.ResumeStalledText)
+var errResumeStalled = report.Sentinel(codeResumeStalled, report.Msg(metrics.ResumeStalledText))
 
 // membersAfterResume checks, after a leave-running resume, that every
 // GPU process of the workload (session leader hostPID) the capture

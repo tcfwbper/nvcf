@@ -35,10 +35,12 @@ limitations under the License.
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,16 +51,17 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // errNotPlaceholder marks a restore refused because the target already runs
 // a GPU workload: a pod restored before, or not a placeholder at all.
-var errNotPlaceholder = errors.New("refusing to restore into a non-placeholder")
+var errNotPlaceholder = report.Sentinel(report.NewCode("NOT_PLACEHOLDER"), report.Msg("refusing to restore into a non-placeholder"))
 
 func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, checkpointDir string, placeholderInfo *containerd.ContainerInfo, startTime time.Time, group restoreV2Group, log *logrus.Entry) (*RestoreResult, error) {
 	if placeholderInfo == nil {
@@ -180,14 +183,14 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		}
 		log.WithField("maxNSPID", maxPID).Info("criu-v2: placeholder reserved its pid range")
 	}
-	// CRIU's log and stats, in a directory of the agent's.
-	criuWorkDir := filepath.Join(a.config.CheckpointDir, ".restore-work", strconv.Itoa(hostPID))
-	_ = os.RemoveAll(criuWorkDir)
-	if merr := os.MkdirAll(criuWorkDir, 0o700); merr != nil {
-		return nil, fmt.Errorf("criu-v2: restore work directory: %w", merr)
+	// CRIU's log, stats and lists, in a work directory of the tool log's:
+	// never under the checkpoint directory the node serves.
+	tw, err := toollog.NewWork(ctx, "restore")
+	if err != nil {
+		return nil, fmt.Errorf("criu-v2: restore work directory: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(criuWorkDir) }()
-	criuWork, err := openConfinedDir(criuWorkDir)
+	defer tw.Remove()
+	criuWork, err := openConfinedDir(tw.Dir())
 	if err != nil {
 		return nil, fmt.Errorf("criu-v2: restore work directory: %w", err)
 	}
@@ -249,7 +252,7 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		log = log.WithField("fabricSession", group.Session)
 	}
 	directIO := gs != nil && criuSupportsDirectImageIO(a.agentCRIUHelp())
-	args := pidNSRestoreArgs(checkpointDir, criuWorkDir, PIDNSRestoreRoot, pidnsCapture.Mounts, pidnsCapture.UnixListeners,
+	args := pidNSRestoreArgs(checkpointDir, tw, PIDNSRestoreRoot, pidnsCapture.Mounts, pidnsCapture.UnixListeners,
 		gs != nil, directIO, group.InetAddrMap, resolveCRIUPluginDir(a.config.CRIUPath, log))
 	args = append(args, stdioInheritFDs(pidnsCapture)...)
 	// The restore does not count as time the restored tasks ran
@@ -313,51 +316,11 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 	// namespace it runs in, which must be the pod's
 	// (docs/design/TOOLS-OUTSIDE-THE-WORKLOAD.md).
 	nsArgs := append([]string{"-t", strconv.Itoa(hostPID), "-p", "-n", "--", self, "pidns-restore-exec", a.config.CRIUPath}, args...)
-	cmd := exec.CommandContext(rctx, "nsenter", nsArgs...) //nolint:gosec // the agent's own binaries, arguments it builds
-	cmd.ExtraFiles = files
-	// criu forks the restorer and the restored tree below it. A failed
-	// restore has been seen leave criu waiting on its restorer tasks for
-	// good ("Restoring FAILED" logged, process alive 20 min later,
-	// 2026-10-04), and killing only nsenter would orphan that tree. Run
-	// the whole thing in its own process group, kill the group on cancel,
-	// and cancel as soon as the restore log reports failure.
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	cmd.WaitDelay = 10 * time.Second
-	go cancelWhenRestoreFailed(rctx, criuWork, restoreFailureGrace, cancel, log)
-	cmd.Env = []string{
-		"PATH=" + filepath.Dir(a.config.CRIUPath) + ":/usr/sbin:/usr/bin:/sbin:/bin",
-		"HOME=/root",
-		PIDNSFDsEnv + "=" + fds.String(),
-	}
-	// Place criu — and therefore the restored tree, which inherits its
-	// cgroup (--manage-cgroups=ignore) — into the PLACEHOLDER's cgroup via
-	// clone3(CLONE_INTO_CGROUP). Without this the restored workload lives
-	// in the agent's cgroup: wrong accounting, and an agent restart or
-	// rollout kills it. In the placeholder's cgroup its lifecycle follows
-	// the placeholder pod (deleting the pod kills the restored tree).
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if cgFD, cerr := placeholderCgroupDirFD(procBase, hostPID); cerr != nil {
-		log.WithError(cerr).Warn("criu-v2: could not open placeholder cgroup; restored tree will live in the agent's cgroup")
-	} else {
-		defer func() { _ = syscall.Close(cgFD) }()
-		cmd.SysProcAttr.UseCgroupFD = true
-		cmd.SysProcAttr.CgroupFD = cgFD
-	}
-	out, err := cmd.CombinedOutput()
+	err = a.runPIDNSRestoreCRIU(ctx, rctx, cancel, nsArgs, files, fds, criuWork, procBase, hostPID, log)
 	if err != nil {
-		criuSpan.RecordError(err)
-		criuSpan.SetStatus(codes.Error, "CRIU restore failed (criu-v2)")
+		spanFailed(criuSpan, report.SafeOf(err, codeRestoreFailed))
 		criuSpan.End()
-		tail := "(no restore.log)"
-		if b, terr := criuWork.readTail("restore.log", restoreLogTail); terr == nil {
-			tail = tailOfText(string(b), 8)
-		}
-		return nil, fmt.Errorf("criu-v2 restore: %w (output: %s; restore.log tail: %s)", err, strings.TrimSpace(string(out)), tail)
+		return nil, err
 	}
 	criuSpan.End()
 	times.add("criu", time.Since(criuStart))
@@ -455,8 +418,7 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 			log.WithField("gpuEntries", made).Info("criu-v2: the restored tree has the pod's GPUs")
 			rdma, err := installPlaceholderRDMA(procBase, hostPID, p)
 			if err != nil {
-				gsSpan.RecordError(err)
-				gsSpan.SetStatus(codes.Error, "give the restored tree the pod's RDMA devices")
+				spanFailed(gsSpan, report.Join(report.Msg("give the restored tree the pod's RDMA devices"), report.SafeOf(err, codeInternal)))
 				gsSpan.End()
 				return fmt.Errorf("gpushare resume: give the restored tree the pod's RDMA devices: %w", err)
 			}
@@ -482,8 +444,7 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 			times.add("clock_wait", waited)
 		}
 		if err != nil {
-			gsSpan.RecordError(err)
-			gsSpan.SetStatus(codes.Error, "gpushare resume failed")
+			spanFailed(gsSpan, report.Join(report.Msg("gpushare resume failed"), report.SafeOf(err, codeInternal)))
 			gsSpan.End()
 			return fmt.Errorf("gpushare resume: %w", err)
 		}
@@ -697,6 +658,59 @@ func nsPIDOf(procBase string, pid int) (int, error) {
 		return strconv.Atoi(fields[len(fields)-1])
 	}
 	return 0, fmt.Errorf("no NSpid line for %d", pid)
+}
+
+// runPIDNSRestoreCRIU runs CRIU's restore through nsenter (nsArgs) in its
+// own process group, cancelled once its log reports failure, in the
+// placeholder's cgroup. Its log is restore.log in criuWork, CRIU's work
+// directory (-W): a work directory of the tool log, never under the
+// checkpoint directory the node serves. A failure comes back as
+// criuRestoreFailed, the log's end kept in the tool log.
+func (a *Agent) runPIDNSRestoreCRIU(ctx, rctx context.Context, cancel context.CancelFunc, nsArgs []string, files []*os.File, fds PIDNSFDs, criuWork *confinedDir, procBase string, hostPID int, log *logrus.Entry) error {
+	cmd := exec.CommandContext(rctx, "nsenter", nsArgs...) //nolint:gosec // the agent's own binaries, arguments it builds
+	cmd.ExtraFiles = files
+	// criu forks the restorer and the restored tree below it. A failed
+	// restore has been seen leave criu waiting on its restorer tasks for
+	// good ("Restoring FAILED" logged, process alive 20 min later,
+	// 2026-10-04), and killing only nsenter would orphan that tree. Run
+	// the whole thing in its own process group, kill the group on cancel,
+	// and cancel as soon as the restore log reports failure.
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 10 * time.Second
+	go cancelWhenRestoreFailed(rctx, criuWork, restoreFailureGrace, cancel, log)
+	cmd.Env = []string{
+		"PATH=" + filepath.Dir(a.config.CRIUPath) + ":/usr/sbin:/usr/bin:/sbin:/bin",
+		"HOME=/root",
+		PIDNSFDsEnv + "=" + fds.String(),
+	}
+	// Place criu — and therefore the restored tree, which inherits its
+	// cgroup (--manage-cgroups=ignore) — into the PLACEHOLDER's cgroup via
+	// clone3(CLONE_INTO_CGROUP). Without this the restored workload lives
+	// in the agent's cgroup: wrong accounting, and an agent restart or
+	// rollout kills it. In the placeholder's cgroup its lifecycle follows
+	// the placeholder pod (deleting the pod kills the restored tree).
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if cgFD, cerr := placeholderCgroupDirFD(procBase, hostPID); cerr != nil {
+		log.WithError(cerr).Warn("criu-v2: could not open placeholder cgroup; restored tree will live in the agent's cgroup")
+	} else {
+		defer func() { _ = syscall.Close(cgFD) }()
+		cmd.SysProcAttr.UseCgroupFD = true
+		cmd.SysProcAttr.CgroupFD = cgFD
+	}
+	err := runCaptured(ctx, "criu", "restore", cmd)
+	if err == nil {
+		return nil
+	}
+	var rlog io.Reader
+	if b, terr := criuWork.readTail("restore.log", restoreLogTail); terr == nil {
+		rlog = bytes.NewReader(b)
+	}
+	return criuRestoreFailed(ctx, err, rlog)
 }
 
 // restoreFailureGrace is how long a criu that has logged "Restoring FAILED"

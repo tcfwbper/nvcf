@@ -27,6 +27,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/sirupsen/logrus"
 )
 
@@ -49,7 +51,7 @@ const (
 
 // errXidFault marks a capture during which the kernel reported a fault on
 // the workload's GPUs (metrics.GPUFaultText, in lower case).
-var errXidFault = errors.New("the kernel reported a GPU fault during the capture")
+var errXidFault = report.Sentinel(report.NewCode("XID_FAULT"), report.Msg("the kernel reported a GPU fault during the capture"))
 
 // kmsgCursor reads the kernel log from where it was opened.
 type kmsgCursor struct {
@@ -231,7 +233,9 @@ func startGPUFaultWatchAt(path string, log *logrus.Entry) *gpuFaultWatch {
 // check reads what the kernel logged since the watch started (or since
 // the last check) and fails on a capture fault on the GPUs gpus lists
 // (UUIDs; driverDir maps them to addresses). It keeps the kernel's fault
-// lines in logDir, with the failed capture's other logs.
+// lines in the tool log, with the failed capture's other logs (the run of
+// logDir, the capture's directory: never in that directory, which the
+// node serves).
 func (w *gpuFaultWatch) check(driverDir, gpus, logDir string) error {
 	if w == nil || w.c == nil {
 		return nil
@@ -245,8 +249,8 @@ func (w *gpuFaultWatch) check(driverDir, gpus, logDir string) error {
 		return nil
 	}
 	if logDir != "" {
-		if err := os.WriteFile(filepath.Join(logDir, kernelGPUFaultsLog), []byte(strings.Join(faults, "\n")+"\n"), 0o644); err != nil { //nolint:gosec // the capture's own directory
-			w.log.WithError(err).Warn("cannot keep the kernel's GPU fault lines")
+		if _, err := toollog.KeepBytes(filepath.Base(logDir), kernelGPUFaultsLog, []byte(strings.Join(faults, "\n")+"\n")); err != nil {
+			w.log.WithError(err).Warn("cannot keep the kernel's GPU fault lines in the tool log")
 		}
 	}
 	return xidFaultError(faults, truncated)

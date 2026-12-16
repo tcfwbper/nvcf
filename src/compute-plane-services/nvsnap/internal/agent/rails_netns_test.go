@@ -34,7 +34,9 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -319,7 +321,7 @@ func TestRailsToolsProc(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(proc, "77", "cgroup"), []byte("0::/kubepods.slice/crio-"+id+".scope\n"), 0o600)
 	c := newRailsCluster(t)
 	a, _ := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	for name, tc := range map[string]struct {
 		rt   labelRuntime
 		want bool
@@ -359,7 +361,7 @@ func TestRailsToolsProc_LooksUpTheAgentsOwnPod(t *testing.T) {
 	self := selfContainer(t)
 	c := newRailsCluster(t)
 	a, _ := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	r := &lookupRuntime{proc: self, podUID: "agent-uid"}
 	a.runtime = r
 	p, err := a.railsToolsProc(t.Context())
@@ -555,7 +557,7 @@ func TestRailsServeCandidates(t *testing.T) {
 		running("other-tenant", "tenant-b", 4), running("rails", "nvsnap-system", 4),
 		hostNet, pending, gone, elsewhere, ended, groupRestoring, loneRestoring, restored, unready)
 	a, _ := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	scopeOf := func(ns string) (string, error) {
 		if ns == "tenant-a" || ns == "nvsnap-system" {
 			return "", nil
@@ -589,7 +591,7 @@ func TestFetchInPodNetns_NoProcessFallsThroughInTime(t *testing.T) {
 	railsNetnsWait = 100 * time.Millisecond
 	c := newRailsCluster(t)
 	a, _ := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	a.runtime = pidRuntime{}
 	pod := nicWorker("decode", "receiver-node", 4, corev1.PodPending)
 	start := time.Now()
@@ -623,7 +625,7 @@ func TestFetchOverRails_PodNICsNoSourcePodFallsBack(t *testing.T) {
 		nicNode("receiver-node", 4), nicNode("node-A", 4),
 		nicWorker("decode", "receiver-node", 4, corev1.PodRunning))
 	a, dir := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	local := filepath.Join(dir, id)
 	if err := os.MkdirAll(local, 0o755); err != nil {
 		t.Fatal(err)
@@ -1070,7 +1072,7 @@ func TestPodServes_RenewAfterTheClaimEndedStopsTheServer(t *testing.T) {
 func TestPodServe_ChecksBeforeTheStart(t *testing.T) {
 	c := newRailsCluster(t)
 	a, _ := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	if _, err := a.podServe(t.Context(), "ck", time.Now().Add(-time.Second)); err == nil || !strings.Contains(err.Error(), "claim ended") {
 		t.Errorf("ended claim: %v", err)
 	}
@@ -1119,7 +1121,7 @@ func TestRailsConfig_PodServePortsFit(t *testing.T) {
 func TestPodNICs_NoKubeClient(t *testing.T) {
 	c := newRailsCluster(t)
 	a, _ := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	a.kubeClient = nil
 	if _, err := a.podServe(t.Context(), "ck", time.Now().Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "Kubernetes client") {
 		t.Errorf("serve: %v", err)
@@ -1171,7 +1173,7 @@ func TestRailsPodServePorts_DoNotOverlap(t *testing.T) {
 func TestFetchInPodNetns_Limit(t *testing.T) {
 	c := newRailsCluster(t)
 	a, _ := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	a.config.Rails.PodFetchMax = 1
 	a.railsNetnsFetches.Store(1)
 	a.runtime = nil // reaching the runtime would panic the test
@@ -1189,7 +1191,7 @@ func TestFetchInPodNetns_Limit(t *testing.T) {
 func TestRailsNetnsCommand_SecretFromFile(t *testing.T) {
 	c := newRailsCluster(t)
 	a, _ := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	a.config.Rails.SecretFile = filepath.Join(t.TempDir(), "secret")
 	t.Setenv("NVSTOR_PEER_SECRET", "from-env")
 	if _, _, err := a.railsNetnsCommand(t.Context(), t.Context(), railsProc{pid: 99}, []string{"fetch"}); err == nil || !strings.Contains(err.Error(), "no rails secret") {
@@ -1201,7 +1203,7 @@ func TestRailsNetnsCommand_SecretFromFile(t *testing.T) {
 func TestPodServe_IncompleteCheckpoint(t *testing.T) {
 	c := newRailsCluster(t)
 	a, dir := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	_ = os.MkdirAll(filepath.Join(dir, "ck-partial"), 0o755)
 	if _, err := a.podServe(t.Context(), "ck-partial", time.Now().Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "not complete") {
 		t.Errorf("err %v, want not complete", err)
@@ -1213,7 +1215,7 @@ func TestPodServe_IncompleteCheckpoint(t *testing.T) {
 func TestRailsPodServeHandler_BadID(t *testing.T) {
 	c := newRailsCluster(t)
 	a, _ := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	r := mux.NewRouter()
 	r.Use(pathVarGuard)
 	r.HandleFunc("/v1/rails/pod-serve/{id}", a.railsPodServeHandler).Methods("POST")
@@ -1334,7 +1336,7 @@ func TestRailsPodProc_InitContainerOfAStartingPod(t *testing.T) {
 	self := selfContainer(t)
 	c := newRailsCluster(t)
 	a, _ := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	pod := nicWorker("placeholder", "receiver-node", 4, corev1.PodPending)
 	pod.UID = "p1"
 	pod.Spec.InitContainers = []corev1.Container{{Name: "nvsnap-reserve-pids"}}
@@ -1514,7 +1516,7 @@ func TestRailsPodProc_PrefersAppContainers(t *testing.T) {
 	self := selfContainer(t)
 	c := newRailsCluster(t)
 	a, _ := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	pod := nicWorker("placeholder", "receiver-node", 4, corev1.PodRunning)
 	pod.UID = "p1"
 	pod.Spec.InitContainers = []corev1.Container{{Name: "nvsnap-reserve-pids"}}
@@ -1570,7 +1572,7 @@ func TestFetchOverRails_PodNICsAsksAStartingSourceAgain(t *testing.T) {
 		nicNode("receiver-node", 4), nicNode("node-A", 4),
 		nicWorker("decode", "receiver-node", 4, corev1.PodRunning), starting)
 	a, dir := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	local := filepath.Join(dir, id)
 	if err := os.MkdirAll(local, 0o755); err != nil {
 		t.Fatal(err)
@@ -1598,7 +1600,7 @@ func TestRailsSources_PrefersANodeWithATenantPod(t *testing.T) {
 	other.Namespace = "someone-else"
 	c := newRailsCluster(t, nicWorker("prefill-src", "node-tenant", 4, corev1.PodRunning), other)
 	a, _ := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	a.config.Rails.MaxSources = 1
 	pod := nicWorker("decode", "receiver-node", 4, corev1.PodRunning)
 	ctx := withRailsPod(t.Context(), pod)
@@ -1638,7 +1640,7 @@ func TestFetchOverRails_PodNICsDoesNotWaitOnAReadySource(t *testing.T) {
 	c := newRailsCluster(t, nicNode("receiver-node", 4), nicNode("node-A", 4),
 		nicWorker("decode", "receiver-node", 4, corev1.PodRunning), ready)
 	a, dir := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	local := filepath.Join(dir, id)
 	if err := os.MkdirAll(local, 0o755); err != nil {
 		t.Fatal(err)
@@ -1658,7 +1660,7 @@ func TestRailsSources_BusyNodeStaysLastWithTenantRanking(t *testing.T) {
 	busy.Labels[railsLabelFor] = "node-busy"
 	c := newRailsCluster(t, busy, nicWorker("prefill-src", "node-busy", 4, corev1.PodRunning))
 	a, _ := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	a.config.Rails.MaxSources = 2
 	ctx := withRailsPod(t.Context(), nicWorker("decode", "receiver-node", 4, corev1.PodRunning))
 	peers := []peerInfo{{NodeName: "node-busy", AgentURL: has}, {NodeName: "node-plain", AgentURL: has}}
@@ -1707,7 +1709,7 @@ func TestFetchOverRails_PodNICsAsksAgainWithinTheWait(t *testing.T) {
 	c := newRailsCluster(t, nicNode("receiver-node", 4), nicNode("node-A", 4),
 		nicWorker("decode", "receiver-node", 4, corev1.PodRunning), nicWorker("prefill-src", "node-A", 4, corev1.PodPending))
 	a, dir := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	local := filepath.Join(dir, id)
 	if err := os.MkdirAll(local, 0o755); err != nil {
 		t.Fatal(err)
@@ -1792,7 +1794,7 @@ func TestPrefetch_CarriesThePlaceholderToThePodNICs(t *testing.T) {
 	pod.Annotations = map[string]string{webhook.CRIURestoreAnnotation: id}
 	c := newRailsCluster(t, nicNode("receiver-node", 4), nicNode("node-A", 4), pod.DeepCopy())
 	a, _ := railsAgent(t, catalogURL, c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	r := a.criuRestorer()
 	r.prefetch(t.Context(), pod)
 	select {
@@ -1876,7 +1878,7 @@ func TestFetchOverRails_PodNICsSmallCheckpointDoesNotWait(t *testing.T) {
 	c := newRailsCluster(t, nicNode("receiver-node", 4), nicNode("node-A", 4),
 		nicWorker("decode", "receiver-node", 4, corev1.PodRunning), nicWorker("prefill-src", "node-A", 4, corev1.PodPending))
 	a, dir := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	local := filepath.Join(dir, id)
 	if err := os.MkdirAll(local, 0o755); err != nil {
 		t.Fatal(err)
@@ -1910,7 +1912,7 @@ func TestTenantPodNodes_SkipsRestoringPlaceholders(t *testing.T) {
 	cold.Annotations = map[string]string{webhook.CRIURestoreAnnotation: "ck__2", webhook.ColdStartedAnnotation: "true"}
 	c := newRailsCluster(t, restoring, lone, starting, ready, cold)
 	a, _ := railsAgent(t, "", c)
-	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails = keepJobsDir(a, podNICsRailsConfig(t))
 	self := nicWorker("decode", "receiver-node", 4, corev1.PodRunning)
 	nodes := []string{"node-A", "node-B", "node-C", "node-D", "node-E"}
 	if got := a.tenantPodNodes(t.Context(), self, nodes, true); !slices.Equal(got, []string{"node-B", "node-E"}) {
@@ -1921,21 +1923,27 @@ func TestTenantPodNodes_SkipsRestoringPlaceholders(t *testing.T) {
 	}
 }
 
-// A server that exits before listening reports why: its exit status and
-// the last line of its stderr.
+// A server that exits before listening reports its exit status, and its
+// stderr is in the tool log, not the error.
 func TestServeExitError_CarriesTheReason(t *testing.T) {
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
 	cmd := exec.Command("sh", "-c", "echo 'nvstor-peer: opening devices' >&2; echo 'nvstor-peer: bind [fdcd::1]:9890: Cannot assign requested address' >&2; exit 1")
 	var stderr bytes.Buffer
 	cmd.Stderr = &limitedBuffer{buf: &stderr, max: 64 << 10}
 	_ = cmd.Run()
-	err := serveExitError(cmd, stderr.String())
-	if !strings.Contains(err.Error(), "Cannot assign requested address") || !strings.Contains(err.Error(), "exit status 1") ||
-		strings.Contains(err.Error(), "opening devices") {
-		t.Errorf("error %q, want the exit status and the last stderr line", err)
+	err := serveExitError(t.Context(), cmd, stderr.String())
+	if strings.Contains(err.Error(), "Cannot assign requested address") || !strings.Contains(err.Error(), "exit=1") ||
+		!report.HasCode(err, codeRailsServeExited) {
+		t.Errorf("error %q, want its code and exit, not its stderr", err)
+	}
+	if refs := report.RefsOf(err); len(refs) != 1 {
+		t.Errorf("error %q names no tool log", err)
+	} else if b, rerr := os.ReadFile(toollog.Path(refs[0])); rerr != nil || !strings.Contains(string(b), "Cannot assign requested address") {
+		t.Errorf("tool log %q, %v", b, rerr)
 	}
 	quiet := exec.Command("true")
 	_ = quiet.Run()
-	if err := serveExitError(quiet, ""); !strings.Contains(err.Error(), "nothing on stderr") {
+	if err := serveExitError(t.Context(), quiet, ""); !strings.Contains(err.Error(), "nothing on stderr") {
 		t.Errorf("error %q", err)
 	}
 }

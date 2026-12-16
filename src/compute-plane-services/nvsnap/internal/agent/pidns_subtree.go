@@ -201,14 +201,14 @@ func rootNSPIDOf(subtree bool, nsPID int) int {
 // network namespaces of hostPID, entered by descriptor, behind the
 // pidns-dump-exec helper (cmd/agent). nsenter --pid forks: the deadline
 // kills the whole process group, CRIU with it.
-func (a *Agent) runSubtreeDump(ctx context.Context, procBase string, hostPID int, env, args []string, log *logrus.Entry) ([]byte, error) {
+func (a *Agent) runSubtreeDump(ctx context.Context, procBase string, hostPID int, env, args []string, log *logrus.Entry) error {
 	self, err := os.Executable()
 	if err != nil {
-		return nil, fmt.Errorf("the agent binary: %w", err)
+		return fmt.Errorf("the agent binary: %w", err)
 	}
 	nsArgs, files, err := nsenterByFD(procBase, hostPID, []string{"pid", "net"}, false, 3)
 	if err != nil {
-		return nil, fmt.Errorf("enter the pod's pid namespace: %w", err)
+		return fmt.Errorf("enter the pod's pid namespace: %w", err)
 	}
 	defer closeFiles(files)
 	log.Info("criu-v2: the container shares its pod's pid namespace; dumping its process tree from inside that namespace")
@@ -219,9 +219,9 @@ func (a *Agent) runSubtreeDump(ctx context.Context, procBase string, hostPID int
 	cmd.Env = env
 	cmd.ExtraFiles = files
 	killGroupOnCancel(cmd)
-	out, err := cmd.CombinedOutput()
+	err = runCaptured(ctx, "criu", "dump", cmd)
 	if err != nil && dctx.Err() != nil {
-		return out, fmt.Errorf("%w (after %s): %w", errSourceLeftLocked, pidNSDumpDeadline, err)
+		return fmt.Errorf("%w (after %s): %w", errSourceLeftLocked, pidNSDumpDeadline, err)
 	}
-	return out, err
+	return err
 }

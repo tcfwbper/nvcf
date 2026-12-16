@@ -387,7 +387,7 @@ func TestCompanionsUnknown_RetriesThenRefuses(t *testing.T) {
 	if got := metricValue(t, metrics.CaptureOutcomes, labels) - before; got != 1 {
 		t.Fatalf("refusals counted %v, want 1", got)
 	}
-	if e := event(rec); !strings.Contains(e, eventCaptureRefused) || !strings.Contains(e, "attempts") {
+	if e := event(rec); !strings.Contains(e, eventCaptureRefused.String()) || !strings.Contains(e, "attempts") {
 		t.Fatalf("event %q", e)
 	}
 	// The count started over: the next failure is tried again.

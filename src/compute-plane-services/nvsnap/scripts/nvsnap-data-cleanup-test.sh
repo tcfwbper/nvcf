@@ -129,6 +129,10 @@ build_host; write_pods
 for d in / /etc /var/lib /var/lib/containerd "$OLD/." /var/lib/containers/storage relative/nvsnap-cache; do
   if out=$(run --old-dir "$d"); then bad "accepted --old-dir $d: $out"; else ok "refuses --old-dir $d"; fi
 done
+# The tool log directory of the agent.dataRoot layout is one of them.
+mkdir -p "$HOST/mnt/old/nvsnap/tool-logs/rec-a"; printf 'log\n' >"$HOST/mnt/old/nvsnap/tool-logs/rec-a/criu-dump.log"
+if out=$(run --old-dir /mnt/old/nvsnap/tool-logs) && grep -q "rec-a" <<<"$out"; then ok "lists <dataRoot>/tool-logs"
+else bad "refused or did not list <dataRoot>/tool-logs: $out"; fi
 if "$SCRIPT" --node n1 --old-dir "$CK" >/dev/null 2>&1; then bad "ran without --image"; else ok "requires --image"; fi
 
 [ "$fails" -eq 0 ] || { echo "$fails failure(s)" >&2; exit 1; }

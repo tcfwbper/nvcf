@@ -149,7 +149,7 @@ func TestRailsFreeNICs(t *testing.T) {
 		nicWorker("w2", "n2", 4, corev1.PodRunning),
 	)
 	a, _ := railsAgent(t, "", c)
-	a.config.Rails = resourceRailsConfig()
+	a.config.Rails = keepJobsDir(a, resourceRailsConfig())
 	for node, want := range map[string]int64{"n1": 1, "n2": 0, "cpu": 0} {
 		got, err := a.railsFreeNICs(t.Context(), node)
 		if err != nil || got != want {
@@ -166,7 +166,7 @@ func TestRailsFreeNICs(t *testing.T) {
 func TestAcquireServePod_ResourceModeTakesTheFreeNICs(t *testing.T) {
 	c := newRailsCluster(t, nicNode("node-A", 4), nicWorker("prefill", "node-A", 2, corev1.PodRunning))
 	a, _ := railsAgent(t, "", c)
-	a.config.Rails = resourceRailsConfig()
+	a.config.Rails = keepJobsDir(a, resourceRailsConfig())
 	if _, err := a.acquireServePod(t.Context(), "node-A", time.Now().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +190,7 @@ func TestFetchOverRails_NoFreeNICsHereFallsThroughAtOnce(t *testing.T) {
 		nicNode("receiver-node", 4), nicNode("node-A", 4),
 		nicWorker("decode", "receiver-node", 4, corev1.PodRunning))
 	a, dir := railsAgent(t, "", c)
-	a.config.Rails = resourceRailsConfig()
+	a.config.Rails = keepJobsDir(a, resourceRailsConfig())
 	local := filepath.Join(dir, id)
 	if err := os.MkdirAll(local, 0o755); err != nil {
 		t.Fatal(err)
@@ -216,7 +216,7 @@ func TestFetchOverRails_NoFreeNICsOnTheSourceFallsThroughAtOnce(t *testing.T) {
 		nicNode("receiver-node", 4), nicNode("node-A", 4),
 		nicWorker("decode", "node-A", 4, corev1.PodRunning))
 	a, dir := railsAgent(t, "", c)
-	a.config.Rails = resourceRailsConfig()
+	a.config.Rails = keepJobsDir(a, resourceRailsConfig())
 	local := filepath.Join(dir, id)
 	if err := os.MkdirAll(local, 0o755); err != nil {
 		t.Fatal(err)
@@ -239,7 +239,7 @@ func TestFetchOverRails_ResourceModeUsesARunningServePod(t *testing.T) {
 		nicNode("receiver-node", 4), nicNode("node-A", 4),
 		nicWorker("other", "node-A", 4, corev1.PodRunning), runtime.Object(src))
 	a, dir := railsAgent(t, "", c)
-	a.config.Rails = resourceRailsConfig()
+	a.config.Rails = keepJobsDir(a, resourceRailsConfig())
 	local := filepath.Join(dir, id)
 	if err := os.MkdirAll(local, 0o755); err != nil {
 		t.Fatal(err)
@@ -266,7 +266,7 @@ func TestFetchOverRails_NoFreeNICsSourceDoesNotTakeTheSlot(t *testing.T) {
 		nicNode("receiver-node", 4), nicNode("node-A", 4), nicNode("node-B", 4),
 		nicWorker("decode", "node-A", 4, corev1.PodRunning))
 	a, dir := railsAgent(t, "", c)
-	a.config.Rails = resourceRailsConfig()
+	a.config.Rails = keepJobsDir(a, resourceRailsConfig())
 	a.config.Rails.MaxSources = 1
 	local := filepath.Join(dir, id)
 	if err := os.MkdirAll(local, 0o755); err != nil {

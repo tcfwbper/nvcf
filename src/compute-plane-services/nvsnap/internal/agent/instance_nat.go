@@ -13,6 +13,7 @@ package agent
 // the instance reaches itself under the addresses it remembers.
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os/exec"
@@ -69,8 +70,8 @@ func natInstanceAddresses(hostPID int, inetAddrMap string, log *logrus.Entry) er
 	for tool, rules := range map[string][][]string{"iptables": v4, "ip6tables": v6} {
 		for _, r := range rules {
 			args := append([]string{netns, "--", tool, "-w"}, r...)
-			if out, err := exec.Command("nsenter", args...).CombinedOutput(); err != nil { //nolint:gosec // fixed tool; addresses parsed as IPs above
-				return fmt.Errorf("%s %s: %w (%s)", tool, strings.Join(r, " "), err, strings.TrimSpace(string(out)))
+			if err := runCaptured(context.Background(), tool, tool, exec.Command("nsenter", args...)); err != nil { //nolint:gosec // fixed tool; addresses parsed as IPs above
+				return fmt.Errorf("%s %s: %w", tool, strings.Join(r, " "), err)
 			}
 		}
 	}

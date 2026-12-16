@@ -6,9 +6,6 @@ package agent
 import (
 	"context"
 	"fmt"
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tarstream"
-	"github.com/gorilla/mux"
-	"k8s.io/apimachinery/pkg/types"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +16,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tarstream"
+	"github.com/gorilla/mux"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/sirupsen/logrus"
 	batchv1 "k8s.io/api/batch/v1"
@@ -33,6 +34,9 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
 // mvURI is a model identity as the webhook stamps it: scoped to the tenant
@@ -513,6 +517,7 @@ func TestModelVolumeController_StagingGivesUpAfterAttempts(t *testing.T) {
 // deadline: same cleanup as a failing copy, and the pending reader is
 // released so its owner surfaces the real error.
 func TestModelVolumeController_StagingGivesUpWhenDownloadCannotStart(t *testing.T) {
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
 	ctx := context.Background()
 	kc, p, pod := stagingFixture(t, "node-a")
 	pending := readerPod("sr-fn", "")
@@ -553,8 +558,12 @@ func TestModelVolumeController_StagingGivesUpWhenDownloadCannotStart(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := rec.Annotations[modelvolume.FailedAnnotation]; !strings.Contains(got, "exec format error") || !strings.Contains(got, "restarted 3 times") {
-		t.Errorf("failure record must carry the kubelet message, got %q", got)
+	got := rec.Annotations[modelvolume.FailedAnnotation]
+	if !strings.HasPrefix(got, "MODEL_DOWNLOAD_FAILED log=") {
+		t.Errorf("the failure record carries the code and the tool log's ref, got %q", got)
+	}
+	if text := modelFailureText(t, got); !strings.Contains(text, "exec format error") || !strings.Contains(text, "restarted 3 times") {
+		t.Errorf("the tool log the record names holds the kubelet message, got %q", text)
 	}
 }
 
@@ -597,7 +606,7 @@ func TestModelVolumeController_SharedFilesystemJobCompletesPrimary(t *testing.T)
 	if _, err := kc.CoreV1().Pods("sr-fn").Create(ctx, jobPod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.RecordFailure(ctx, mvURI, "an earlier attempt"); err != nil {
+	if err := p.RecordFailure(ctx, mvURI, report.Msg("an earlier attempt")); err != nil {
 		t.Fatal(err)
 	}
 	// The failure released the download; the retry's admission claimed it
@@ -850,8 +859,16 @@ func TestModelVolumeController_RankWaitsForTreeToSettle(t *testing.T) {
 		return mount, func(context.Context) error { return nil }, nil
 	}
 	c.Handle(ctx, pod)
-	waitUntil(t, "first pass measured twice", func() bool { return calls == 2 })
-	time.Sleep(20 * time.Millisecond)
+	// Let the worker finish both measurements and release the rank
+	// before reading its counter or sending the next event.
+	waitUntil(t, "first measurement complete", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return !c.inflight["rank:"+string(pod.UID)]
+	})
+	if calls != 2 {
+		t.Fatalf("first pass measured the tree %d times, want 2", calls)
+	}
 	if rankReady(t, kc, pod) {
 		t.Fatal("a changing tree must not be marked ready")
 	}
@@ -1157,6 +1174,7 @@ func TestModelVolumeController_WriterPodOpensPrimaryRootOnItsNode(t *testing.T) 
 // the download container's last words, and its writer view is retired.
 // The primary claim stays so a retry reuses the volume.
 func TestModelVolumeController_FailedJobRecordsFailureAndRetiresWriterView(t *testing.T) {
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
 	ctx := context.Background()
 	kc, p, minter := sharedFilesystemFixture(t)
 	sysNS := p.Cfg.SystemNamespace()
@@ -1176,8 +1194,8 @@ func TestModelVolumeController_FailedJobRecordsFailureAndRetiresWriterView(t *te
 	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "BackoffLimitExceeded", Message: "Job has reached the specified backoff limit"}}
 	c := &ModelVolumeController{Kube: kc, Provisioner: p, Minter: minter, NodeName: "node-a", Log: logrus.New()}
 	var marked []string
-	c.markFailed = func(_ context.Context, uri, ns, claim, reason string) error {
-		marked = append(marked, ns+"/"+claim+": "+reason)
+	c.markFailed = func(_ context.Context, uri, ns, claim string, reason report.Safe) error {
+		marked = append(marked, ns+"/"+claim+": "+reason.String())
 		return nil
 	}
 	c.HandleJob(ctx, job)
@@ -1186,16 +1204,16 @@ func TestModelVolumeController_FailedJobRecordsFailureAndRetiresWriterView(t *te
 	if st.Complete || !st.Failed {
 		t.Fatalf("the failure is recorded and the primary is not complete: %+v", st)
 	}
-	if len(marked) != 1 || !strings.HasPrefix(marked[0], sysNS+"/"+modelvolume.ClaimName(mvURI)+": ") || !strings.Contains(marked[0], "Permission denied") {
-		t.Errorf("the failure marker is written once on the primary with the reason: %v", marked)
+	if len(marked) != 1 || !strings.HasPrefix(marked[0], sysNS+"/"+modelvolume.ClaimName(mvURI)+": MODEL_DOWNLOAD_FAILED log=") {
+		t.Errorf("the failure marker is written once on the primary with the code and the ref: %v", marked)
 	}
 	rec, err := kc.CoreV1().ConfigMaps(sysNS).Get(ctx, p.Cfg.FailureRecordName(mvURI), metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	reason := rec.Annotations[modelvolume.FailedAnnotation]
-	if !strings.Contains(reason, "BackoffLimitExceeded") || !strings.Contains(reason, "Permission denied: '/model/hub'") {
-		t.Errorf("the record carries the Job's reason and the download container's last words, got %q", reason)
+	if text := modelFailureText(t, reason); !strings.Contains(text, "BackoffLimitExceeded") || !strings.Contains(text, "Permission denied: '/model/hub'") {
+		t.Errorf("the tool log the record names holds the Job's reason and the download container's last words, got %q (record %q)", text, reason)
 	}
 	if _, err := kc.CoreV1().PersistentVolumeClaims("sr-fn").Get(ctx, p.Cfg.WriterViewClaimName(mvURI), metav1.GetOptions{}); err == nil {
 		t.Error("the writer view claim is retired with the failed Job")
@@ -1231,7 +1249,7 @@ func TestModelVolumeController_FailedSharedDownloadRecreatesWaitingReaders(t *te
 	job.UID = "job-uid-readers"
 	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "BackoffLimitExceeded"}}
 	c := &ModelVolumeController{Kube: kc, Provisioner: p, Minter: minter, NodeName: "node-a", Log: logrus.New()}
-	c.markFailed = func(context.Context, string, string, string, string) error { return nil }
+	c.markFailed = func(context.Context, string, string, string, report.Safe) error { return nil }
 	c.HandleJob(ctx, job)
 	for _, ns := range []string{"sr-fn", "sr-other"} {
 		name := map[string]string{"sr-fn": "waiting-a", "sr-other": "waiting-b"}[ns]
@@ -1256,7 +1274,7 @@ func TestModelVolumeController_FailureMarkerWrittenThroughTheMount(t *testing.T)
 		return mount, func(context.Context) error { released = true; return nil }, nil
 	}
 	c.init()
-	if err := c.markFailed(ctx, mvURI, p.Cfg.SystemNamespace(), modelvolume.ClaimName(mvURI), "BackoffLimitExceeded: exit 1"); err != nil {
+	if err := c.markFailed(ctx, mvURI, p.Cfg.SystemNamespace(), modelvolume.ClaimName(mvURI), report.Msg("BackoffLimitExceeded: exit 1")); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(mount, modelvolume.FailedMarkerFile))
@@ -1284,7 +1302,7 @@ func TestModelVolumeController_FailureMarkerWrittenByTheJobsNode(t *testing.T) {
 	calls := 0
 	for _, node := range []string{"node-a", "node-z"} {
 		c := &ModelVolumeController{Kube: kc, Provisioner: p, Minter: minter, NodeName: node, Log: logrus.New()}
-		c.markFailed = func(context.Context, string, string, string, string) error { calls++; return nil }
+		c.markFailed = func(context.Context, string, string, string, report.Safe) error { calls++; return nil }
 		c.HandleJob(ctx, job)
 	}
 	if calls != 1 {
@@ -1339,11 +1357,29 @@ func TestModelVolumeController_MarkFailedWithoutCacheVolume(t *testing.T) {
 	c := &ModelVolumeController{Kube: kc, Provisioner: p, NodeName: "node-a", Log: logrus.New()}
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	err := c.markFailedThroughHolder(ctx, mvURI, sysNS, claim, "download failed")
+	err := c.markFailedThroughHolder(ctx, mvURI, sysNS, claim, report.Msg("download failed"))
 	if err == nil {
 		t.Fatal("holder never runs here: want an error")
 	}
 	if !strings.Contains(err.Error(), "collect holder not running") {
 		t.Fatalf("want the holder wait to fail, got %v", err)
 	}
+}
+
+// modelFailureText is the tool log a failure record's reason names.
+func modelFailureText(t *testing.T, reason string) string {
+	t.Helper()
+	_, after, ok := strings.Cut(reason, " log=")
+	if !ok {
+		t.Fatalf("no tool log ref in %q", reason)
+	}
+	ref, ok := report.ParseLogRef(after)
+	if !ok {
+		t.Fatalf("malformed ref in %q", reason)
+	}
+	b, err := os.ReadFile(toollog.Path(ref))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }

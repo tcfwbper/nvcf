@@ -53,6 +53,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/sirupsen/logrus"
 
 	corev1 "k8s.io/api/core/v1"
@@ -128,6 +129,11 @@ type RailsConfig struct {
 	// runtime.
 	ToolsDir                                 string
 	AgentPod, AgentPodNamespace, AgentPodUID string
+	// JobsDir is the rails jobs directory (rails_jobs.go) by its path in
+	// the agent container, and JobsHostDir by its host path, which the
+	// rails pod mounts. A directory of its own, apart from every served
+	// one: the jobs' files hold the fetches' output (CheckToolLogDir).
+	JobsDir, JobsHostDir string
 	// SecretFile holds the rails secret (the mounted Secret), read for the
 	// nvstor-peer processes the agent starts in pods' namespaces.
 	SecretFile string
@@ -184,6 +190,9 @@ const (
 	railsFetchSlack = 5 * time.Minute
 
 	railsMountPath = "/data"
+	// railsJobsMountPath is where the rails pod mounts the jobs
+	// directory (RailsConfig.JobsHostDir), beside the served root.
+	railsJobsMountPath = "/rails-jobs"
 
 	// railsPeerBinary is the rails copy tool, nvstor-peer (the in-repo
 	// crate src/compute-plane-services/nvstor/crates/nvstor-peer), on the
@@ -214,7 +223,7 @@ var railsPodUnschedulableGrace = 15 * time.Second
 // errRailsUnavailable marks a rails fetch that did not run: the tier is
 // off, no source is reachable, or the pods could not start. EnsureLocal
 // falls through on any error; this one is logged at Info.
-var errRailsUnavailable = errors.New("rails tier unavailable")
+var errRailsUnavailable = report.Sentinel(report.NewCode("RAILS_UNAVAILABLE"), report.Msg("rails tier unavailable"))
 
 // errRailsSmall marks a checkpoint under the rails minimum: EnsureLocal
 // asks the HTTP peers for it first.
@@ -262,7 +271,8 @@ func (c RailsConfig) Validate() error {
 func (c RailsConfig) claimNICs() bool { return !c.hostNICs() && !c.resourceNICs() }
 
 func (a *Agent) railsEnabled() bool {
-	return a.config.Rails.Image != "" && a.kubeClient != nil && a.config.NodeName != ""
+	return a.config.Rails.Image != "" && a.config.Rails.JobsDir != "" && a.config.Rails.JobsHostDir != "" &&
+		a.kubeClient != nil && a.config.NodeName != ""
 }
 
 func (c RailsConfig) port() int {
@@ -741,9 +751,18 @@ func (a *Agent) sweepRailsPods(ctx context.Context) {
 		a.log.WithField("pods", names).Info("rails: deleting rails pods left by an earlier run")
 		a.deleteRailsPods(ctx, names)
 	}
-	// Their fetches went with them; their job files are stale.
+	// Their fetches went with them; their job files are stale. The jobs
+	// directory is a mount: its entries go, not it. Agents before it kept
+	// the jobs under the checkpoint directory (legacyRailsJobsDir).
+	if d := a.config.Rails.JobsDir; d != "" {
+		if entries, err := os.ReadDir(d); err == nil {
+			for _, e := range entries {
+				_ = os.RemoveAll(filepath.Join(d, e.Name()))
+			}
+		}
+	}
 	if a.config.CheckpointDir != "" {
-		_ = os.RemoveAll(filepath.Join(a.config.CheckpointDir, railsJobsDir))
+		_ = os.RemoveAll(filepath.Join(a.config.CheckpointDir, legacyRailsJobsDir))
 	}
 }
 
@@ -774,6 +793,7 @@ type railsPodSpec struct {
 	name, generateName  string
 	component, node     string
 	hostDir             string
+	jobsHostDir         string // the jobs directory (serve pod only)
 	readOnly            bool
 	cpu, memory         string
 	deadline            time.Duration
@@ -869,6 +889,18 @@ func railsPod(cfg RailsConfig, spec railsPodSpec) *corev1.Pod {
 				}},
 			}},
 		},
+	}
+	if spec.jobsHostDir != "" {
+		// The jobs directory, apart from the served root: what the
+		// fetches print never lies under a directory the pod serves.
+		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
+			Name: "rails-jobs",
+			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
+				Path: spec.jobsHostDir, Type: &dirType,
+			}},
+		})
+		c := &pod.Spec.Containers[0]
+		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "rails-jobs", MountPath: railsJobsMountPath})
 	}
 	switch {
 	case cfg.resourceNICs():

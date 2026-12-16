@@ -230,15 +230,15 @@ func holderReturnSteps(p capturedAddressPlan) []nsStep {
 	}
 }
 
-// errNoSuchRule is what ip prints when it deletes a rule that is not there.
-const errNoSuchRule = "No such file or directory"
-
 // applyHolderReturn runs holderReturnSteps in the network namespace of host
 // pid pid.
 func applyHolderReturn(pid int, p capturedAddressPlan, d capturedAddressDeps) error {
 	for _, s := range holderReturnSteps(p) {
 		err := d.ns(pid, s.argv...)
-		if err == nil || (s.tolerant && strings.Contains(err.Error(), errNoSuchRule)) {
+		// A tolerant delete of a rule that is not there: ip printed
+		// "RTNETLINK answers: No such file or directory", read from its
+		// output (the error holds none).
+		if err == nil || (s.tolerant && errorHasToolCode(err, codeIPNoSuchEntry)) {
 			continue
 		}
 		return fmt.Errorf("%s: %w", strings.Join(s.argv, " "), err)
@@ -293,11 +293,8 @@ func nsenterIptables(pid int, tool string, args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), iptablesStepTimeout)
 	defer cancel()
 	netns := "--net=" + hostProcBase() + "/" + strconv.Itoa(pid) + "/ns/net"
-	out, err := exec.CommandContext(ctx, "nsenter", append([]string{netns, "--", tool, "-w"}, args...)...).CombinedOutput() //nolint:gosec // fixed tool; addresses parsed as IPs
-	if err != nil {
-		return fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	err := runCaptured(ctx, tool, tool, exec.CommandContext(ctx, "nsenter", append([]string{netns, "--", tool, "-w"}, args...)...)) //nolint:gosec // fixed tool; addresses parsed as IPs
+	return err
 }
 
 // nsenterRun runs argv in the network namespace of host pid pid.
@@ -305,11 +302,8 @@ func nsenterRun(pid int, argv ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), iptablesStepTimeout)
 	defer cancel()
 	netns := "--net=" + hostProcBase() + "/" + strconv.Itoa(pid) + "/ns/net"
-	out, err := exec.CommandContext(ctx, "nsenter", append([]string{netns, "--"}, argv...)...).CombinedOutput() //nolint:gosec // fixed commands; addresses parsed as IPs
-	if err != nil {
-		return fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	err := runCaptured(ctx, "nsenter", toolStep(argv[0]), exec.CommandContext(ctx, "nsenter", append([]string{netns, "--"}, argv...)...)) //nolint:gosec // fixed commands; addresses parsed as IPs
+	return err
 }
 
 // podWithIP names the pod of the cluster, other than skip ("namespace/name"),

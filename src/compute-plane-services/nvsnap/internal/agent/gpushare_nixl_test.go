@@ -54,7 +54,7 @@ func fakeNIXL(t *testing.T, out map[string]string, fail map[string]bool) *[]stri
 		}
 		if fail[verb] {
 			o = "pid=7 nixl pause: err 2 RDMA device file(s) still open or mapped\nnixl-pause failed: resuming every pid\n"
-			return o, &toolError{args: append([]string{verb}, intsToStrings(pids)...), err: errors.New("exit status 1"), out: o}
+			return o, toolErrorOf(t.Context(), append([]string{verb}, intsToStrings(pids)...), errors.New("exit status 1"), o)
 		}
 		return o, nil
 	}
@@ -122,8 +122,8 @@ func TestPauseNIXL(t *testing.T) {
 			if (len(paused) > 0) != tc.wantPaused || (err != nil) != tc.wantErr {
 				t.Errorf("pauseNIXL = %v, %v; want paused %v, err %v", paused, err, tc.wantPaused, tc.wantErr)
 			}
-			if tc.wantErr && (!errors.Is(err, errNIXLPauseRefused) || !strings.Contains(err.Error(), "RDMA device file") || sourceMustBeReplaced(err)) {
-				t.Errorf("err = %v, want errNIXLPauseRefused with the tool's reason, source kept", err)
+			if tc.wantErr && (!errors.Is(err, errNIXLPauseRefused) || !errorHasToolCode(err, sig("GPUSHARE_RDMA_STILL_OPEN")) || sourceMustBeReplaced(err)) {
+				t.Errorf("err = %v, want errNIXLPauseRefused with the tool's code, source kept", err)
 			}
 			if !slices.Equal(*calls, tc.wantCalls) {
 				t.Errorf("calls = %v, want %v", *calls, tc.wantCalls)

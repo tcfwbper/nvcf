@@ -22,6 +22,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/election"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -307,7 +308,7 @@ func companionToolsVersion(mounts []mountEntry) string {
 // errAgentNotYet is a pod of the instance on a node the agent's placement
 // covers but no agent pod is bound to yet (an agent rollout, a new node):
 // the capture is tried again once it is.
-var errAgentNotYet = errors.New("the nvsnap agent of a node of the instance is not running yet")
+var errAgentNotYet = report.Sentinel(report.NewCode("AGENT_NOT_YET"), report.Msg("the nvsnap agent of a node of the instance is not running yet"))
 
 // nodeInAgentPlacement reports whether node is one the agent DaemonSet runs
 // on (its placement, the chart's --webhook-agent-placement); without one,

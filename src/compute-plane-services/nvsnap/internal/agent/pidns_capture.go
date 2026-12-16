@@ -26,7 +26,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"golang.org/x/sys/unix"
 	"os"
 	"path"
 	"path/filepath"
@@ -36,6 +35,9 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/sirupsen/logrus"
 )
 
@@ -592,11 +594,11 @@ const pidNSExtNetKey = "extNetNs"
 // pidns-restore-exec helper, in the placeholder's pid and network
 // namespaces: the images and the work directory are the agent's paths, and
 // the placeholder's root is mounted at root.
-func pidNSRestoreArgs(imgsDir, workDir, root string, mounts []string, listeners []UnixListener, gpushare, directIO bool, inetAddrMap, pluginDir string) []string {
+func pidNSRestoreArgs(imgsDir string, work *toollog.Work, root string, mounts []string, listeners []UnixListener, gpushare, directIO bool, inetAddrMap, pluginDir string) []string {
 	args := []string{
 		"restore",
 		"-D", imgsDir,
-		"-W", workDir,
+		"-W", work.Dir(),
 		"-o", "restore.log", "-v4",
 		"--root", root,
 		"--shell-job", "--tcp-established", "--ext-unix-sk", "--link-remap",
@@ -860,15 +862,13 @@ func (a *Agent) dumpPIDNamespace(ctx context.Context, procBase string, hostPID i
 	// connections, never the node's. nsenter -n does not fork: a kill
 	// reaches CRIU itself, so the dump runs to its end (runDump).
 	env := []string{"PATH=" + filepath.Dir(a.config.CRIUPath) + ":/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root"}
-	var out []byte
 	if subtree {
-		out, err = a.runSubtreeDump(ctx, procBase, hostPID, env, args, log)
+		err = a.runSubtreeDump(ctx, procBase, hostPID, env, args, log)
 	} else {
-		out, err = runDump(ctx, pidNSDumpDeadline, env, "nsenter", append([]string{"-t", strconv.Itoa(hostPID), "-n", "--", a.config.CRIUPath}, args...)...)
+		err = runDump(ctx, pidNSDumpDeadline, env, "nsenter", append([]string{"-t", strconv.Itoa(hostPID), "-n", "--", a.config.CRIUPath}, args...)...)
 	}
 	if err != nil {
-		return false, fmt.Errorf("criu-v2 pid-namespace dump: %w (output: %s; dump.log tail: %s)", err,
-			strings.TrimSpace(string(out)), tailOfFile(filepath.Join(checkpointDir, "dump.log"), 6))
+		return false, criuDumpFailed(ctx, err, checkpointDir)
 	}
 	return pidNSDumpDone(checkpointDir, pidNSMarkerName(hooks.NIXLFence), pidNSCapture{Mounts: mounts, GPUMounts: gpuMounts, UnixListeners: listeners,
 		StdoutPipe: stdout, StderrPipe: stderr, Subtree: subtree, RootNSPID: rootNSPIDOf(subtree, nsPID)})

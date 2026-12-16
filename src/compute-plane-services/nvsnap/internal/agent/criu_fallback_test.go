@@ -20,6 +20,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -94,10 +95,13 @@ func withLibrary(p *corev1.Pod) *corev1.Pod {
 	return p
 }
 
+// crashing is p with its engine container in a crash loop: its last run
+// ended with exit, as the kubelet reports it (with the container's ID).
 func crashing(p *corev1.Pod, restarts, exit int32) *corev1.Pod {
 	p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine", RestartCount: restarts,
-		LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: exit, Reason: "Error"}},
-		State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}}
+		LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: exit, Reason: "Error",
+			ContainerID: "containerd://engine-" + strconv.Itoa(int(restarts))}},
+		State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}}
 	return p
 }
 
@@ -168,7 +172,7 @@ func TestFailedStart(t *testing.T) {
 			return p
 		}(), true},
 	} {
-		if got := failedStart(c.pod) != ""; got != c.want {
+		if got := !failedStart(c.pod).IsZero(); got != c.want {
 			t.Errorf("%s: failed start %v, want %v (%q)", name, got, c.want, failedStart(c.pod))
 		}
 	}
@@ -192,7 +196,7 @@ func TestMarkGPUShare(t *testing.T) {
 		"marked, old bundle":  {map[string]string{"state": "gpushare-failed", groupAgentBundleKey: "old", groupGPUSharePreviousKey: "failed"}, true, "failed"},
 		"cleared this bundle": {map[string]string{"state": "failed", groupGPUShareClearedKey: fbBundle}, false, ""},
 	} {
-		got := markGPUShare(c.d, fbBundle, "exit 1", now)
+		got := markGPUShare(c.d, fbBundle, report.Msg("exit 1"), now)
 		if got != c.want {
 			t.Errorf("%s: marked %v, want %v", name, got, c.want)
 			continue
@@ -207,26 +211,26 @@ func TestMarkGPUShare(t *testing.T) {
 	// Marked under this bundle already: the failure is updated, the state
 	// it replaced kept.
 	d := map[string]string{"state": "gpushare-failed", groupAgentBundleKey: fbBundle, groupGPUSharePreviousKey: "restore-failed"}
-	if !markGPUShare(d, fbBundle, "again", now) || d[groupGPUSharePreviousKey] != "restore-failed" || d[groupGPUShareFailureKey] != "again" {
+	if !markGPUShare(d, fbBundle, report.Msg("again"), now) || d[groupGPUSharePreviousKey] != "restore-failed" || d[groupGPUShareFailureKey] != "again" {
 		t.Errorf("re-mark: %v", d)
 	}
 }
 
 func TestClearGPUShare(t *testing.T) {
 	d := map[string]string{"state": "gpushare-failed", groupAgentBundleKey: fbBundle, groupGPUSharePreviousKey: "restore-failed"}
-	if !clearGPUShare(d, fbBundle, "exit 1") || d["state"] != "restore-failed" || d[groupGPUShareClearedKey] != fbBundle {
+	if !clearGPUShare(d, fbBundle, report.Msg("exit 1")) || d["state"] != "restore-failed" || d[groupGPUShareClearedKey] != fbBundle {
 		t.Fatalf("clear: %v", d)
 	}
 	// Created by the mark: what is left is a configuration CRIU does not
 	// capture under this bundle, with the library.
 	d = map[string]string{"state": "gpushare-failed", groupAgentBundleKey: fbBundle}
-	if !clearGPUShare(d, fbBundle, "exit 1") || d["state"] != "failed" || criuFallbackReason(d, time.Now(), fbBundle, "") != "failed" {
+	if !clearGPUShare(d, fbBundle, report.Msg("exit 1")) || d["state"] != "failed" || criuFallbackReason(d, time.Now(), fbBundle, "") != "failed" {
 		t.Fatalf("clear a record the mark made: %v", d)
 	}
-	if markGPUShare(d, fbBundle, "exit 1", time.Now()) {
+	if markGPUShare(d, fbBundle, report.Msg("exit 1"), time.Now()) {
 		t.Error("marked again under the bundle it was cleared under")
 	}
-	if clearGPUShare(map[string]string{"state": "gpushare-failed", groupAgentBundleKey: "old"}, fbBundle, "x") {
+	if clearGPUShare(map[string]string{"state": "gpushare-failed", groupAgentBundleKey: "old"}, fbBundle, report.Msg("x")) {
 		t.Error("cleared another bundle's mark")
 	}
 }
@@ -616,7 +620,7 @@ func TestForgetFallback(t *testing.T) {
 // Only a block every pod of the configuration would hit marks it failed:
 // a socket a checkpoint cannot save. The others can clear.
 func TestConfigurationRefusal(t *testing.T) {
-	mptcp := PreflightFinding{Pod: "engine-0", Severity: preflightBlock, Check: "socket", Detail: "process 7 (nats-server) holds MPTCP sockets"}
+	mptcp := PreflightFinding{Pod: "engine-0", PID: 7, Severity: preflightBlock, Check: "socket", Detail: "process 7 (nats-server) holds MPTCP sockets"}
 	for name, c := range map[string]struct {
 		fs   []PreflightFinding
 		want bool
@@ -631,12 +635,15 @@ func TestConfigurationRefusal(t *testing.T) {
 		"gpushare":           {[]PreflightFinding{{Severity: preflightBlock, Check: "gpushare"}}, false},
 		"none":               {nil, false},
 	} {
-		got := configurationRefusal(c.fs)
+		got := configurationRefusal(c.fs).String()
 		if (got != "") != c.want {
 			t.Errorf("%s: %q, want refusal %v", name, got, c.want)
 		}
-		if c.want && !strings.Contains(got, "engine-0: process 7 (nats-server) holds MPTCP sockets") {
+		if c.want && !strings.Contains(got, "process 7 in engine-0 holds MPTCP sockets") {
 			t.Errorf("%s: %q does not name the member and its finding", name, got)
+		}
+		if strings.Contains(got, "nats-server") {
+			t.Errorf("%s: %q quotes the process's name", name, got)
 		}
 	}
 }
@@ -652,12 +659,12 @@ func TestRecordRefusal(t *testing.T) {
 	key := fnKey(t, a)
 	log := logrus.NewEntry(logrus.New())
 	leader := ready(enginePod(0))
-	refuse := func(why string) {
+	refuse := func(why report.Safe) {
 		if err := c.recordRefusal(context.Background(), key, fnScope(t, a), 0, []string{"cache://cfg"}, 1, leader, "fn-uid", why, log); err != nil {
 			t.Fatal(err)
 		}
 	}
-	refuse("preflight: engine-0: MPTCP")
+	refuse(report.Msg("preflight: engine-0: MPTCP"))
 	d := getRecord(t, a, criuGroupConfigMapName(key))
 	if d["state"] != criuGroupStateFailed || d["reason"] != "preflight: engine-0: MPTCP" || d["captures"] != "0" || d[groupAgentBundleKey] != fbBundle {
 		t.Fatalf("record %v", d)
@@ -666,7 +673,7 @@ func TestRecordRefusal(t *testing.T) {
 		t.Errorf("fallback reason %q, want failed", got)
 	}
 	// Under this bundle the record is not claimed again.
-	refuse("preflight: again")
+	refuse(report.Msg("preflight: again"))
 	if again := getRecord(t, a, criuGroupConfigMapName(key)); again["reason"] != "preflight: engine-0: MPTCP" || again["captures"] != "0" {
 		t.Errorf("refusal recorded twice under one bundle: %v", again)
 	}
@@ -683,7 +690,7 @@ func TestRecordRefusalLeavesAnotherCapture(t *testing.T) {
 	a2, _ := fallbackAgent(t, record(criuGroupConfigMapName(key), map[string]string{
 		"state": criuGroupStateCapturing, "captures": "1", "startedAt": time.Now().UTC().Format(time.RFC3339), groupAgentBundleKey: fbBundle}))
 	c := &criuAutoRestorer{a: a2}
-	if err := c.recordRefusal(context.Background(), key, fnScope(t, a2), 0, []string{"cache://cfg"}, 1, ready(enginePod(0)), "fn-uid", "preflight: x", logrus.NewEntry(logrus.New())); err != nil {
+	if err := c.recordRefusal(context.Background(), key, fnScope(t, a2), 0, []string{"cache://cfg"}, 1, ready(enginePod(0)), "fn-uid", report.Msg("preflight: x"), logrus.NewEntry(logrus.New())); err != nil {
 		t.Errorf("another agent's capture taken for an error: %v", err)
 	}
 	if d := getRecord(t, a2, criuGroupConfigMapName(key)); d["state"] != criuGroupStateCapturing {
@@ -700,7 +707,7 @@ func TestRecordRefusalWithCompanionFallsBack(t *testing.T) {
 	scope := fnScope(t, a)
 	uris := []string{"cache://cfg", "cache://kv"}
 	key := criuGroupKey(instanceConfigURIOf(uris), scope)
-	if err := c.recordRefusal(context.Background(), key, scope, 0, uris, 1, ready(enginePod(0)), "fn-uid", "preflight: kv-0: MPTCP", logrus.NewEntry(logrus.New())); err != nil {
+	if err := c.recordRefusal(context.Background(), key, scope, 0, uris, 1, ready(enginePod(0)), "fn-uid", report.Msg("preflight: kv-0: MPTCP"), logrus.NewEntry(logrus.New())); err != nil {
 		t.Fatal(err)
 	}
 	if d := getRecord(t, a, criuGroupConfigMapName(key)); d["state"] != criuGroupStateFailed {
@@ -738,13 +745,20 @@ func TestConsiderGPUShareFailure_KeepsAPodNothingRecreates(t *testing.T) {
 	}
 }
 
-// TestFailedStart_KeepsTheTerminationMessage: a container's own message
-// about its exit (its termination log) is part of its failure.
-func TestFailedStart_KeepsTheTerminationMessage(t *testing.T) {
+// TestFailedStart_KeepsTheTerminationMessagesSignatures: a container's
+// own message about its exit (its termination log) is part of its
+// failure: the failures it shows, never its text, which is the
+// workload's (tenant_text.go).
+func TestFailedStart_KeepsTheTerminationMessagesSignatures(t *testing.T) {
 	p := crashing(enginePod(0), 2, 1)
-	p.Status.ContainerStatuses[0].LastTerminationState.Terminated.Message = "CUDA error: invalid device context"
-	if got := failedStart(p); !strings.HasSuffix(got, "exit code 1, signal 0: CUDA error: invalid device context") {
-		t.Errorf("failure %q lacks the termination message", got)
+	secret := "Qz" + "TerminationSecret0042"
+	p.Status.ContainerStatuses[0].LastTerminationState.Terminated.Message = "RuntimeError: CUDA error: invalid device context\nsecret " + secret
+	got := failedStart(p).String()
+	if !strings.HasSuffix(got, "exit code 1, signal 0; its termination message shows py.RuntimeError x1") {
+		t.Errorf("failure %q lacks the termination message's signatures", got)
+	}
+	if strings.Contains(got, "invalid device context") || strings.Contains(got, secret) {
+		t.Errorf("failure %q keeps the termination message's text", got)
 	}
 }
 
@@ -763,13 +777,16 @@ func TestConsiderGPUShareFailure_RecordsTheKubeletsKill(t *testing.T) {
 	}
 	now := time.Now()
 	for name, tc := range map[string]struct {
-		reason   string
-		started  time.Time // the failed run's start; it ended at now
-		want     string
-		wantNone bool
+		reason      string
+		started     time.Time // the failed run's start; it ended at now
+		want        string
+		wantNone    bool
+		noUnhealthy bool // the probe failure's event is gone
 	}{
-		"probe kill": {reason: "Error", started: now.Add(-time.Minute), want: "the kubelet: Container engine failed liveness probe, will be restarted (Liveness probe failed: HTTP probe failed with statuscode: 503)"},
-		"oom kill":   {reason: "OOMKilled", started: now.Add(-time.Minute), wantNone: true},
+		"probe kill": {reason: "Error", started: now.Add(-time.Minute), want: "the kubelet: Killing (probe.liveness_failed x1), after Unhealthy (probe.liveness_failed x1)"},
+		// Without the probe failure's event, the Killing's still names it.
+		"probe kill, Killing only": {reason: "Error", started: now.Add(-time.Minute), noUnhealthy: true, want: "the kubelet: Killing (probe.liveness_failed x1)"},
+		"oom kill":                 {reason: "OOMKilled", started: now.Add(-time.Minute), wantNone: true},
 		// The probe killed an earlier run; this run, started after it,
 		// was killed by something else.
 		"an earlier run's kill": {reason: "Error", started: now.Add(30 * time.Second), wantNone: true},
@@ -791,6 +808,9 @@ func TestConsiderGPUShareFailure_RecordsTheKubeletsKill(t *testing.T) {
 				ev("b", "engine", "Killing", "Container engine failed liveness probe, will be restarted", now),
 				ev("c", "sidecar", "Killing", "Container sidecar failed liveness probe, will be restarted", now.Add(time.Second)),
 			} {
+				if tc.noUnhealthy && e.Reason == "Unhealthy" {
+					continue
+				}
 				if _, err := cs.CoreV1().Events("fn").Create(ctx, e, metav1.CreateOptions{}); err != nil {
 					t.Fatal(err)
 				}

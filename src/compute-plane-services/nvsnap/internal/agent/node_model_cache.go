@@ -23,7 +23,6 @@ import (
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -33,6 +32,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelcache"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -396,8 +396,7 @@ func (c *nodeModelCache) sources(ctx context.Context, key string) []string {
 	cm, err := c.kube.CoreV1().ConfigMaps(c.ns).Get(ctx, sourcesName(key), metav1.GetOptions{})
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
+			spanFailed(span, report.SafeOf(err, codeInternal))
 		}
 		return nil
 	}
@@ -547,8 +546,7 @@ func (c *nodeModelCache) fillFrom(ctx context.Context, key, node string) (gen st
 	span.SetAttributes(attribute.String("nvsnap.model_cache.key", key), attribute.String("nvsnap.peer", node))
 	defer func() {
 		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
+			spanFailed(span, report.SafeOf(err, codeInternal))
 		} else {
 			span.SetAttributes(attribute.Int64("nvsnap.bytes", bytes))
 		}
@@ -723,7 +721,7 @@ func podsWritable(dir string) error {
 	return os.Remove(name)
 }
 
-var errNoRoom = errors.New("model cache: no room within the budget")
+var errNoRoom = report.Sentinel(report.NewCode("NO_ROOM"), report.Msg("model cache: no room within the budget"))
 
 // reserve promises n bytes to an attempt, evicting unused keys to make
 // room. The budget counts what is cached and what attempts in flight have
@@ -825,7 +823,7 @@ func (c *nodeModelCache) evict(ctx context.Context, want int64) {
 func (c *nodeModelCache) manifestHandler(w http.ResponseWriter, r *http.Request) {
 	key := mux.Vars(r)["key"]
 	if !modelcache.ValidKey(key) {
-		http.Error(w, "bad key", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("bad key"))
 		return
 	}
 	// A key being evicted is not offered: its files are going.
@@ -849,7 +847,7 @@ func (c *nodeModelCache) fileHandler(w http.ResponseWriter, r *http.Request) {
 	v := mux.Vars(r)
 	key, gen, rel := v["key"], v["gen"], r.URL.Query().Get("path")
 	if !modelcache.ValidKey(key) || !strings.HasPrefix(gen, modelcache.GenPrefix) || !modelcache.ValidRel(rel) {
-		http.Error(w, "bad request", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("bad request"))
 		return
 	}
 	// Busy while it streams: the key is not evicted under the transfer.

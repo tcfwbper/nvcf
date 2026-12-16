@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 // writeStat writes a /proc/<pid>/stat under procBase for a process named
@@ -58,7 +59,8 @@ func TestProcStartTime(t *testing.T) {
 // was never read, keeps its error as it is.
 func TestWorkloadExitedErr(t *testing.T) {
 	proc := t.TempDir()
-	dumpErr := errors.New("criu-v2 pid-namespace dump: exit status 1 (dump.log tail: Error (criu/seize.c:1073): The root task 7 does not exist)")
+	dumpErr := fmt.Errorf("criu-v2 pid-namespace dump: %w", &toolError{Tool: "criu", Step: "dump", Code: sig("CRIU_ROOT_TASK_GONE"), Exit: 1,
+		codes: []report.Code{sig("CRIU_ROOT_TASK_GONE")}, err: errors.New("exit status 1")})
 	writeStat(t, proc, 7, "server", 100)
 	writeStat(t, proc, 8, "server", 200)
 
@@ -84,7 +86,7 @@ func TestWorkloadExitedErr(t *testing.T) {
 		if tc.exited {
 			want = "workload_exited"
 		}
-		if got := metrics.Reason("CRIU dump failed (criu-v2): " + err.Error()); got != want {
+		if got := metricReason(err, codeCheckpointFailed); got != want {
 			t.Errorf("%s: reason %q, want %q", tc.name, got, want)
 		}
 	}
@@ -242,23 +244,23 @@ func signalKilled(t *testing.T) error {
 func TestDumpFailure_ToolKilledWithTheWorkload(t *testing.T) {
 	proc := t.TempDir()
 	writeStatState(t, proc, 9, "Z", 1) // init exited, not yet reaped
-	te := &toolError{args: suspendArgs, err: signalKilled(t), out: "pid=811 hold: ok held\n"}
+	te := toolErrorOf(t.Context(), suspendArgs, signalKilled(t), "pid=811 hold: ok held\n")
 	err := fmt.Errorf("gpushare suspend: %w", suspendFailure(te))
 	if !errors.Is(err, errSourceLeftSuspended) {
 		t.Fatalf("precondition: a killed suspend leaves the source suspended: %v", err)
 	}
 	got := dumpFailure(err, false, proc, 9, 100, false)
 	msg := got.Error()
-	if !errors.Is(got, errWorkloadExited) || !strings.HasPrefix(msg, errWorkloadExited.Error()) {
+	if !errors.Is(got, errWorkloadExited) || report.CodeOf(got, codeInternal) != codeWorkloadExitedReplaced {
 		t.Fatalf("got %q, want it to lead with the workload's exit", msg)
 	}
 	if strings.Contains(msg, "could not be resumed") {
 		t.Errorf("says the workload could not be resumed: %q", msg)
 	}
-	if got := metrics.Reason("CRIU dump failed (criu-v2): " + msg); got != "workload_exited" {
+	if got := metricReason(fmt.Errorf("CRIU dump failed (criu-v2): %w", got), codeCheckpointFailed); got != "workload_exited" {
 		t.Errorf("reason %q, want workload_exited", got)
 	}
-	if !sourceMustBeReplaced(got) || !sourceMustBeReplacedText("500: checkpoint failed: CRIU dump failed (criu-v2): "+msg) {
+	if !sourceMustBeReplaced(got) || !sourceMustBeReplaced(report.FailureOf(fmt.Errorf("checkpoint failed: %w", got), codeCheckpointFailed).Err()) {
 		t.Error("the instance is no longer replaced")
 	}
 	// Not marked twice.
@@ -276,8 +278,8 @@ func TestDumpFailure_WaitsForAnExitingWorkload(t *testing.T) {
 	defer func() { workloadExitGrace = old }()
 	proc := t.TempDir()
 	writeStat(t, proc, 9, "vllm", 100)
-	lost := &toolError{args: suspendArgs, err: exitError(t),
-		out: "pid=811 poll: err no reply (Connection reset by peer)\ncatch-up: 0 launch(es) let through in 12 ms: failed\n"}
+	lost := toolErrorOf(t.Context(), suspendArgs, exitError(t),
+		"pid=811 poll: err no reply (Connection reset by peer)\ncatch-up: 0 launch(es) let through in 12 ms: failed\n")
 	go func() {
 		time.Sleep(200 * time.Millisecond)
 		_ = os.RemoveAll(filepath.Join(proc, "9"))
@@ -288,7 +290,7 @@ func TestDumpFailure_WaitsForAnExitingWorkload(t *testing.T) {
 
 	// A tool that failed for its own reasons is not waited on.
 	writeStat(t, proc, 10, "vllm", 100)
-	busy := &toolError{args: suspendArgs, err: exitError(t), out: quiesceNeverDrained(3)}
+	busy := toolErrorOf(t.Context(), suspendArgs, exitError(t), quiesceNeverDrained(3))
 	t0 := time.Now()
 	if got := dumpFailure(busy, false, proc, 10, 100, false); errors.Is(got, errWorkloadExited) {
 		t.Fatalf("a running workload marked exited: %v", got)

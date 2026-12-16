@@ -20,7 +20,6 @@ package agent
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -31,10 +30,11 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/criu/mountinfo"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
@@ -134,13 +134,12 @@ func addSourcePodIPToPlaceholderLo(placeholderPID int, podIP string) error {
 	netnsPath := fmt.Sprintf("/proc/%d/ns/net", placeholderPID)
 	cmd := exec.Command("nsenter", "--net="+netnsPath, "--", //nolint:gosec // args are internally constructed (PIDs/paths), not user input
 		"ip", "addr", "add", podIP+"/"+prefix, "dev", "lo")
-	out, err := cmd.CombinedOutput()
+	err := runCaptured(context.Background(), "ip", "addr-add", cmd)
 	if err != nil {
-		s := string(out)
 		// Idempotent: already-added is fine if a previous restore set it up.
-		if !strings.Contains(s, "File exists") {
-			return fmt.Errorf("ip addr add %s/%s dev lo (netns of %d): %w (%s)",
-				podIP, prefix, placeholderPID, err, s)
+		if !errorHasToolCode(err, codeAddrExists) {
+			return fmt.Errorf("ip addr add %s/%s dev lo (netns of %d): %w",
+				podIP, prefix, placeholderPID, err)
 		}
 	}
 	return nil
@@ -187,7 +186,7 @@ type RestoreRequest struct {
 // errPlaceholderReplaced marks a restore refused before anything ran: the
 // container found under the placeholder's name is not the pod the request
 // names.
-var errPlaceholderReplaced = errors.New("the placeholder container is not the pod's the restore was asked for")
+var errPlaceholderReplaced = report.Sentinel(report.NewCode("PLACEHOLDER_REPLACED"), report.Msg("the placeholder container is not the pod's the restore was asked for"))
 
 // placeholderOfPod refuses a placeholder container that is not pod uid's
 // (by its runtime label); without uid any is taken. A container without
@@ -345,6 +344,8 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 	if err := validPathSegment("checkpointId", req.CheckpointID); err != nil {
 		return nil, err
 	}
+	// The tool logs of the restore go with its checkpoint.
+	ctx = toollog.WithRecord(ctx, req.CheckpointID)
 
 	ctx, span := tracing.Tracer().Start(ctx, "restore.full")
 	defer span.End()
@@ -368,8 +369,7 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 	if a.config.CatalogURL != "" {
 		ensureStart := time.Now()
 		if err := a.EnsureLocal(ctx, req.CheckpointID); err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, "ensure-local cascade failed")
+			spanFailed(span, report.Join(report.Msg("ensure-local cascade failed"), report.SafeOf(err, codeInternal)))
 			return nil, fmt.Errorf("%w: ensure-local cascade failed: %w", errCheckpointUnavailable, err)
 		}
 		log.WithField("ensureLocalElapsed", time.Since(ensureStart).String()).
@@ -418,8 +418,8 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 		})
 		log.Info("Found placeholder container")
 		if req.ReservePIDs {
-			if out, err := exec.CommandContext(ctx, "nsenter", criuReservePIDArgs(int(placeholderInfo.PID))...).CombinedOutput(); err != nil { //nolint:gosec // fixed command; the pid comes from the runtime
-				return nil, fmt.Errorf("reserve the pid range: %w (%s)", err, strings.TrimSpace(string(out)))
+			if err := runCaptured(ctx, "nsenter", "reserve-pids", exec.CommandContext(ctx, "nsenter", criuReservePIDArgs(int(placeholderInfo.PID))...)); err != nil { //nolint:gosec // fixed command; the pid comes from the runtime
+				return nil, fmt.Errorf("reserve the pid range: %w", err)
 			}
 		}
 

@@ -156,7 +156,7 @@ func TestOpenWorkloadDir(t *testing.T) {
 // The tail of a log is its last bytes, from a regular file only.
 func TestConfinedDirReadTail(t *testing.T) {
 	d, dir, _ := confinedTestDir(t)
-	if err := os.WriteFile(filepath.Join(dir, "restore.log"), []byte(strings.Repeat("a", 100)+"Restoring FAILED.\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "restore.log"), []byte(strings.Repeat("a", 99)+"\nRestoring FAILED.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	b, err := d.readTail("restore.log", 18)
@@ -165,6 +165,30 @@ func TestConfinedDirReadTail(t *testing.T) {
 	}
 	if b, err := d.readTail("restore.log", 1<<20); err != nil || len(b) != 118 {
 		t.Errorf("whole log: %d bytes, %v", len(b), err)
+	}
+	// A cut inside a line drops that line's end: it can be a secret whose
+	// key the cut left behind, which nothing can redact.
+	part := "x token=" + "SECRETVALUE1234\nRestoring FAILED.\n"
+	if err := os.WriteFile(filepath.Join(dir, "cut.log"), []byte(part), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := d.readTail("cut.log", int64(len("1234\nRestoring FAILED.\n"))); err != nil || string(b) != "Restoring FAILED.\n" {
+		t.Errorf("tail cut inside a line = %q, %v; want the next whole line", b, err)
+	}
+	// A cut exactly at a line's start keeps that line.
+	if err := os.WriteFile(filepath.Join(dir, "edge.log"), []byte("old\nFATAL: engine died\ncleanup\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := d.readTail("edge.log", int64(len("FATAL: engine died\ncleanup\n"))); err != nil || string(b) != "FATAL: engine died\ncleanup\n" {
+		t.Errorf("tail cut at a line's start = %q, %v; want that line kept", b, err)
+	}
+	// A tail inside one line has no line start: it is the end of a line
+	// whose start the cut left behind, and is dropped whole.
+	if err := os.WriteFile(filepath.Join(dir, "one.log"), []byte("x token="+"SECRETVALUE1234"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := d.readTail("one.log", 6); err != nil || len(b) != 0 {
+		t.Errorf("tail inside one line = %q, %v; want nothing", b, err)
 	}
 	if err := syscall.Mkfifo(filepath.Join(dir, "fifo"), 0o644); err != nil {
 		t.Fatal(err)

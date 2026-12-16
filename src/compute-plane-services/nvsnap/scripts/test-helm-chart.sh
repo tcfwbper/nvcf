@@ -288,7 +288,7 @@ import sys, yaml
 root, want = sys.argv[1].rstrip("/") + "/", set(sys.argv[2].split(","))  # root "-": skip the location check
 image_roots = ("/var/lib/containerd", "/var/lib/containers")
 volumes = {"checkpoints", "nvsnap-cache", "nvsnap-staging", "nvsnap-overlays",
-           "nvsnap-models", "nvsnap-model-cache"}
+           "nvsnap-models", "nvsnap-model-cache", "tool-logs", "rails-jobs"}
 flags = {"--checkpoint-host-dir=": "checkpoints", "--rootfs-cache-dir=": "nvsnap-cache",
          "--overlay-root=": "nvsnap-overlays", "--model-volume-host-root=": "nvsnap-models",
          "--node-model-cache-root=": "nvsnap-model-cache"}
@@ -305,12 +305,13 @@ for v in spec.get("volumes", []):
         host[v["name"]] = v["hostPath"]["path"]
         paths.append(("volume " + v["name"], v["hostPath"]["path"]))
 # Each data path agrees everywhere it is named: the hostPath volume, the
-# agent mount (at the host path; checkpoints at a fixed in-container path),
+# agent mount (at the host path; checkpoints and tool-logs at a fixed
+# in-container path),
 # the agent flag and the env. A mismatch is a restore that mounts an empty
 # directory.
 mismatch = []
 for m in agent.get("volumeMounts", []):
-    if m["name"] in volumes and m["name"] != "checkpoints":
+    if m["name"] in volumes and m["name"] not in ("checkpoints", "tool-logs"):
         paths.append(("mount " + m["name"], m["mountPath"]))
         if m["mountPath"] != host.get(m["name"]):
             mismatch.append("mount %s=%s, volume %s" % (m["name"], m["mountPath"], host.get(m["name"])))
@@ -321,6 +322,19 @@ for a in agent.get("args", []):
             paths.append(("flag " + f.rstrip("="), a[len(f):]))
             if a[len(f):] != host.get(vol):
                 mismatch.append("%s%s, volume %s" % (f, a[len(f):], host.get(vol)))
+# The tool logs stay on the node: the agent writes them where tool-logs is
+# mounted, no other container mounts them, and they are not under the
+# checkpoints the node rails serve exports.
+tl = [m["mountPath"] for m in agent.get("volumeMounts", []) if m["name"] == "tool-logs"]
+tla = [a[len("--tool-log-dir="):] for a in agent.get("args", []) if a.startswith("--tool-log-dir=")]
+if tl != ["/var/lib/nvsnap/tool-logs"] or tla not in ([], tl):
+    mismatch.append("tool-logs mount %s, --tool-log-dir %s" % (tl, tla))
+for c in spec["containers"] + spec.get("initContainers", []):
+    if c["name"] != "agent" and any(m["name"] == "tool-logs" for m in c.get("volumeMounts", [])):
+        mismatch.append("container %s mounts the tool logs" % c["name"])
+tlh, ckh = host.get("tool-logs", ""), host.get("checkpoints", "")
+if tlh and ckh and (tlh.rstrip("/") + "/").startswith(ckh.rstrip("/") + "/"):
+    mismatch.append("tool-logs %s is under checkpoints %s" % (tlh, ckh))
 if "NVSNAP_CHECKPOINT_HOST_PATH" in env:
     paths.append(("env NVSNAP_CHECKPOINT_HOST_PATH", env["NVSNAP_CHECKPOINT_HOST_PATH"]))
     if env["NVSNAP_CHECKPOINT_HOST_PATH"] != host.get("checkpoints"):
@@ -357,7 +371,7 @@ if bad:
 print("%d data paths under %s" % (len(paths), root))
 '
 EXAMPLES="$REPO_ROOT/deploy/helm/examples"
-BASE_VOLS=checkpoints,nvsnap-cache,nvsnap-staging,nvsnap-overlays
+BASE_VOLS=checkpoints,nvsnap-cache,nvsnap-staging,nvsnap-overlays,tool-logs
 KUBELET_ROOT=/var/lib/kubelet/nvsnap
 check_data_paths() { # <name> <root> <volumes> [helm args...]
   local name=$1 root=$2 vols=$3 out
@@ -428,6 +442,7 @@ for kv in agent.hostPaths.checkpoints=/var/lib/containers/nvsnap-checkpoints \
           agent.hostPaths.nvsnapStaging=/var/lib/containers/storage/x \
           agent.hostPaths.nvsnapOverlays=/var/lib/containerd \
           agent.hostPaths.nvsnapModels=/var/lib/containerd/nvsnap-models/ \
+          agent.hostPaths.toolLogs=/var/lib/containerd/nvsnap-tool-logs \
           agent.nodeModelCache.root=/var/lib/containers/nvsnap-model-cache \
           agent.hostPaths.checkpoints=relative/ckpt; do
   if OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$EXAMPLES/values-crio.yaml" --set "$kv" 2>&1); then
@@ -435,8 +450,10 @@ for kv in agent.hostPaths.checkpoints=/var/lib/containers/nvsnap-checkpoints \
   fi
   grep -qF "${kv%%=*}" <<<"$OUT" || fail "$kv failed the render without naming the key: $OUT"
 done
+# The previous chart had no tool-logs path: with no dataRoot to derive it
+# from, the upgrade names one (it renders without it only with a dataRoot).
 OVR=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$OLD_DEFAULTS" "${MC[@]}" \
-  --set agent.allowDataOnImageFs=true) \
+  --set agent.allowDataOnImageFs=true --set agent.hostPaths.toolLogs=/var/lib/containerd/nvsnap-tool-logs) \
   || fail "with agent.allowDataOnImageFs=true the previous default paths should render"
 python3 -c "$DATA_PATHS_CHECK" - "$BASE_VOLS,nvsnap-model-cache" <<<"$OVR" >/dev/null \
   || fail "the previous chart's default paths render inconsistently"
@@ -447,11 +464,139 @@ for want in '--checkpoint-host-dir=/var/lib/containerd/nvsnap-checkpoints' \
             '--node-model-cache-root=/var/lib/containers/nvsnap-model-cache'; do
   grep -qF -- "$want" <<<"$OVR" || fail "previous default paths render lacks: $want"
 done
+# The tool logs never share a tree with a host directory that is served
+# off the node or mounted into pods: the checkpoints, earlier checkpoint
+# directories, cache, staging, overlays, model volumes, node model cache,
+# kubelet pods directory and bundle root (either one inside the other).
+TL_HOST_CASES=("agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/checkpoints/.logs"
+               "agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/checkpoints/"
+               "agent.hostPaths.checkpoints=/var/lib/kubelet/nvsnap/tool-logs/checkpoints"
+               "agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/cache/logs"
+               "agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/overlays/logs"
+               "agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/staging/logs"
+               "agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/model-cache/logs"
+               "agent.hostPaths.nvsnapModels=/var/lib/kubelet/nvsnap/tool-logs/models --set agent.modelVolume.enabled=true --set agent.nodeModelCache.enabled=false"
+               "agent.hostPaths.toolLogs=/var/lib/kubelet/pods/x/logs"
+               "agent.hostPaths.toolLogs=/mnt/old-ckpt/logs --set agent.previousCheckpointDirs={/mnt/old-ckpt}"
+               "agent.hostPaths.toolLogs=/mnt/bundle/logs --set agent.l2.hostBundleRoot=/mnt/bundle")
+for kv in "${TL_HOST_CASES[@]}"; do
+  # shellcheck disable=SC2086 # a case may carry a second --set
+  if OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$EXAMPLES/values-crio.yaml" --set $kv 2>&1); then
+    fail "$kv rendered; the tool logs must not share a tree with a served directory"
+  fi
+  grep -qF "must not contain one another" <<<"$OUT" || fail "$kv failed the render for another reason: $OUT"
+done
+# A tool log directory beside them, sharing only a name prefix, renders.
+helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$EXAMPLES/values-crio.yaml" \
+  --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/cache-logs >/dev/null \
+  || fail "a tool log directory beside the cache (name prefix only) was refused"
+# The agent refuses a tool log directory that nests with a directory it
+# serves, by their paths in its container (Config.CheckToolLogDir); the
+# chart refuses the same before the agent starts (the container loop of
+# agent-daemonset.yaml), and on the host compares the host directories
+# the agent never sees (the host loop). Each case below is rendered twice:
+# by the chart, for its verdict (ok, container or host), and by a copy
+# without the two loops, for the args and env the agent would get. The
+# Go test cmd/agent/chart_tool_log_test.go feeds those through the
+# agent flag parsing and CheckToolLogDir: the agent accepts exactly when
+# the chart says ok or host. The cases are kept in
+# cmd/agent/testdata/chart-tool-log-cases.json (UPDATE_FIXTURES=1 writes
+# it; otherwise a render that differs from it fails here).
+TL_CASE_JSON='
+import json, sys, yaml
+name, verdict, sets = sys.argv[1], sys.argv[2], sys.argv[3]
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+ds = [d for d in docs if d["kind"] == "DaemonSet" and d["metadata"]["name"] == "nvsnap-agent"][0]
+agent = [c for c in ds["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"][0]
+env = {e["name"]: e.get("value", "") for e in agent.get("env", []) if e["name"] == "NVSNAP_PREVIOUS_CHECKPOINT_DIRS"}
+# Only the flags the tool log check reads (cmd/agent registerPathFlags),
+# so an unrelated arg change leaves the cases alone.
+args = [a for a in agent.get("args", []) if a == "--model-volume" or a.split("=")[0] == "--rails-image" or a.split("=")[0].endswith(("-dir", "-root", "-path"))]
+# The image only turns rails on: a new digest leaves the cases alone.
+args = ["--rails-image=set" if a.startswith("--rails-image=") else a for a in args]
+print(json.dumps({"name": name, "helm": sets, "chart": verdict, "args": args, "env": env}, sort_keys=True))
+'
+TL_CASES=("reviewer-checkpoints-host|--set agent.dataRoot=/d --set agent.hostPaths.checkpoints=/var/lib/nvsnap --set agent.hostPaths.toolLogs=/srv/tl"
+          "reviewer-model-volume-on|--set agent.dataRoot=/d --set agent.modelVolume.enabled=true --set agent.hostPaths.nvsnapModels=/var/lib/nvsnap"
+          "reviewer-model-volume-off|--set agent.dataRoot=/d --set agent.hostPaths.nvsnapModels=/var/lib/nvsnap"
+          "container-cache|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.nvsnapCache=/var/lib/nvsnap"
+          "container-overlays|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.nvsnapOverlays=/var/lib/nvsnap/tool-logs/o"
+          "container-model-cache|-f $EXAMPLES/values-crio.yaml --set agent.nodeModelCache.enabled=true --set agent.nodeModelCache.root=/var/lib/nvsnap"
+          "container-bundle|-f $EXAMPLES/values-crio.yaml --set agent.l2.hostBundleRoot=/var/lib/nvsnap/tool-logs/b"
+          "defaults|-f $EXAMPLES/values-crio.yaml"
+          "prefix-sibling|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/cache-logs"
+          "rails-jobs-default|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true"
+          "rails-jobs-host-under-checkpoints|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.railsJobs=/var/lib/kubelet/nvsnap/checkpoints/jobs"
+          "rails-jobs-host-around-checkpoints|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.railsJobs=/var/lib/kubelet"
+          "rails-jobs-host-under-tool-logs|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.railsJobs=/var/lib/kubelet/nvsnap/tool-logs/jobs"
+          "rails-jobs-host-under-cache|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.railsJobs=/var/lib/kubelet/nvsnap/cache/jobs"
+          "rails-jobs-container-cache|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.nvsnapCache=/var/lib/nvsnap/rails-jobs/c"
+          "rails-off-jobs-under-checkpoints|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.railsJobs=/var/lib/kubelet/nvsnap/checkpoints/jobs"
+          "mount-staging-equal|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.nvsnapStaging=/var/lib/nvsnap/tool-logs"
+          "mount-staging-under|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.nvsnapStaging=/var/lib/nvsnap/tool-logs/s"
+          "mount-staging-around-rails-jobs|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.nvsnapStaging=/var/lib/nvsnap"
+          "tl-in-models-off|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/models/logs"
+          "tl-in-models-on|-f $EXAMPLES/values-crio.yaml --set agent.modelVolume.enabled=true --set agent.nodeModelCache.enabled=false --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/models/logs"
+          "tl-in-modelcache-off|-f $EXAMPLES/values-crio.yaml --set agent.nodeModelCache.enabled=false --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/model-cache/logs"
+          "mount-sock-in-tool-logs|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.containerdSock=/var/lib/nvsnap/tool-logs/x.sock"
+          "mount-sock-around-rails-jobs|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.containerdSock=/var/lib/x.sock"
+          "mount-sock-default|-f $EXAMPLES/values-crio.yaml")
+i=0
+for kv in "${TL_HOST_CASES[@]}"; do
+  TL_CASES+=("host-$i|-f $EXAMPLES/values-crio.yaml --set $kv")
+  i=$((i + 1))
+done
+tl_tmp=$(mktemp -d)
+cp -r "$CHART" "$tl_tmp/chart"
+sed -i '/tool-log-nesting-begin/,/tool-log-nesting-end/d' "$tl_tmp/chart/templates/agent-daemonset.yaml"
+grep -q 'must not contain one another' "$tl_tmp/chart/templates/agent-daemonset.yaml" \
+  && fail "the tool log loops were not stripped from the copy"
+tl_lines=()
+for c in "${TL_CASES[@]}"; do
+  name=${c%%|*} sets=${c#*|}
+  # shellcheck disable=SC2086 # $sets is a list of flags
+  if OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" $sets 2>&1); then
+    verdict=ok
+  elif grep -qF "both are mounted in the agent container" <<<"$OUT"; then
+    verdict=mount
+  elif grep -qF "in the agent container" <<<"$OUT"; then
+    verdict=container
+  elif grep -qF "must not contain one another" <<<"$OUT"; then
+    verdict=host
+  else
+    fail "$name: the chart failed for another reason: $OUT"
+  fi
+  # shellcheck disable=SC2086 # $sets is a list of flags
+  STRIPPED=$(helm template "$RELEASE" "$tl_tmp/chart" --namespace "$NS" $sets) \
+    || fail "$name: the chart without the tool log loops does not render"
+  tl_lines+=("$(python3 -c "$TL_CASE_JSON" "$name" "$verdict" "${sets//$EXAMPLES/examples}" <<<"$STRIPPED")") \
+    || fail "$name: no agent args"
+done
+rm -rf "$tl_tmp"
+TL_FIXTURE="$REPO_ROOT/cmd/agent/testdata/chart-tool-log-cases.json"
+TL_RENDERED=$(printf '%s\n' "${tl_lines[@]}" | python3 -c 'import json, sys; print(json.dumps([json.loads(l) for l in sys.stdin], indent=1, sort_keys=True))')
+if [[ "${UPDATE_FIXTURES:-}" == 1 ]]; then
+  printf '%s\n' "$TL_RENDERED" >"$TL_FIXTURE"
+fi
+diff <(printf '%s\n' "$TL_RENDERED") "$TL_FIXTURE" \
+  || fail "the chart renders the tool log cases differently from $TL_FIXTURE: rerun with UPDATE_FIXTURES=1 and go test ./cmd/agent"
+for want in "reviewer-checkpoints-host ok" "reviewer-model-volume-on container" "reviewer-model-volume-off ok" \
+            "container-cache container" "container-overlays container" "container-model-cache container" \
+            "container-bundle container" "defaults ok" "prefix-sibling ok" "host-0 host" "host-10 host" \
+            "rails-jobs-default ok" "rails-jobs-host-under-checkpoints host" "rails-jobs-host-around-checkpoints host" \
+            "rails-jobs-host-under-tool-logs host" "rails-jobs-host-under-cache host" "rails-jobs-container-cache container" \
+            "rails-off-jobs-under-checkpoints ok" "mount-staging-equal mount" "mount-staging-under mount" \
+            "mount-staging-around-rails-jobs mount" "tl-in-models-off ok" "tl-in-models-on host" "tl-in-modelcache-off ok" \
+            "mount-sock-in-tool-logs mount" "mount-sock-around-rails-jobs mount" "mount-sock-default ok"; do
+  python3 -c 'import json, sys; c = {x["name"]: x["chart"] for x in json.load(open(sys.argv[1]))}; n, v = sys.argv[2].split(); sys.exit(0 if c.get(n) == v else "%s: chart says %s, want %s" % (n, c.get(n), v))' "$TL_FIXTURE" "$want" \
+    || fail "tool log case verdict"
+done
 # One explicit key off the image storage, the rest derived.
 OVR=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$EXAMPLES/values-crio.yaml" \
   --set agent.hostPaths.checkpoints=/mnt/nvme/nvsnap-checkpoints) \
   || fail "an explicit per-path override should render"
-for want in 'path: /mnt/nvme/nvsnap-checkpoints' '--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache'; do
+for want in 'path: /mnt/nvme/nvsnap-checkpoints' '--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache' \
+            'path: /var/lib/kubelet/nvsnap/tool-logs'; do
   grep -qF -- "$want" <<<"$OVR" || fail "explicit override render lacks: $want"
 done
 pass "nvsnap data paths derive from an explicit agent.dataRoot, agree across volume, mount, flag and env, and never render onto the image storage (dataRoot or any per-path key, --reuse-values included) without the escape hatch; probes fit the startup guard"

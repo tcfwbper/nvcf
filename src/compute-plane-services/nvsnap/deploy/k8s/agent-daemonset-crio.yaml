@@ -53,6 +53,13 @@ spec:
           args:
             - --cuda-checkpoint-path=/criu-bundle/cuda-checkpoint
             - --criu-path=/criu-bundle/criu
+            # Tool logs (what a failed tool printed): on the node only, in
+            # a directory of their own outside the served checkpoints.
+            - --tool-log-dir=/var/lib/nvsnap/tool-logs
+            # Rails jobs (used with --rails-image): what rails fetches
+            # print, on the node only, apart from the served checkpoints.
+            - --rails-jobs-dir=/var/lib/nvsnap/rails-jobs
+            - --rails-jobs-host-dir=/var/lib/nvsnap/rails-jobs
           securityContext:
             privileged: true
           env:
@@ -83,6 +90,10 @@ spec:
           volumeMounts:
             - name: checkpoints
               mountPath: /var/lib/nvsnap/checkpoints
+            - name: tool-logs
+              mountPath: /var/lib/nvsnap/tool-logs
+            - name: rails-jobs
+              mountPath: /var/lib/nvsnap/rails-jobs
             # CRI-O socket — path differs from containerd
             - name: crio-sock
               mountPath: /run/crio/crio.sock
@@ -132,6 +143,14 @@ spec:
           hostPath:
             # Neutral path on host — not tied to any runtime
             path: /var/lib/nvsnap/checkpoints
+            type: DirectoryOrCreate
+        - name: tool-logs
+          hostPath:
+            path: /var/lib/nvsnap/tool-logs
+            type: DirectoryOrCreate
+        - name: rails-jobs
+          hostPath:
+            path: /var/lib/nvsnap/rails-jobs
             type: DirectoryOrCreate
         - name: crio-sock
           hostPath:

@@ -44,12 +44,12 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -194,10 +194,11 @@ func (r *sourcePeerReset) close() {
 }
 
 // netUnlockCmd builds `criu net-unlock` for a dump's images, run in the
-// namespace passed as the command's fd 3.
-func netUnlockCmd(ctx context.Context, criu, imagesDir string) *exec.Cmd {
+// namespace passed as the command's fd 3, its log in work (never in the
+// images, which the node serves).
+func netUnlockCmd(ctx context.Context, criu, imagesDir string, work *toollog.Work) *exec.Cmd {
 	return exec.CommandContext(ctx, "nsenter", "--net=/proc/self/fd/3", "--", //nolint:gosec // the agent's own CRIU, a path it built
-		criu, "net-unlock", "-D", imagesDir, "-o", "net-unlock-source.log")
+		criu, "net-unlock", "-D", imagesDir, "-W", work.Dir(), "-o", "net-unlock-source.log")
 }
 
 // runNetUnlock is how afterDump removes the dump's lock; tests stub it.
@@ -210,14 +211,17 @@ var runNetUnlock = func(ctx context.Context, ns netns.NsHandle, criu, imagesDir 
 	}
 	f := os.NewFile(uintptr(fd), "netns")
 	defer func() { _ = f.Close() }()
+	work, err := toollog.NewWork(ctx, "net-unlock")
+	if err != nil {
+		return fmt.Errorf("criu net-unlock: work directory: %w", err)
+	}
+	defer work.Remove()
 	cctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	cmd := netUnlockCmd(cctx, criu, imagesDir)
+	cmd := netUnlockCmd(cctx, criu, imagesDir, work)
 	cmd.ExtraFiles = []*os.File{f}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("criu net-unlock: %w (output: %s; log: %s)", err, strings.TrimSpace(string(out)),
-			tailOfFile(filepath.Join(imagesDir, "net-unlock-source.log"), 6))
+	if err := runCaptured(ctx, "criu", "net-unlock", cmd); err != nil {
+		return fmt.Errorf("criu net-unlock: %w", logFileFailure(ctx, err, "criu", "net-unlock", work.File("net-unlock-source.log")))
 	}
 	return nil
 }
@@ -303,7 +307,7 @@ func (r *sourcePeerReset) afterDump(ctx context.Context, criu, imagesDir string)
 
 // errProbeUnconfirmed is a probe whose peer was not seen to drop the old
 // connection.
-var errProbeUnconfirmed = errors.New("the peer was not seen to drop the old connection")
+var errProbeUnconfirmed = report.Sentinel(report.NewCode("PROBE_UNCONFIRMED"), report.Msg("the peer was not seen to drop the old connection"))
 
 // probeReset sends, from the calling thread's network namespace, a SYN on
 // connection c's own address pair (see the file comment) and waits, at

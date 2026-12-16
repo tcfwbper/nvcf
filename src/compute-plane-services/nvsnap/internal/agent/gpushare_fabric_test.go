@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 )
@@ -694,9 +695,14 @@ func TestPlanGroupRestore(t *testing.T) {
 }
 
 func TestNetUnlockArgs(t *testing.T) {
-	want := []string{"-t", "42", "-n", "--", "/criu-bundle/criu", "net-unlock", "-D", "/var/lib/nvsnap/checkpoints/c1", "-o", "net-unlock.log"}
-	if got := netUnlockArgs(42, "/var/lib/nvsnap/checkpoints/c1"); !reflect.DeepEqual(got, want) {
-		t.Errorf("netUnlockArgs = %v, want %v (network namespace only; the agent's CRIU and images)", got, want)
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
+	work, err := toollog.NewWork(context.Background(), "net-unlock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"-t", "42", "-n", "--", "/criu-bundle/criu", "net-unlock", "-D", "/var/lib/nvsnap/checkpoints/c1", "-W", work.Dir(), "-o", "net-unlock.log"}
+	if got := netUnlockArgs(42, "/var/lib/nvsnap/checkpoints/c1", work); !reflect.DeepEqual(got, want) {
+		t.Errorf("netUnlockArgs = %v, want %v (network namespace only; the agent's CRIU and images, its log in the tool log)", got, want)
 	}
 	if !criuSupportsNetMigration("  --inet-addr-map OLD=NEW\n  net-unlock  release a kept lock\n") {
 		t.Error("probe misses a CRIU with both")
@@ -1038,7 +1044,7 @@ func TestDriveFabric_OpenOnceEveryMemberResumed(t *testing.T) {
 	}
 	ds.set(0)
 	ds.set(1)
-	if out := <-res; !out.Opened || out.OpenAborted != "" {
+	if out := <-res; !out.Opened || !out.OpenAborted.IsZero() {
 		t.Errorf("outcome = %+v, want opened", out)
 	}
 }
@@ -1072,7 +1078,7 @@ func TestDriveFabric_OpenAbortsAtTheDeadline(t *testing.T) {
 	ds.set(0)
 	ds.set(1)
 	out := <-res
-	if out.Opened || !strings.HasSuffix(out.OpenAborted, ": b") {
+	if out.Opened || !strings.HasSuffix(out.OpenAborted.String(), ": b") {
 		t.Errorf("outcome = %+v, want aborted naming b", out)
 	}
 }
@@ -1093,7 +1099,7 @@ func TestDriveFabric_OpenAbortsWhenAMemberEndsWithoutResuming(t *testing.T) {
 		t.Errorf("a got %v", o)
 	}
 	ds.set(0)
-	if out := <-res; out.Opened || !strings.HasSuffix(out.OpenAborted, "ended before reporting resumed: b") {
+	if out := <-res; out.Opened || !strings.HasSuffix(out.OpenAborted.String(), "ended before reporting resumed: b") {
 		t.Errorf("outcome = %+v, want aborted naming b", out)
 	}
 }
@@ -1111,7 +1117,7 @@ func TestDriveFabric_OpenWaitsWithoutHoldReports(t *testing.T) {
 	}
 	ds.set(1)
 	ds.set(0)
-	if out := <-res; out.Opened || !strings.HasSuffix(out.OpenAborted, ": b") {
+	if out := <-res; out.Opened || !strings.HasSuffix(out.OpenAborted.String(), ": b") {
 		t.Errorf("outcome = %+v, want aborted naming b", out)
 	}
 	if o := b.opened(); len(o) != 0 {
@@ -1151,7 +1157,7 @@ func TestDriveFabric_OpenInFlightIsNotOvertakenByAbort(t *testing.T) {
 		t.Errorf("b got %v, want the open a got", o)
 	}
 	ds.set(1)
-	if out := <-res; !out.Opened || out.OpenAborted != "" {
+	if out := <-res; !out.Opened || !out.OpenAborted.IsZero() {
 		t.Errorf("outcome = %+v", out)
 	}
 }
@@ -1202,7 +1208,8 @@ func TestFabricSession_OpenOverHTTP(t *testing.T) {
 	old := logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks))
 	defer logrus.StandardLogger().ReplaceHooks(old)
 	logrus.AddHook(hook)
-	if err := os.WriteFile(filepath.Join(dir, "resumed"), []byte("x y z\n"), 0o644); err != nil {
+	// The marker is the workload's text: none of it is logged.
+	if err := os.WriteFile(filepath.Join(dir, "resumed"), []byte("patient reports QzMarkerText chest pain\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for range 3 {
@@ -1213,12 +1220,23 @@ func TestFabricSession_OpenOverHTTP(t *testing.T) {
 	if got := hook.sessions(); len(got) != 1 || !strings.HasSuffix(got[0], "s1") {
 		t.Errorf("malformed marker logged for sessions %q; want once, naming the session", got)
 	}
+	if hook.logged("QzMarkerText") || hook.logged("patient") {
+		t.Error("the malformed-marker warning logs the workload's text")
+	}
 }
 
 // markerWarnings records the session of each malformed-marker warning.
 type markerWarnings struct {
 	mu   sync.Mutex
 	seen []string
+	text []string // each warning's message and fields
+}
+
+// logged is whether any warning's message or fields hold x.
+func (h *markerWarnings) logged(x string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.ContainsFunc(h.text, func(t string) bool { return strings.Contains(t, x) })
 }
 
 func (h *markerWarnings) Levels() []logrus.Level { return []logrus.Level{logrus.WarnLevel} }
@@ -1227,6 +1245,7 @@ func (h *markerWarnings) Fire(e *logrus.Entry) error {
 	if strings.Contains(e.Message, "malformed resumed marker") {
 		h.mu.Lock()
 		h.seen = append(h.seen, fmt.Sprint(e.Data["session"]))
+		h.text = append(h.text, fmt.Sprint(e.Message, e.Data))
 		h.mu.Unlock()
 	}
 	return nil
@@ -1261,7 +1280,7 @@ func TestDriveFabric_AbortInFlightIsNotOvertakenByOpen(t *testing.T) {
 	ds.set(0)
 	ds.set(1)
 	ds.set(2)
-	if out := <-res; out.Opened || !strings.HasSuffix(out.OpenAborted, ": c") {
+	if out := <-res; out.Opened || !strings.HasSuffix(out.OpenAborted.String(), ": c") {
 		t.Errorf("outcome = %+v, want aborted naming c", out)
 	}
 }
@@ -1302,7 +1321,7 @@ func TestDriveFabric_MoveNeedsNoVerdictWithoutResume(t *testing.T) {
 	ds.set(1)
 	time.Sleep(3 * fabricPollInterval)
 	ds.set(0)
-	if out := <-res; out.Opened || out.OpenAborted != "" {
+	if out := <-res; out.Opened || !out.OpenAborted.IsZero() {
 		t.Fatalf("unexpected open verdict %+v", out)
 	}
 }

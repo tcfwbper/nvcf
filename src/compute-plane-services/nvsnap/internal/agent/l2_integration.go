@@ -42,6 +42,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/election"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 // storageProfilesConfigMap is the optional per-cluster overlay that
@@ -52,7 +53,7 @@ const storageProfilesConfigMap = "nvsnap-storage-profiles"
 // matched no storage profile. It is deliberately distinct from a
 // transient failure: the caller disables L2 rather than promoting on
 // capability the driver never proved.
-var errUnqualifiedStorage = errors.New("L2 storage profile: provisioner matched no storage profile")
+var errUnqualifiedStorage = report.Sentinel(report.NewCode("UNQUALIFIED_STORAGE"), report.Msg("L2 storage profile: provisioner matched no storage profile"))
 
 // resolveL2Promoter reads the L2 StorageClass's provisioner +
 // parameters.type, resolves a StorageProfile (built-in table overlaid by

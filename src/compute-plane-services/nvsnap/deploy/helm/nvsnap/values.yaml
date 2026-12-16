@@ -315,6 +315,11 @@ agent:
     # is no AppVersion fallback (see _helpers.tpl) — empty tag fails
     # the chart render with a clear error rather than templating a
     # known-broken image ref.
+    # The chart always passes --tool-log-dir (and --rails-jobs-dir with
+    # rails on): set this to a build from the change that adds them, or
+    # later. The default below predates them, and an agent without a flag
+    # exits at start (crash loop on every node). Releases pin the
+    # qualified tag here.
     tag: "v0.2.70-rminject1"
     pullPolicy: Always
 
@@ -403,7 +408,8 @@ agent:
 
   hostPaths:
     # nvsnap data directories. Empty = derived from agent.dataRoot
-    # (<dataRoot>/checkpoints, /cache, /staging, /overlays, /models). Set one
+    # (<dataRoot>/checkpoints, /cache, /staging, /overlays, /models,
+    # /tool-logs, /rails-jobs). Set one
     # only to keep an existing cluster's path; one under /var/lib/containerd,
     # /var/lib/containers or containerdStorage fails the render, and one on
     # the image filesystem of a node stops the agent becoming ready (see
@@ -417,6 +423,16 @@ agent:
     # overlayfs needs an upperdir on a filesystem with d_type support; the
     # kubelet volume (ext4 or xfs) qualifies.
     nvsnapOverlays: ""
+    # Tool logs: what a failed tool (CRIU, gpushare, ...) printed, kept on
+    # the node for an operator to read (docs/operate/RUNBOOK.md, "Reading a tool
+    # log"). A directory of its own: never one under checkpoints, which the
+    # node's rails serve exports and the L2 tier copies off the node.
+    toolLogs: ""
+    # Rails jobs (agent.rails.enabled): what the node's rails fetches print,
+    # kept on the node; mounted by the agent and the rails pod alone. A
+    # directory of its own: never one under or around the checkpoints, a
+    # served directory, or the tool logs. Empty = <dataRoot>/rails-jobs.
+    railsJobs: ""
     # Container runtime paths, not nvsnap data: the runtime socket, and the
     # runtime's image storage, which the agent reads and which its data must
     # never share a filesystem with (/var/lib/containers/storage on CRI-O).

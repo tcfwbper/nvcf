@@ -5,9 +5,12 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,6 +19,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -84,11 +88,12 @@ func TestWriteRestoredStacks(t *testing.T) {
 	fakeTasks(t, root, 100, "python3 -m engine")
 	fakeTasks(t, root, 101, "VLLM::Worker_TP0")
 	var buf bytes.Buffer
-	n := writeRestoredStacks(&buf, root, []int{100, 101, 999}, func(pid int) ([]byte, error) {
+	n := writeRestoredStacks(&buf, root, []int{100, 101, 999}, func(pid int, w io.Writer) error {
 		if pid == 101 {
-			return nil, errors.New("not a python process")
+			return errors.New("not a python process")
 		}
-		return []byte("Thread 7 (idle): \"MainThread\"\n    dequeue (shm_broadcast.py:889)"), nil
+		_, err := io.WriteString(w, "Thread 7 (idle): \"MainThread\"\n    dequeue (shm_broadcast.py:889)")
+		return err
 	})
 	out := buf.String()
 	if n != 2 {
@@ -120,7 +125,7 @@ func TestWriteRestoredStacksBounded(t *testing.T) {
 		pids = append(pids, 1000+i)
 	}
 	calls := 0
-	n := writeRestoredStacks(&bytes.Buffer{}, root, pids, func(int) ([]byte, error) { calls++; return nil, nil })
+	n := writeRestoredStacks(&bytes.Buffer{}, root, pids, func(int, io.Writer) error { calls++; return nil })
 	if n != restoredStacksMax || calls != restoredStacksMax {
 		t.Errorf("covered %d processes with %d py-spy runs, want %d", n, calls, restoredStacksMax)
 	}
@@ -172,5 +177,157 @@ func TestRestoredProcesses(t *testing.T) {
 	}
 	if engineRuns(root, []int{100, 101}) {
 		t.Error("the placeholder alone was taken for a running engine")
+	}
+}
+
+// A restored pod's stacks (py-spy's output, the workload's own words) go
+// to the tool log, under the pod's record, never under the served
+// checkpoint directory.
+func TestSaveRestoredStacks_InTheToolLogOnly(t *testing.T) {
+	root := t.TempDir()
+	t.Cleanup(toollog.Configure(root, "n0"))
+	ckpt := t.TempDir()
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: "p", UID: "uid-1"}}
+	proc := t.TempDir()
+	fakeTasks(t, proc, 7, "python")
+	fakeTasks(t, proc, 8, "python")
+	ref, n := saveRestoredStacks(context.Background(), pod, proc, []int{7, 8},
+		func(_ int, w io.Writer) error {
+			_, err := io.WriteString(w, "Thread 7: STACKCANARY in train()\n")
+			return err
+		})
+	if ref.IsZero() || n != 2 || ref.Record() != "uid-1" {
+		t.Fatalf("ref %v, %d processes", ref, n)
+	}
+	if b, err := os.ReadFile(toollog.Path(ref)); err != nil || !strings.Contains(string(b), "STACKCANARY") {
+		t.Errorf("the stacks are not in the tool log: %q %v", b, err)
+	}
+	if canaryUnder(t, ckpt, "STACKCANARY") {
+		t.Error("a file under the checkpoint directory holds the stacks")
+	}
+}
+
+// A dump of restoredStacksMax processes with 1 MiB of py-spy output each
+// (128 MiB) is bounded while it is collected, not only once it is
+// written: what saving it allocates stays far below the dump's size, and
+// the log keeps its head and its end within toollog.MaxBytes.
+func TestSaveRestoredStacks_BoundedWhileCollected(t *testing.T) {
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: "p", UID: "uid-2"}}
+	proc := t.TempDir()
+	pids := make([]int, 0, restoredStacksMax)
+	for i := range restoredStacksMax {
+		fakeTasks(t, proc, 2000+i, "python")
+		pids = append(pids, 2000+i)
+	}
+	dump := bytes.Repeat([]byte("x"), 1<<20)
+	copy(dump, "FIRSTDUMP")
+	last := bytes.Repeat([]byte("y"), 1<<20)
+	copy(last[len(last)-8:], "LASTDUMP")
+	spy := func(pid int, w io.Writer) error {
+		if pid == pids[len(pids)-1] {
+			_, err := w.Write(last)
+			return err
+		}
+		_, err := w.Write(dump)
+		return err
+	}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	ref, n := saveRestoredStacks(context.Background(), pod, proc, pids, spy)
+	runtime.ReadMemStats(&after)
+	if ref.IsZero() || n != restoredStacksMax {
+		t.Fatalf("ref %v, %d processes", ref, n)
+	}
+	const dumpBytes = restoredStacksMax << 20
+	if got := after.TotalAlloc - before.TotalAlloc; got > dumpBytes/4 {
+		t.Errorf("saving a %d MiB dump allocated %d MiB: not bounded while collected", dumpBytes>>20, got>>20)
+	}
+	b, err := os.ReadFile(toollog.Path(ref))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) > toollog.MaxBytes+4096 || !bytes.Contains(b, []byte("FIRSTDUMP")) || !bytes.Contains(b, []byte("LASTDUMP")) {
+		t.Errorf("the log is %d bytes (cap %d), head kept %v, end kept %v", len(b), toollog.MaxBytes,
+			bytes.Contains(b, []byte("FIRSTDUMP")), bytes.Contains(b, []byte("LASTDUMP")))
+	}
+}
+
+// One py-spy run whose output alone is past the bound (32 MiB, then
+// 64 MiB, against toollog.MaxBytes) is bounded while it is collected too:
+// the production runner (pySpyDump, the real py-spy's place taken by a
+// script) streams the child's stdout and stderr into the capture, never
+// buffering the whole output first. What saving it allocates is the
+// capture's growth to its bound and the log's write, whatever the
+// output's size, and the log keeps its head and its end.
+func TestSaveRestoredStacks_OneLargeDumpBoundedWhileCollected(t *testing.T) {
+	for _, outBytes := range []int{32 << 20, 64 << 20} {
+		t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
+		spy := filepath.Join(t.TempDir(), "py-spy")
+		script := "#!/bin/sh\nprintf FIRSTDUMP\nhead -c " + strconv.Itoa(outBytes) + " /dev/zero | tr '\\000' x\nprintf LASTDUMP\necho STDERRLINE >&2\n"
+		if err := os.WriteFile(spy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		was := pySpyPath
+		pySpyPath = spy
+		t.Cleanup(func() { pySpyPath = was })
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: "p", UID: "uid-3"}}
+		proc := t.TempDir()
+		fakeTasks(t, proc, 3000, "python")
+		ctx := context.Background()
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		ref, n := saveRestoredStacks(ctx, pod, proc, []int{3000}, func(pid int, w io.Writer) error { return pySpyDump(ctx, pid, w) })
+		runtime.ReadMemStats(&after)
+		if ref.IsZero() || n != 1 {
+			t.Fatalf("%d MiB: ref %v, %d processes", outBytes>>20, ref, n)
+		}
+		if got := after.TotalAlloc - before.TotalAlloc; got > 4*toollog.MaxBytes {
+			t.Errorf("saving one %d MiB py-spy output allocated %d MiB (bound %d MiB): not bounded while collected",
+				outBytes>>20, got>>20, 4*toollog.MaxBytes>>20)
+		}
+		b, err := os.ReadFile(toollog.Path(ref))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(b) > toollog.MaxBytes+4096 || !bytes.Contains(b, []byte("FIRSTDUMP")) || !bytes.Contains(b, []byte("LASTDUMP")) ||
+			!bytes.Contains(b, []byte("STDERRLINE")) {
+			t.Errorf("%d MiB: the log is %d bytes (cap %d), head kept %v, end kept %v, stderr kept %v", outBytes>>20, len(b), toollog.MaxBytes,
+				bytes.Contains(b, []byte("FIRSTDUMP")), bytes.Contains(b, []byte("LASTDUMP")), bytes.Contains(b, []byte("STDERRLINE")))
+		}
+	}
+}
+
+// A py-spy that leaves a child holding its stdout (the pipe outlives
+// py-spy) does not hold the dump past its deadline: once py-spy is killed,
+// the wait for its output is cut short (cmd.WaitDelay).
+func TestPySpyDump_PipeHeldByAChildDoesNotHoldTheDump(t *testing.T) {
+	spy := filepath.Join(t.TempDir(), "py-spy")
+	// The child keeps stdout and stderr open for 20 s; py-spy itself
+	// waits forever, until it is killed.
+	if err := os.WriteFile(spy, []byte("#!/bin/sh\necho started\nsleep 20 &\nexec sleep 3600\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	was := pySpyPath
+	pySpyPath = spy
+	t.Cleanup(func() { pySpyPath = was })
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	c := toollog.NewCapture(0)
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- pySpyDump(ctx, 1, c.Err()) }()
+	select {
+	case err := <-done:
+		if took := time.Since(start); took > 12*time.Second || err == nil {
+			t.Errorf("pySpyDump returned %v after %v, want an error within the deadline and WaitDelay", err, took)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("pySpyDump still waits for a pipe a child holds, 15 s after a 1 s deadline")
+	}
+	if !c.Contains([]byte("started")) {
+		t.Error("the output before the kill was not kept")
 	}
 }

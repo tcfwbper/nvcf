@@ -78,6 +78,8 @@ func railsServePod(cfg RailsConfig, node, hostRoot string, owner *metav1.OwnerRe
 		component: "rails-serve",
 		node:      node,
 		hostDir:   hostRoot,
+		// The jobs directory, mounted apart from the served root.
+		jobsHostDir: cfg.JobsHostDir,
 		// Writable: the node's own fetches land here (rails_jobs.go).
 		cpu:      largerQuantity(cfg.ServeCPU, cfg.FetchCPU),
 		memory:   largerQuantity(cfg.ServeMemory, cfg.FetchMemory),
@@ -90,7 +92,7 @@ func railsServePod(cfg RailsConfig, node, hostRoot string, owner *metav1.OwnerRe
 	})
 	c := &pod.Spec.Containers[0]
 	c.Name = "serve"
-	c.Command = []string{"/bin/sh", "-c", railsPodScript(railsMountPath + "/" + railsJobsDir), railsPeerBinary}
+	c.Command = []string{"/bin/sh", "-c", railsPodScript(railsJobsMountPath), railsPeerBinary}
 	c.Args = []string{"serve", "--root", railsMountPath, "--devices", cfg.devices(),
 		"--port", fmt.Sprint(cfg.port()), "--max-fetchers", fmt.Sprint(cfg.serveMaxFetchers()), "--ready-file", ready}
 	c.ReadinessProbe = &corev1.Probe{

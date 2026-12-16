@@ -44,6 +44,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -66,7 +67,7 @@ type PreflightFinding struct {
 	Severity  string `json:"severity"`
 	Check     string `json:"check"`
 	Detail    string `json:"detail"`
-	// PID is the process an RDMA finding is about (host numbering).
+	// PID is the process an RDMA or socket finding is about (host numbering).
 	PID int `json:"pid,omitempty"`
 	// Node, DiskBytes and DiskRoom are a disk finding's node, the bytes the
 	// member's capture writes there and the room the node has
@@ -99,7 +100,9 @@ func blocking(fs []PreflightFinding) []PreflightFinding {
 // preflightRefusalPrefix starts the reason of every refusal
 // configurationRefusal makes: how a record tells a refusal (nothing was
 // frozen) from a capture that failed (isRefusal).
-const preflightRefusalPrefix = "preflight: "
+const preflightRefusalPrefix = preflightRefusalWord + " "
+
+const preflightRefusalWord = "preflight:"
 
 // configurationRefusal is why the blocking findings fs refuse every
 // capture of the configuration, not only of this instance; "" when they
@@ -108,18 +111,21 @@ const preflightRefusalPrefix = "preflight: "
 // blocks can clear: a pod restarted after an agent upgrade (bundle, a
 // read-only ghost file), RDMA devices released, an operator opting a
 // companion in (liveness).
-func configurationRefusal(fs []PreflightFinding) string {
-	var why []string
+func configurationRefusal(fs []PreflightFinding) report.Safe {
+	var why []report.Safe
 	for _, f := range fs {
 		if f.Severity == preflightBlock && f.Check == "socket" {
-			why = append(why, f.Pod+": "+f.Detail)
+			why = append(why, report.Join(report.Msg("process"), report.Int(f.PID), report.Msg("in"), report.Name(f.Pod), report.Msg(mptcpRefusal)))
 		}
 	}
 	if len(why) == 0 {
-		return ""
+		return report.Safe{}
 	}
-	return preflightRefusalPrefix + strings.Join(why, "; ")
+	return report.Join(report.Msg(preflightRefusalWord), report.List(why...))
 }
+
+// mptcpRefusal is what a refusal says of a process holding MPTCP sockets.
+const mptcpRefusal = "holds MPTCP sockets: a checkpoint cannot save them; a Go program opens them by default since Go 1.24 (GODEBUG=multipathtcp=0 turns that off)"
 
 // podPreflight is the spec checks of member pod, whose container is
 // dumped; rank marks a GPU rank.
@@ -345,10 +351,8 @@ func (s *socketScan) findings(procBase, pod, container string) []PreflightFindin
 	sort.Ints(pids)
 	var fs []PreflightFinding
 	for _, pid := range pids {
-		comm, _ := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "comm"))
-		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "socket",
-			Detail: fmt.Sprintf("process %d (%s) holds MPTCP sockets (%s): a checkpoint cannot save them; a Go program opens them by default since Go 1.24 (GODEBUG=multipathtcp=0 turns that off)",
-				pid, strings.TrimSpace(string(comm)), strings.Join(s.mptcp[pid], ", "))})
+		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "socket", PID: pid,
+			Detail: fmt.Sprintf("process %d %s (%s)", pid, mptcpRefusal, strings.Join(s.mptcp[pid], ", "))})
 	}
 	if s.checked == 0 && s.err != nil {
 		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightWarn, Check: "socket",
@@ -746,9 +750,9 @@ func (a *Agent) fetchHostPreflight(ctx context.Context, pod *corev1.Pod, contain
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, peerBodyLimit(resp)))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return nil, peerBodyFailure(ctx, "preflight", resp.StatusCode, b)
 	}
 	var fs []PreflightFinding
 	if err := json.Unmarshal(b, &fs); err != nil {
@@ -762,7 +766,7 @@ func (a *Agent) podPreflightHandler(w http.ResponseWriter, r *http.Request) {
 	v := mux.Vars(r)
 	fs, err := hostPreflightOf(a, r.Context(), v["namespace"], v["pod"], r.URL.Query().Get("container"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		failErr(w, http.StatusNotFound, err, codeNotFound)
 		return
 	}
 	// Only a capture's own preflight asks this node to make room for it
@@ -782,29 +786,29 @@ func (a *Agent) instancePreflightHandler(w http.ResponseWriter, r *http.Request)
 	log := a.log.WithFields(logrus.Fields{"pod": v["namespace"] + "/" + v["pod"], "op": "capture-preflight"})
 	leader, err := a.kubeClient.CoreV1().Pods(v["namespace"]).Get(ctx, v["pod"], metav1.GetOptions{})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		failErr(w, http.StatusNotFound, err, codeNotFound)
 		return
 	}
 	o, size, ok := podRank(leader, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation)
 	if !ok || o != 0 {
-		http.Error(w, "the pod is not rank 0 of an instance", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("the pod is not rank 0 of an instance"))
 		return
 	}
 	pods, err := a.kubeClient.CoreV1().Pods(leader.Namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	ranks, err := instanceRanks(pods.Items, leader, size, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation, func(p *corev1.Pod) bool {
 		return p.Annotations[webhook.CRIURestoreAnnotation] == "" && rootfsonly.IsPodReady(p)
 	})
 	if err != nil {
-		http.Error(w, "the instance is not ready: "+err.Error(), http.StatusConflict)
+		writeFailure(w, http.StatusConflict, report.FailureOf(err, codeConflict))
 		return
 	}
 	companions, containers, err := a.discoverCompanions(ctx, ranks, log)
 	if err != nil {
-		http.Error(w, "a companion cannot be captured: "+err.Error(), http.StatusConflict)
+		writeFailure(w, http.StatusConflict, report.FailureOf(err, codeConflict))
 		return
 	}
 	rep := PreflightReport{Namespace: leader.Namespace, Findings: a.capturePreflight(ctx, ranks, companions, containers, log)}

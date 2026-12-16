@@ -8,9 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/sirupsen/logrus"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	k8stesting "k8s.io/client-go/testing"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +17,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/sirupsen/logrus"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	k8stesting "k8s.io/client-go/testing"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -34,6 +35,7 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -1759,7 +1761,7 @@ func TestFailedRestoreCountedOnceAcrossCommittedTimeouts(t *testing.T) {
 	})
 	c := (&Agent{kubeClient: kc, log: logrus.New()}).criuRestorer()
 
-	if c.failedRestoreBlocks(ctx, "k1", id, errors.New("restore failed"), logrus.NewEntry(logrus.New())) {
+	if c.failedRestoreBlocks(ctx, "k1", id, errors.New("restore failed"), report.Safe{}, logrus.NewEntry(logrus.New())) {
 		t.Error("one failed restore blocked a verified capture")
 	}
 	got, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
@@ -1812,7 +1814,7 @@ func TestFailedRestoreCountedOnceAcrossManyInterveningWrites(t *testing.T) {
 	})
 	c := (&Agent{kubeClient: kc, log: logrus.New()}).criuRestorer()
 
-	if c.failedRestoreBlocks(ctx, "k1", id, errors.New("restore failed"), logrus.NewEntry(logrus.New())) {
+	if c.failedRestoreBlocks(ctx, "k1", id, errors.New("restore failed"), report.Safe{}, logrus.NewEntry(logrus.New())) {
 		t.Error("a second failed restore blocked a verified capture")
 	}
 	got, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})

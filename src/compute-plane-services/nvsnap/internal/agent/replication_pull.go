@@ -36,6 +36,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/objectstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
@@ -56,11 +57,11 @@ import (
 func (a *Agent) replicateHandler(w http.ResponseWriter, r *http.Request) {
 	hash := mux.Vars(r)["hash"]
 	if hash == "" {
-		http.Error(w, "capture hash required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("capture hash required"))
 		return
 	}
 	if a.objectStoreHome == nil {
-		http.Error(w, "replication not enabled on this agent", http.StatusNotImplemented)
+		fail(w, http.StatusNotImplemented, codeUnavailable, report.Msg("replication not enabled on this agent"))
 		return
 	}
 	// NOTE: no synchronous "already committed → 409" short-circuit here.
@@ -75,10 +76,10 @@ func (a *Agent) replicateHandler(w http.ResponseWriter, r *http.Request) {
 	// accepting a pull that will never find bytes.
 	if _, err := a.probeBucketsForHash(r.Context(), hash); err != nil {
 		if errors.Is(err, checkpointstore.ErrNotFound) {
-			http.Error(w, "hash not found in any configured bucket", http.StatusNotFound)
+			fail(w, http.StatusNotFound, codeNotFound, report.Msg("hash not found in any configured bucket"))
 			return
 		}
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		failErr(w, http.StatusBadGateway, err, codeBadGateway)
 		return
 	}
 	go func() {

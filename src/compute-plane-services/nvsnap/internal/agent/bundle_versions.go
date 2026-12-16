@@ -34,6 +34,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -195,7 +196,7 @@ func (a *Agent) checkpointBundles() map[string]bool {
 func (a *Agent) bundleHandler(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 	if !validBundleID(id) {
-		http.Error(w, "invalid bundle id", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("invalid bundle id"))
 		return
 	}
 	dir := filepath.Join(a.bundleVersionsDir(), id)
@@ -203,9 +204,9 @@ func (a *Agent) bundleHandler(w http.ResponseWriter, r *http.Request) {
 		// Only a version that is not there is absent: a peer asking takes
 		// that answer as final.
 		if errors.Is(err, fs.ErrNotExist) {
-			http.Error(w, bundleAbsentText, http.StatusNotFound)
+			writeFailure(w, http.StatusNotFound, report.FailureOf(errBundleNotOnPeer, codeNotFound))
 		} else {
-			http.Error(w, "cannot read the bundle version", http.StatusInternalServerError)
+			fail(w, http.StatusInternalServerError, codeInternal, report.Msg("cannot read the bundle version"))
 		}
 		return
 	}
@@ -214,11 +215,6 @@ func (a *Agent) bundleHandler(w http.ResponseWriter, r *http.Request) {
 		a.log.WithError(err).WithField("bundle", id).Warn("serving a bundle version failed")
 	}
 }
-
-// bundleAbsentText is the body of a peer's 404 for a version it does not
-// have. A 404 without it (a route the peer does not serve) says nothing
-// about the version.
-const bundleAbsentText = "no such bundle version on this node"
 
 // writeBundleTar writes the regular files, directories and symlinks under dir
 // as a tar stream.
@@ -574,7 +570,7 @@ func (c *criuAutoRestorer) bundleFetchFailed(ctx context.Context, pod *corev1.Po
 		return
 	}
 	log.WithError(err).Warn("CRIU restore: the placeholder's bundle version could not be fetched for too long; giving the restore up")
-	c.restoreWithoutBundle(ctx, pod, id, fmt.Errorf("its fetch has failed for %s without a final answer: %w", bundleUndecidedMax, err), true, log)
+	c.restoreWithoutBundle(ctx, pod, id, report.New(codeBundleUndecided, report.Msg("its fetch has failed for"), report.Dur(bundleUndecidedMax), report.Msg("without a final answer")).Wrap(err), true, log)
 }
 
 // restoreWithoutBundle ends the restore of placeholder pod, which needs
@@ -620,7 +616,7 @@ func (c *criuAutoRestorer) restoreWithoutBundle(ctx context.Context, pod *corev1
 	ctx = context.WithoutCancel(ctx)
 	ckpt := pod.Annotations[webhook.CRIURestoreAnnotation]
 	key := pod.Annotations[webhook.CRIUGroupAnnotation]
-	cause = fmt.Errorf("%s: %s: %w", metrics.BundleUnavailableText, id, cause)
+	cause = report.New(codeBundleUnavailable, report.Msg(metrics.BundleUnavailableText+":"), report.Name(id)).Wrap(cause)
 	log = log.WithField("checkpoint", ckpt)
 	if block {
 		// Blocked first: a replacement admitted before the block would be
@@ -797,11 +793,11 @@ func groupLeaderOf(ctx context.Context, a *Agent, pod *corev1.Pod, key string) *
 
 // errBundleNotOnPeer is a peer agent's answer that it does not have the
 // bundle version asked for.
-var errBundleNotOnPeer = errors.New("the peer agent does not have the bundle version")
+var errBundleNotOnPeer = report.Sentinel(report.NewCode("BUNDLE_NOT_ON_PEER"), report.Msg("the peer agent does not have the bundle version"))
 
 // errPeerDown marks the failed fetch from a peer whose node, or agent, has
 // not been Ready for longer than peerDownBound.
-var errPeerDown = errors.New("the peer has not been ready for long")
+var errPeerDown = report.Sentinel(report.NewCode("PEER_DOWN"), report.Msg("the peer has not been ready for long"))
 
 // errBundleNotOnAnyPeer is a fetch that cannot succeed later either: every
 // agent of this node's architecture but this one either answered that it
@@ -811,7 +807,7 @@ var errPeerDown = errors.New("the peer has not been ready for long")
 // and a placeholder's own (an older one its checkpoint recorded) is never
 // staged again, so none of them will get it. With no such peer at all,
 // nothing can serve it either: the same answer.
-var errBundleNotOnAnyPeer = errors.New("no peer agent has the bundle version")
+var errBundleNotOnAnyPeer = report.Sentinel(report.NewCode("BUNDLE_NOT_ON_ANY_PEER"), report.Msg("no peer agent has the bundle version"))
 
 // fetchBundle copies bundle version id from the first peer agent that
 // has it. It fails with errBundleNotOnAnyPeer only when no peer could have
@@ -971,7 +967,7 @@ func (a *Agent) fetchBundleFrom(ctx context.Context, node, id string) error {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotFound {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		if strings.Contains(string(body), bundleAbsentText) {
+		if f, ok := parseFailure(body); ok && errors.Is(f.Err(), errBundleNotOnPeer) {
 			return fmt.Errorf("%w: %s", errBundleNotOnPeer, resp.Status)
 		}
 	}
@@ -988,7 +984,7 @@ func (a *Agent) fetchBundleFrom(ctx context.Context, node, id string) error {
 
 // errBundleInstall is a fetch whose peer served the version, which could
 // then not be installed on this node.
-var errBundleInstall = errors.New("a peer served the bundle version, but it could not be installed here")
+var errBundleInstall = report.Sentinel(report.NewCode("BUNDLE_INSTALL"), report.Msg("a peer served the bundle version, but it could not be installed here"))
 
 // installBundle extracts bundle version id from tar stream r, verifies it
 // against the recorded digest and moves it into place.

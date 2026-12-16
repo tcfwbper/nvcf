@@ -52,7 +52,6 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -61,6 +60,7 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -518,7 +518,7 @@ func awaitRequestPlane(ctx context.Context, addrs []string, ttl int64) error {
 	outcome, err := dialRequestPlanes(ctx, addrs, ttl)
 	span.SetAttributes(attribute.String("nvsnap.identity.request_plane_outcome", outcome))
 	if err != nil {
-		span.SetStatus(codes.Error, outcome)
+		spanFailed(span, report.SafeOf(err, codeInternal))
 	}
 	return err
 }
@@ -772,7 +772,7 @@ func identityUnchecked(id *capturedIdentity, results []*CheckpointResult) error 
 		return nil
 	}
 	if id.Member >= len(results) || results[id.Member] == nil || !results[id.Member].IdentityChecked {
-		return errors.New("identity capture: the agent that dumped the lease holder did not confirm its etcd identity under the freeze")
+		return errIdentityNotConfirmed
 	}
 	return nil
 }
@@ -905,7 +905,7 @@ func (a *Agent) identityPlaceholder(ctx context.Context, pod *corev1.Pod) (bool,
 // errIdentityRefused marks a restore the identity restore refused before
 // anything was restored: the pod starts cold, and the checkpoint is not
 // held against.
-var errIdentityRefused = errors.New("identity restore refused")
+var errIdentityRefused = report.Sentinel(report.NewCode("IDENTITY_REFUSED"), report.Msg("identity restore refused"))
 
 // identityRefusal is one refusal, with its decision.
 type identityRefusal struct {
@@ -1852,7 +1852,7 @@ const (
 
 // errRefusalListFull is a refusal that cannot be recorded: too many are in
 // progress on the record.
-var errRefusalListFull = errors.New("too many refusals in progress on the group record")
+var errRefusalListFull = report.Sentinel(report.NewCode("REFUSAL_LIST_FULL"), report.Msg("too many refusals in progress on the group record"))
 
 // listed returns record list v.
 func listed(v string) []string {
@@ -2390,3 +2390,8 @@ func (a *Agent) identityRecordAlone(ctx context.Context, key string) (bool, erro
 	}
 	return true, nil
 }
+
+// errIdentityNotConfirmed: the agent that dumped the lease holder did not
+// confirm its etcd identity under the freeze.
+var errIdentityNotConfirmed = report.Sentinel(report.NewCode("IDENTITY_NOT_CONFIRMED"),
+	report.Msg("identity capture: the agent that dumped the lease holder did not confirm its etcd identity under the freeze"))

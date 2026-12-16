@@ -4,6 +4,7 @@
 package agent
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
 // The mounts of a plain pod's container, as the node shows them (GB300,
@@ -156,7 +159,12 @@ func TestPIDNSArgs(t *testing.T) {
 	if strings.Contains(dump, "--libdir") {
 		t.Error("a gpushare dump must not load the CUDA plugin")
 	}
-	restore := strings.Join(pidNSRestoreArgs("/ck/x", "/ck/work", PIDNSRestoreRoot, []string{"/etc/hosts"},
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
+	work, werr := toollog.NewWork(context.Background(), "restore")
+	if werr != nil {
+		t.Fatal(werr)
+	}
+	restore := strings.Join(pidNSRestoreArgs("/ck/x", work, PIDNSRestoreRoot, []string{"/etc/hosts"},
 		[]UnixListener{{Inode: 719101449, Type: 1, Path: "/tmp/ipc-a"}, {Inode: 719101460, Type: 5, Path: "/tmp/ipc-b"}},
 		false, false, "10.0.0.1=10.0.0.2", "/criu-bundle/plugins/cuda"), " ")
 	for _, want := range []string{"--inherit-fd fd[101]:socket:[719101449]", "--inherit-fd fd[102]:socket:[719101460]"} {
@@ -166,7 +174,7 @@ func TestPIDNSArgs(t *testing.T) {
 	}
 	// The agent's CRIU: its own paths for the images and the work
 	// directory, the placeholder's root where the helper mounts it.
-	for _, want := range []string{"restore -D /ck/x -W /ck/work", "--root " + PIDNSRestoreRoot, "--inherit-fd fd[100]:extNetNs",
+	for _, want := range []string{"restore -D /ck/x -W " + work.Dir(), "--root " + PIDNSRestoreRoot, "--inherit-fd fd[100]:extNetNs",
 		"--join-ns ipc:/proc/1/ns/ipc", "--external mnt[/etc/hosts]:" + PIDNSRestoreRoot + "/etc/hosts", "--restore-detached",
 		"--inet-addr-map 10.0.0.1=10.0.0.2 --keep-network-lock", "--libdir /criu-bundle/plugins/cuda"} {
 		if !strings.Contains(restore, want) {

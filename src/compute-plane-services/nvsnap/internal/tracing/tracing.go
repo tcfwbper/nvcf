@@ -31,9 +31,12 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/propagation"
@@ -89,16 +92,7 @@ func Init(ctx context.Context, serviceName string) (shutdown func(context.Contex
 		return nil, fmt.Errorf("create OTLP exporter: %w", err)
 	}
 
-	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exporter,
-			sdktrace.WithBatchTimeout(5*time.Second),
-		),
-		sdktrace.WithResource(res),
-		// AlwaysSample for now — checkpoint/restore are infrequent
-		// enough that we want every trace. Move to ParentBased +
-		// TraceIDRatio if span volume becomes a concern.
-		sdktrace.WithSampler(sdktrace.AlwaysSample()),
-	)
+	tp := newProvider(exporter, res)
 	otel.SetTracerProvider(tp)
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{},
@@ -106,6 +100,23 @@ func Init(ctx context.Context, serviceName string) (shutdown func(context.Contex
 	))
 
 	return tp.Shutdown, nil
+}
+
+// newProvider is the tracer provider that exports to exporter, every span
+// redacted (redactingExporter).
+func newProvider(exporter sdktrace.SpanExporter, res *resource.Resource) *sdktrace.TracerProvider {
+	return sdktrace.NewTracerProvider(
+		sdktrace.WithBatcher(redactingExporter{exporter},
+			sdktrace.WithBatchTimeout(5*time.Second),
+		),
+		// Its attributes (OTEL_RESOURCE_ATTRIBUTES among them) are
+		// exported with every span: redacted too.
+		sdktrace.WithResource(resource.NewWithAttributes(res.SchemaURL(), redactAttributes(res.Attributes())...)),
+		// AlwaysSample for now — checkpoint/restore are infrequent
+		// enough that we want every trace. Move to ParentBased +
+		// TraceIDRatio if span volume becomes a concern.
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+	)
 }
 
 // Tracer returns the named NvSnap tracer. Use this everywhere a span is
@@ -145,4 +156,74 @@ func InjectTraceparent(ctx context.Context) (traceparent, tracestate string) {
 	carrier := propagation.MapCarrier{}
 	prop.Inject(ctx, carrier)
 	return carrier["traceparent"], carrier["tracestate"]
+}
+
+// redactingExporter exports spans redacted (internal/redact): their
+// names, status, attributes, events (names and attributes) and links'
+// attributes; an attribute keyed by a secret's name is replaced whole. span.RecordError and
+// SetStatus(codes.Error, err.Error()) put an error's text there, which can
+// name a signed URL or a token; redacting at export covers every span.
+type redactingExporter struct{ sdktrace.SpanExporter }
+
+func (e redactingExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
+	out := make([]sdktrace.ReadOnlySpan, len(spans))
+	for i, s := range spans {
+		out[i] = redactedSpan{s}
+	}
+	return e.SpanExporter.ExportSpans(ctx, out)
+}
+
+// redactedSpan is a span whose text is redacted as it is read.
+type redactedSpan struct{ sdktrace.ReadOnlySpan }
+
+func (s redactedSpan) Status() sdktrace.Status {
+	st := s.ReadOnlySpan.Status()
+	st.Description = redact.String(st.Description)
+	return st
+}
+
+func (s redactedSpan) Name() string { return redact.String(s.ReadOnlySpan.Name()) }
+
+func (s redactedSpan) Attributes() []attribute.KeyValue {
+	return redactAttributes(s.ReadOnlySpan.Attributes())
+}
+
+func (s redactedSpan) Events() []sdktrace.Event {
+	events := slices.Clone(s.ReadOnlySpan.Events())
+	for i := range events {
+		events[i].Name = redact.String(events[i].Name)
+		events[i].Attributes = redactAttributes(events[i].Attributes)
+	}
+	return events
+}
+
+func (s redactedSpan) Links() []sdktrace.Link {
+	links := slices.Clone(s.ReadOnlySpan.Links())
+	for i := range links {
+		links[i].Attributes = redactAttributes(links[i].Attributes)
+	}
+	return links
+}
+
+// redactAttributes is kvs with their keys, string and string-slice values
+// redacted.
+func redactAttributes(kvs []attribute.KeyValue) []attribute.KeyValue {
+	out := make([]attribute.KeyValue, len(kvs))
+	for i, kv := range kvs {
+		key := string(kv.Key)
+		kv.Key = attribute.Key(redact.String(key))
+		if redact.SecretName(key) {
+			kv.Value = attribute.StringValue(redact.Mark)
+			out[i] = kv
+			continue
+		}
+		switch kv.Value.Type() {
+		case attribute.STRING:
+			kv.Value = attribute.StringValue(redact.String(kv.Value.AsString()))
+		case attribute.STRINGSLICE:
+			kv.Value = attribute.StringSliceValue(redact.StringSlice(kv.Value.AsStringSlice()))
+		}
+		out[i] = kv
+	}
+	return out
 }

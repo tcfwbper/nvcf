@@ -33,7 +33,7 @@ func fakeMX(t *testing.T, fail map[string]bool) *[]string {
 		if fail[verb] {
 			// As gpushareTool fails: a toolError carrying the output.
 			out := "pid=7 mx pause: err 2 RDMA device file(s) still open or mapped\n"
-			return out, &toolError{args: append([]string{verb}, intsToStrings(pids)...), err: errors.New("exit status 1"), out: out}
+			return out, toolErrorOf(t.Context(), append([]string{verb}, intsToStrings(pids)...), errors.New("exit status 1"), out)
 		}
 		return "ok", nil
 	}
@@ -149,7 +149,8 @@ func TestPauseModelExpress_OnlyWhenUsedAndSupported(t *testing.T) {
 }
 
 // A refused pause puts back what it paused (some processes may have
-// released before one refused) and says why, as errMXPauseRefused.
+// released before one refused) and says why, as errMXPauseRefused with
+// the tool's code.
 func TestPauseModelExpress_RefusedResumesWhatItPaused(t *testing.T) {
 	calls := fakeMX(t, map[string]bool{"mx-pause": true})
 	paused, err := pauseModelExpress(context.Background(), true, mxToolText, 42, []int{7, 8}, testLog())
@@ -159,8 +160,8 @@ func TestPauseModelExpress_RefusedResumesWhatItPaused(t *testing.T) {
 	if !errors.Is(err, errMXPauseRefused) {
 		t.Fatalf("err = %v, want errMXPauseRefused", err)
 	}
-	if !strings.Contains(err.Error(), "RDMA device file(s) still open") {
-		t.Errorf("err %q lacks the tool's reason", err)
+	if !errorHasToolCode(err, sig("GPUSHARE_RDMA_STILL_OPEN")) || strings.Contains(err.Error(), "RDMA device file") {
+		t.Errorf("err %q: want the tool's reason as its code, not its text", err)
 	}
 	if want := []string{"mx-pause@42 [7 8]", "mx-resume@42 [7 8]"}; !slices.Equal(*calls, want) {
 		t.Errorf("calls = %v, want %v", *calls, want)
@@ -232,35 +233,6 @@ func TestReleasedByMXPause(t *testing.T) {
 	}
 	if len(blocking(out)) != 2 {
 		t.Errorf("blocking = %v, want the other process's RDMA and the socket", blocking(out))
-	}
-}
-
-// mx-pause addresses the session's GPU processes under the library; of
-// those, the ones using ModelExpress are pausable. A helper outside the
-// library, a process without GPU state, or one without ModelExpress is not.
-func TestMXPausable(t *testing.T) {
-	base := t.TempDir()
-	mxEnv := []string{"MODEL_EXPRESS_URL=http://mx:8001"}
-	fakeGPUProc(t, base, 5000, 1, 5000, []string{testShim}, nil)                 // API server: no GPU state
-	fakeGPUProc(t, base, 5100, 2, 5000, []string{testShim, "/dev/nvidia0"}, nil) // worker, ModelExpress
-	fakeGPUProc(t, base, 5200, 3, 5000, []string{"/dev/nvidia1"}, nil)           // GPU helper outside the library
-	fakeGPUProc(t, base, 5300, 4, 5000, []string{testShim, "/dev/nvidia2"}, nil) // worker without ModelExpress
-	fakeGPUProc(t, base, 7100, 2, 7000, []string{testShim, "/dev/nvidia3"}, nil) // another session
-	for _, pid := range []int{5000, 5100, 5200, 7100} {
-		fakeMXProc(t, base, pid, mxEnv, []string{"python3"})
-	}
-	got := mxPausable(base, 5000)
-	if len(got) != 1 || !got[5100] {
-		t.Fatalf("mxPausable = %v, want only 5100", got)
-	}
-}
-
-func TestLastBytes(t *testing.T) {
-	if got := lastBytes("abc", 5); got != "abc" {
-		t.Errorf("lastBytes short = %q", got)
-	}
-	if got := lastBytes("Traceback… ValueError: boom", 16); got != "… ValueError: boom" {
-		t.Errorf("lastBytes = %q, want the end kept", got)
 	}
 }
 

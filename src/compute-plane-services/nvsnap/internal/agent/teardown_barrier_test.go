@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -300,6 +301,12 @@ func TestConsiderTeardownHoldsARankFirstSeenTerminating(t *testing.T) {
 	cachedirPodsRoot = root
 	t.Cleanup(func() { cachedirPodsRoot = old })
 
+	// Both terminating ranks start a driver. Join them after cancellation
+	// before cleanup replaces the work root and the next test sets its poll.
+	synctest.Test(t, checkTeardownFirstSeenTerminating)
+}
+
+func checkTeardownFirstSeenTerminating(t *testing.T) {
 	self := terminating(restoredRank(0, 2), time.Now().Add(time.Minute))
 	kc := fake.NewSimpleClientset(self)
 	c := &criuAutoRestorer{a: &Agent{kubeClient: kc, log: logrus.New()}}

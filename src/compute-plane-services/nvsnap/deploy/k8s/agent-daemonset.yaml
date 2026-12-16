@@ -118,6 +118,13 @@ spec:
             # prefixes SrcPath with /host). MUST match the DaemonSet's
             # `checkpoints` hostPath mount path below.
             - --checkpoint-host-dir=/var/lib/containerd/nvsnap-checkpoints
+            # Tool logs (what a failed tool printed): on the node only, in
+            # a directory of their own outside the served checkpoints.
+            - --tool-log-dir=/var/lib/nvsnap/tool-logs
+            # Rails jobs (used with --rails-image): what rails fetches
+            # print, on the node only, apart from the served checkpoints.
+            - --rails-jobs-dir=/var/lib/nvsnap/rails-jobs
+            - --rails-jobs-host-dir=/var/lib/nvsnap/rails-jobs
             # Rootfs-only multi-GPU capture loop. Local backend post-5d:
             # captures land at --rootfs-cache-dir on this node; cross-node
             # fanout goes through nvsnap-server's peer catalog +
@@ -170,6 +177,10 @@ spec:
             # Checkpoint storage on host
             - name: checkpoints
               mountPath: /var/lib/nvsnap/checkpoints
+            - name: tool-logs
+              mountPath: /var/lib/nvsnap/tool-logs
+            - name: rails-jobs
+              mountPath: /var/lib/nvsnap/rails-jobs
             # Containerd socket for container discovery
             - name: containerd-sock
               mountPath: /run/containerd/containerd.sock
@@ -252,6 +263,14 @@ spec:
         - name: checkpoints
           hostPath:
             path: /var/lib/containerd/nvsnap-checkpoints
+            type: DirectoryOrCreate
+        - name: tool-logs
+          hostPath:
+            path: /var/lib/containerd/nvsnap-tool-logs
+            type: DirectoryOrCreate
+        - name: rails-jobs
+          hostPath:
+            path: /var/lib/nvsnap/rails-jobs
             type: DirectoryOrCreate
         - name: containerd-sock
           hostPath:

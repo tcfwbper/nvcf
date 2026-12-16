@@ -79,7 +79,7 @@ func TestReportMissedOnce(t *testing.T) {
 		t.Fatalf("counted %v times, want once", got)
 	}
 	e := event(rec)
-	if !strings.Contains(e, "Warning "+eventNotAdmitted) || !strings.Contains(e, "without the nvsnap webhook") {
+	if !strings.Contains(e, "Warning "+eventNotAdmitted.String()) || !strings.Contains(e, "without the nvsnap webhook") {
 		t.Fatalf("event %q", e)
 	}
 	if e := event(rec); e != "" {

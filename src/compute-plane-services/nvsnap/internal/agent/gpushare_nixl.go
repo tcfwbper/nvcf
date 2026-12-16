@@ -39,6 +39,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -55,11 +57,11 @@ const (
 // errNIXLPauseRefused is a nixl-pause that failed: the engine did not go
 // idle in time, its connector is not handled, or a process still holds
 // RDMA after the pause. The tool has resumed every pid.
-var errNIXLPauseRefused = errors.New("the NIXL KV connector could not release the engine's RDMA state")
+var errNIXLPauseRefused = report.Sentinel(report.NewCode("NIXL_PAUSE_REFUSED"), report.Msg("the NIXL KV connector could not release the engine's RDMA state"))
 
 // errNIXLPauseUnsupported is a pod opted in to nixl-pause that it does not
 // handle yet: nothing was paused.
-var errNIXLPauseUnsupported = errors.New("nixl-pause: not supported for this workload")
+var errNIXLPauseUnsupported = report.Sentinel(report.NewCode("NIXL_PAUSE_UNSUPPORTED"), report.Msg("nixl-pause: not supported for this workload"))
 
 // gpushareNIXLSupported reports whether the GPU tool (its binary's text,
 // gpuToolText) has nixl-pause and nixl-resume. "" is false.
@@ -203,7 +205,7 @@ func pauseNIXL(ctx context.Context, optedIn bool, toolText string, hostPID int, 
 		l.Info("gpushare: the pod opted in to nixl-pause, but no process has a NIXL KV connector")
 		return nil, nil
 	}
-	l.WithField("paused", paused).Info("gpushare: the NIXL KV connector released its RDMA state for the capture: " + lastLines(out, 1))
+	l.WithField("paused", paused).Info("gpushare: the NIXL KV connector released its RDMA state for the capture")
 	return paused, nil
 }
 
@@ -227,13 +229,13 @@ func resumeNIXL(ctx context.Context, hostPID int, host string, pids, paused []in
 	out, err := gpushareNIXL(context.WithoutCancel(ctx), hostPID, "nixl-resume", host, pids)
 	l := log.WithFields(logrus.Fields{"pids": pids, "host": host, "duration": time.Since(t0).Round(time.Millisecond).String()})
 	if err == nil && !nixlAllOK(out, pids) {
-		err = fmt.Errorf("not every process answered ok: %s", lastLines(out, 4))
+		err = report.New(codeNIXLNotOK, report.Msg("not every process answered ok")).WithRefs(toollog.WriteBytes(ctx, "nixl-resume", []byte(out)))
 	}
 	if err != nil {
 		l.WithError(err).Warn("gpushare: the NIXL KV connector did not resume; the engine takes no requests")
 		return fmt.Errorf("nixl-resume: %w", err)
 	}
-	l.Info("gpushare: the NIXL KV connector resumed: " + lastLines(out, 1))
+	l.Info("gpushare: the NIXL KV connector resumed")
 	return nil
 }
 
@@ -293,7 +295,7 @@ func (a *Agent) restoredNIXLHostFor(ctx context.Context, gs *GPUShareInfo, captu
 // because its node cannot bring the paused NIXL KV connector back: its GPU
 // tool has no nixl-resume, or the restored pod's address is unknown. It
 // says nothing about the checkpoint (errCheckpointUnavailable).
-var errNIXLResumeUnavailable = errors.New("this node cannot resume the NIXL KV connector")
+var errNIXLResumeUnavailable = report.Sentinel(report.NewCode("NIXL_RESUME_UNAVAILABLE"), report.Msg("this node cannot resume the NIXL KV connector"))
 
 // nixlResumeFor is the NIXL step of a restore's tail (restoreTail): it
 // runs nixlRestorePrecheck now, before CRIU, and returns the resume to
@@ -322,12 +324,14 @@ func (a *Agent) nixlRestorePrecheck(ctx context.Context, gs *GPUShareInfo, toolT
 		return "", nil
 	}
 	if !gpushareNIXLSupported(toolText) {
+		// The refusal's code first: it is the one a reply carries (CodeOf).
 		return "", fmt.Errorf("%w: %w: the capture paused the connector, but this node's GPU tool has no nixl-resume",
-			errCheckpointUnavailable, errNIXLResumeUnavailable)
+			errNIXLResumeUnavailable, errCheckpointUnavailable)
 	}
 	host, err := a.restoredNIXLHostFor(ctx, gs, capturedIP, group)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w: %w", errCheckpointUnavailable, errNIXLResumeUnavailable, err)
+		// The refusal's code first: it is the one a reply carries (CodeOf).
+		return "", fmt.Errorf("%w: %w: %w", errNIXLResumeUnavailable, errCheckpointUnavailable, err)
 	}
 	return host, nil
 }

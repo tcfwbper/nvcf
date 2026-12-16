@@ -5,6 +5,7 @@ package fnstatus
 
 import (
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -190,5 +191,51 @@ func TestReasonSummary_SaysWhatFailed(t *testing.T) {
 	}
 	if got := reasonSummary("group checkpoint s1: 1 of 1 members failed: ns/p: " + strings.Repeat("é", 400)); len(got) > reasonMax || !utf8.ValidString(got) {
 		t.Errorf("summary is %d bytes (valid UTF-8 %v), want at most %d and valid", len(got), utf8.ValidString(got), reasonMax)
+	}
+}
+
+// A failed configuration's reason says where its record keeps the
+// failure's evidence (the failed containers' log scans), within
+// reasonMax however long the reason.
+func TestConfiguration_ReasonPointsAtTheEvidence(t *testing.T) {
+	d := map[string]string{"state": StateRestoreFailed, "reason": strings.Repeat("criu restore: exit status 1 ", 40),
+		"restoreEvidence": "{}", "gpushareEvidence": "{}"}
+	r := configuration("k1", d, nil).Reason
+	want := "(evidence: nvsnap-criu-group-k1 gpushareEvidence, restoreEvidence)"
+	if !strings.HasSuffix(r, want) || len(r) > reasonMax || !strings.HasPrefix(r, "criu restore") {
+		t.Errorf("reason %q (%d bytes), want it to end %q within %d", r, len(r), want, reasonMax)
+	}
+	delete(d, "restoreEvidence")
+	delete(d, "gpushareEvidence")
+	if r := configuration("k1", d, nil).Reason; strings.Contains(r, "evidence") {
+		t.Errorf("reason %q points at evidence the record does not have", r)
+	}
+	if r := configuration("k1", map[string]string{"state": StateComplete, "captureEvidence": "{}"}, nil).Reason; r != "" {
+		t.Errorf("a configuration that has not failed has reason %q", r)
+	}
+}
+
+// A configuration whose restores stalled MaxStalls times says why, the
+// last stall, and where its record keeps the evidence; one that stalled
+// fewer times is complete and says nothing.
+func TestConfiguration_StalledReasonIsTheLastStall(t *testing.T) {
+	d := map[string]string{"state": StateComplete, "size": "1", "checkpoint.0": "c",
+		"stalls": strconv.Itoa(MaxStalls), "lastStall": "restore did not reach Ready in 10m0s",
+		"restoreEvidence": "{}"}
+	cfg := configuration("k1", d, nil)
+	want := "restore did not reach Ready in 10m0s (evidence: nvsnap-criu-group-k1 restoreEvidence)"
+	if cfg.State != StateStalled || cfg.Reason != want {
+		t.Errorf("state %q reason %q, want %q and %q", cfg.State, cfg.Reason, StateStalled, want)
+	}
+	// An earlier restore failure on the record does not hide the stall.
+	d["lastRestoreFailure"], d["reason"] = "criu restore: exit status 1", "criu restore: exit status 1"
+	if cfg := configuration("k1", d, nil); cfg.Reason != want {
+		t.Errorf("with an earlier restore failure: reason %q, want %q", cfg.Reason, want)
+	}
+	delete(d, "lastRestoreFailure")
+	delete(d, "reason")
+	d["stalls"] = strconv.Itoa(MaxStalls - 1)
+	if cfg := configuration("k1", d, nil); cfg.State != StateComplete || cfg.Reason != "" {
+		t.Errorf("below the stall bound: state %q reason %q, want %q and none", cfg.State, cfg.Reason, StateComplete)
 	}
 }
