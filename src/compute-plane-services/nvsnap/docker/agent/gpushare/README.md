@@ -28,13 +28,14 @@ node bundle:
   whose `LD_PRELOAD` comes from a ConfigMap or Secret reference gets no
   library, and so cannot be checkpointed
   ([`internal/webhook/gpushare.go`](../../../internal/webhook/gpushare.go)).
-- `webhook.gpushareIBV` (default `false`) points NCCL at `libnvsnap_ibv.so`;
-  a pod's `nvsnap.io/gpushare-ibv` annotation (`"true"` or `"false"`)
-  overrides it. The webhook never replaces a `NCCL_IBVERBS_LIB` the container
-  sets in `env`, and skips a container whose `envFrom` may set it unless the
-  annotation is `"true"`. The preload library hands an NCCL older than
-  2.30.7, which ignores the variable, the same library when NCCL dlopens
-  `libibverbs.so[.1]`.
+- The webhook always points NCCL at `libnvsnap_ibv.so` (no chart switch);
+  a pod annotated `nvsnap.io/gpushare-ibv: "false"` opts out. Unannotated, it sets the path in `NVSNAP_IBV_LIB`; the
+  preload library never sets `NCCL_IBVERBS_LIB`, so the verbs NCCL loads (its env, its `NCCL_CONF_FILE`, its own
+  search path) stay NCCL's choice, and NCCL's dlopen of `libibverbs.so` or `libibverbs.so.1` gets `libnvsnap_ibv.so`
+  wrapping the copy NCCL's search path finds. A provider NCCL loads by any other name is left alone (capture refused). The annotation `"true"` sets `NCCL_IBVERBS_LIB` itself. The webhook never replaces a
+  `NCCL_IBVERBS_LIB` the container
+  sets in `env` or that `webhook.debugEnv` sets for the pod, skips a container whose `envFrom` may set it unless the
+  annotation is `"true"`, and skips a container that mounts anything but the node bundle at `/nvsnap`.
 
 ## Key files
 

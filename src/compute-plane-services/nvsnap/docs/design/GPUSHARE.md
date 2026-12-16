@@ -35,6 +35,7 @@ tests for amd64 and arm64 with warnings as errors.
 - [Use through nvsnap](#use-through-nvsnap)
   - [Workloads that span nodes](#workloads-that-span-nodes)
   - [NCCL over InfiniBand or RoCE](#nccl-over-infiniband-or-roce)
+  - [UCX](#ucx)
 - [Requirements and limits](#requirements-and-limits)
 - [Validation](#validation)
 <!-- /toc -->
@@ -482,24 +483,27 @@ An in-place resume opens the GPU launch gates only once every node has
 resumed. Each node binds its share of the memory multicast across nodes
 (NCCL NVLS) again at its resume. A node that launched before another had
 bound its share would have its NVLink accesses refused (Xid 137 on the node
-that launched) and its kernels would spin. Before the suspend, each member's
-agent tells the driver that its tool will hold (`holdsOpen` in the member's
-fabric state, `syncOpenFor` in `internal/agent/checkpoint_v2.go`) when the
-tool has `--sync-open` and the driver asked for it (`gpushareSyncOpen` in
-the member's checkpoint request, set by a driver that runs this open
-phase). The suspend then runs as before, and so does `stop`:
+that launched) and its kernels would spin. The driver requests
+`gpushareSyncOpen` from every GPU member, including on a move that may
+roll back (`groupCheckpoint` in `internal/agent/gpushare_fabric.go`).
+It counts every GPU member from the start. A member with a tool that
+supports `--sync-open` reports `holdsOpen` before the suspend (`syncOpenFor`
+in `internal/agent/checkpoint_v2.go`). A poll can miss that report while
+another member is already rolling back.
+
+The suspend then runs as before, and so does `stop`:
 the holder leaves the processes stopped for CRIU and exits. After the dump,
 the agent runs `resume --fabric-map DIR --sync-open <ms>`. The tool loads,
 exchanges handles, remaps, and sends `resume hold lease` (the launches
 held, with a lease on the tool). It then thaws the
 processes, writes `DIR/resumed` (`<token>`: its pid and round), and waits
 for `DIR/o`. The driver answers every member `<token> open` once all
-members that hold have reported resumed. The tool then sends `open` to
+GPU members have reported resumed. The tool then sends `open` to
 every process (`open_synced` in `nvsnap-gpu-suspend.c`, `fabricOpener` in
 `internal/agent/gpushare_fabric.go`). The handle exchange makes every node
 load before any remaps, so the markers normally come close together.
 
-- The driver answers `<token> abort` when a member that holds ends without
+- The driver answers `<token> abort` when a GPU member ends without
   reporting resumed, or when one has not reported 2 minutes after the first
   (`fabricOpenDeadline`). A member that reports later gets `abort` too. The
   tool also gives up on its own after `--sync-open` (3 minutes, a minute
@@ -545,16 +549,28 @@ load before any remaps, so the markers normally come close together.
   source counts as left suspended, and the instance's pods are deleted. So
   are they when `open` fails for a process after the verdict (the tool
   says "not every pid's GPU launches were let through").
-- A member whose tool has no `--sync-open` (an older node bundle) is not
-  waited for. It opens at its own resume, as before, and the agent logs
-  that. So does a member whose driver did not ask for the hold (an older
-  agent drives the session during a rolling upgrade, and would never
-  answer it).
-- A suspend that fails after `release` and rolls back does not wait: its
-  rollback opens at once, as before. It runs while the other nodes may
-  still be suspending or dumping, so a wait could only end at the deadline,
-  and its output reports the failed suspend already.
-- Without `--sync-open` (one node, a dump for a move, a group restore,
+- A member whose tool has no `--sync-open` opens at its own resume, as
+  does a member whose driver did not ask for the hold. If no member
+  reports resumed, the driver sends no verdict. If only some report,
+  those members get `abort` when a silent member ends or the deadline
+  passes. A missing `holdsOpen` cannot distinguish an older tool from
+  a suspended peer.
+- A suspend that fails after `release` rolls back the same way, including
+  a failed move. A successful move leaves the source stopped and requires
+  no open verdict. Older tools that accept the option only on resume keep
+  that behavior until the node bundle is upgraded. With a current tool the agent
+  gives the suspend the same `--sync-open` as the resume, and the rollback
+  (`undo`) loads, exchanges handles, remaps, resumes with `resume hold
+  lease`, writes `DIR/resumed` and opens on the verdict. The other nodes
+  may be rolling back too (each found RDMA left at `void`, say), and the
+  driver hands the merged list to one node at a time: a rollback that
+  opened at once would launch while another node still waited for its
+  list, before it had bound its memory again (`test_sync_open.py`,
+  `test_rollback_across_nodes_opens_only_once_every_node_rebound`). The
+  handle exchange already waits for every node's list, so the wait after
+  it is short. On `abort`, or with no verdict, the rollback opens anyway,
+  as above.
+- Without `--sync-open` (one node, a group restore,
   which holds with `--hold-gate` and `open` instead), the resume is as
   before.
 
@@ -579,7 +595,12 @@ Limits of the group checkpoint:
   `lease_expired` in `gpushare.c`); if the state lock is busy then, it
   retries about every 3 s until it is free (`lease_recover`). A `release`
   that refused before changing anything (busy state lock, not quiesced)
-  keeps the lease too. A `resume` or
+  keeps the lease too. A `quiesce` that refuses leaves launches as it
+  found them: held when `hold` held them. `hold` holds launches only: UCX
+  work a quiesce held runs again at each `hold` (NIXL's transfers go on
+  through the tool's later rounds) and after a refused `quiesce`, unless
+  `release` took UCX down or a rebuild holds it until its `remap`. A
+  `resume` or
   `open` that fails keeps the lease, so the tool's exit still reopens the
   gates. After `release`, the gates stay closed until `resume`. The lease
   needs `pidfd_open` (Linux 5.3): where that fails, the process logs "no
@@ -644,18 +665,37 @@ Limits of the move:
 NCCL opens the node's RDMA devices when it starts, even when every rank is on
 one node, and keeps them, with its queue pairs and memory registrations, until
 the process exits. CRIU cannot dump them, so the capture preflight refuses
-such a pod. Annotated `nvsnap.io/gpushare-ibv: "true"`, or on a cluster whose
-chart sets `webhook.gpushareIBV: true` (every pod under the library unless
-annotated `"false"`), the pod's GPU containers get `NCCL_IBVERBS_LIB` pointed
-at `libnvsnap_ibv.so` from the node bundle. A value the pod sets itself in
+such a pod. So every pod under the library, unless annotated
+`nvsnap.io/gpushare-ibv: "false"`, has NCCL in its GPU containers pointed at
+`libnvsnap_ibv.so` from the node bundle; there is no cluster switch.
+Unannotated, the webhook sets the path in `NVSNAP_IBV_LIB`, not in
+`NCCL_IBVERBS_LIB`, and the preload library never sets `NCCL_IBVERBS_LIB`:
+which verbs NCCL loads stays NCCL's choice. NCCL 2.30.7 reads that variable
+from its env, and from `NCCL_CONF_FILE` only when the env has none, so a
+value the shim set would replace a provider the config file names (eleventh
+review pass: a vendor provider was lost, and a copy only NCCL's `RUNPATH`
+finds was replaced by none). A value the image sets wins too: NCCL keeps
+that library, and the capture preflight refuses a process whose NCCL then
+holds RDMA devices, naming the library. nvsnap does not chain
+`libnvsnap_ibv.so` over the image's library: an NCCL older than 2.30.7 never
+loads it, so chaining would put a library under NCCL that NCCL did not use,
+and `libnvsnap_ibv.so` is tested only over the verbs NCCL would load. The
+annotation `"true"` is the workload owner's choice: it sets `NCCL_IBVERBS_LIB`
+in the pod's env, over the image's value. A value the pod sets itself in
 `env` wins. So does one an `envFrom` source might set, except over the
-annotation `"true"`. A container that mounts anything but the selected node
+annotation `"true"`. So does a value an operator configures for the pod in the
+chart's `webhook.debugEnv`. A container that mounts anything but the selected node
 bundle at `/nvsnap` gets no path: a library that is not there would turn
 NCCL's RDMA off (`gpusharePatches`).
-NCCL reads `NCCL_IBVERBS_LIB` from 2.30.7. An older NCCL dlopens
+Without `NCCL_IBVERBS_LIB` (and before 2.30.7 always), NCCL dlopens
 `libibverbs.so`, then `libibverbs.so.1`, by name; the preload library sends
-that dlopen to the library the variable names, when it is a path to
-`libnvsnap_ibv.so`, as the webhook sets it (`gpushare.c`, `ibv_redirect`). A bare
+that dlopen to the library `NVSNAP_IBV_LIB` names (or `NCCL_IBVERBS_LIB`,
+the annotation `"true"`), when it is a path to `libnvsnap_ibv.so`
+(`gpushare.c`, `ibv_redirect`), wrapping the copy NCCL's own search path
+finds by the name NCCL asked for (never `libibverbs.so.1` in place of
+`libibverbs.so`: an earlier directory may hold only one of them, and the
+other would hand NCCL, and every later caller of that name, another
+provider than without the library). A library NCCL loads by any other name or path is left alone. A bare
 name is left alone: it would be searched from the preload library's `RUNPATH`, not
 NCCL's.
 
@@ -695,10 +735,10 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
   write would otherwise go out on a queue pair `release` destroys. Held, it
   goes out on the new queue pair after the restore. Whatever lets the
   process run again without a release (the gates opening, a `hold` to catch
-  up again) lets the calls run too.
+  up again) lets the calls run too, UCX's included.
 - `quiesce` also refuses RDMA device files, verbs event files or device
-  mappings left in the process other than NCCL's, before anything stops: the
-  dump could not save them.
+  mappings left in the process other than NCCL's and UCX's (which `release`
+  closes; see "UCX"), before anything stops: the dump could not save them.
 - `release` empties every completion queue, then destroys every queue pair,
   completion queue, registration, protection domain and device, so the
   process holds no RDMA device file.
@@ -710,15 +750,26 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
   exchange (`nvsnap_ibv_map`), with each process's count of its keys per
   port and, on each queue pair row, the process's token. It adds them only
   for the queue pairs NCCL had connected, whose GID entries the restore
-  picked again. Across nodes, the agent's fabric session merges them.
+  picked again. A peer reads one port row per old GID. Two entries can
+  share an old GID (RoCE v1 and v2 can) and still be found at different
+  addresses here. In that case `fabmap` refuses (`err the verbs exchange
+  has no single address for a GID NCCL used`) and the pod starts cold.
+  Entries that agree share one row. Across nodes, the agent's fabric
+  session merges them.
   Without `--fabric-map`, the tool merges the lists of the pods' own
   processes. `remap` (`nvsnap_ibv_connect`) then brings each queue pair to
   RTR and RTS with its peer's new numbers, and `resume` lets NCCL's verbs
   calls run again (`nvsnap_ibv_open`). The peer numbers come from this
   restore's exchange only, never an earlier one's.
   - A `remap` with no queue pair to reconnect (none re-created since NCCL's
-    calls last ran) is a no-op: `nvsnap_ibv_connect` returns success
-    without reading the exchange, and the rules below do not apply.
+    calls last ran) reconnects nothing. It still reads the numbers to
+    avoid (below). `nvsnap_ibv_connect` also takes the exchange as the
+    peer table when three conditions hold: NCCL's calls are held at the
+    gate, no verbs call is still in flight (the wait for in-flight calls
+    has drained), and no live queue pair translates through the current
+    peer table. It then succeeds only if that exchange opens and passes
+    the checks below; otherwise it refuses. If any condition fails, it
+    leaves the peer table alone and returns success.
   - A `remap` that reconnects queue pairs checks the exchange for every
     queue pair of this restore before it changes any (`nvsnap_ibv_connect`,
     `peer_attr`). That includes queue pairs an earlier try already brought
@@ -746,8 +797,67 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
   - A queue pair NCCL had not connected at the capture is NCCL's to
     connect after the restore. Once NCCL has connected it, nothing waits
     for it. If its peer was already connected to it (a capture
-    mid-connect), it sends no row and the `remap` refuses: NCCL would
-    connect it with the peer's old numbers.
+    mid-connect), it sends no row a reconnect reads, and the `remap`
+    refuses. It sends `ibvi` rows instead (its old and new number, under
+    every GID entry of its port that NCCL read and the library finds
+    again), which only `ibv_modify_qp` reads: when both ends were at INIT
+    at the capture, the connection NCCL makes after the restore reaches
+    the re-created queue pair. Those entries also get their port, count
+    and key rows, so this works when no connected queue pair uses the
+    entry (a process with only INIT queue pairs at the capture).
+  - **Connections NCCL makes after a restore** (a lazy connect, a new
+    communicator) are made with the numbers NCCL has: its peer's GID, LID
+    and queue pair number from before the restore, or the real ones of a
+    queue pair made since, and its own GID index from before.
+    `ibv_modify_qp` sends the provider the current ones, from the last
+    exchange's peer table, and records NCCL's for the next restore. The
+    peer's rkeys are translated on that connection as on a reconnected
+    one. The local GID index is translated once, from NCCL's index, so
+    two entries whose indexes swapped (3 to 4, 4 to 3) each get the
+    entry of their own RoCE type. The restore looks up only the entries
+    a queue pair uses; an entry NCCL read but no queue pair used is
+    looked up when a connection names it, and with no entry of its
+    address family and type left, `ibv_modify_qp` fails (`EINVAL`). When the peer is not in the table (one
+    not restored with this process), its destination GID, LID and queue
+    pair number go to the provider unchanged; the local GID index is
+    still translated. A peer addressed by LID alone (no GRH) is looked up
+    among the port's rows with that LID, under the GID whose rows hold
+    its queue pair.
+  - A `remap` with no queue pair to reconnect, while NCCL's calls are
+    held and no queue pair reads the peer table, still takes the peer
+    table from its exchange. Before it does, every port in it must pass
+    the key checks a reconnect applies (a count row, one from every
+    process that sent queue pair rows, as many key rows as the counts);
+    otherwise the `remap` refuses. One whose exchange cannot be opened
+    refuses too, and keeps the last peer table. A `remap` that takes a peer
+    table refuses an exchange with rows for a GID that has no port row.
+  - **New numbers never collide with translated ones.** A queue pair or
+    registration made after a restore keeps its real queue pair number or
+    rkey as the one NCCL and its peers see. Peers translate the numbers
+    the exchange gave for this process's ports, so a new object must not
+    get one of them: a peer would map it to another process's queue pair
+    or buffer.
+    - At every `remap`, the library records the old queue pair numbers
+      and rkeys of the exchange's rows, per old GID, with every new GID
+      a port row of a recorded exchange gave it (a later exchange that
+      maps the old GID elsewhere adds a GID; it does not replace one),
+      from every process. A new object avoids the numbers recorded under
+      a GID of its own device: one NCCL read, or one the provider lists
+      when the object is made, on every port the device reports and not
+      only the ones NCCL queried, so a process that reads its GID only
+      after the `remap` (an in-place restore), or never reads a port,
+      avoids them too. The device's GID table is read outside the
+      library's lock. When it cannot be read whole, every recorded number
+      counts as the device's. They replace the recorded ones only when
+      the `remap` publishes a new peer table; otherwise they are added
+      to them. An exchange that cannot be read whole, or has a row that
+      does not parse, changes nothing (a rollback `remap` keeps them).
+    - `ibv_create_qp` and the registration calls create again while the
+      provider gives a recorded number, or the visible number of a live
+      object of this process. They hold the taken objects so the provider
+      cannot hand the numbers back, then release them.
+    - After 64 tries the call fails with `EAGAIN`, and NCCL fails where it
+      creates the object rather than run on a number a peer would mistake.
   - A `remap` that reconnects queue pairs needs every process of the
     restore to run a library that sends key counts and tokens. With an
     older one among them, it fails.
@@ -798,8 +908,91 @@ workload: the pod alone, or every pod of the instance in a group capture.
 An older libnvsnap_ibv, without `nvsnap_ibv_doomed`, reopens NCCL's calls
 on any refusal, as before.
 
-Devices are matched by name (`mlx5_3`), so the restore node needs the
-same NIC names. A queue pair's source GID is matched by address family and
+Devices are matched by name (`mlx5_3`) when every device NCCL used is
+there. Otherwise, as in a replacement pod given another subset of the
+node's NICs (`rdma_vf_rail2` and `rail3` in place of `rail0` and `rail1`),
+each one opens on the device at the same position among the process's
+devices, in PCI address order, that it had at `release`; `load` replies,
+for example, `rdma_vf_rail0 on rdma_vf_rail2` (substitutions that do not
+fit the reply are counted: `..., and 3 more`). Restore attempts are
+atomic: an attempt that fails or refuses closes every device it opened and
+destroys every protection domain, registration, completion queue and queue
+pair it created before it replies (`undo_attempt`). A retry starts from
+what the `release` left and makes its own mapping, by name or by position,
+and runs every check below again. If the undo cannot destroy, deregister,
+free or close one of them, the library no longer tracks that object: on a
+device the attempt did not open, nothing frees it, and a retry would create
+it again beside it. Such a failure is logged and poisons the process:
+every later `load` refuses ("an earlier restore attempt could not destroy
+or close all it created"), and the pod starts from the cache directory.
+This lasts for the life of the process, since no `release` can follow a
+`load` that did not succeed. A device the `release` could not close stays
+open; an attempt that creates objects on it again checks its ports and
+picks its GIDs again, as on a device it opened. The rollback `load` of a
+release refused before it closed anything creates nothing, and checks no
+device it did not reopen.
+A device opens by position only when every check below
+holds; otherwise the restore fails and the pod starts cold (`reopen_name`
+and `nvsnap_ibv_restore` in `nvsnap_ibv.c`):
+
+- The process has the same number of devices as at `release`, and every
+  device NCCL used is among those recorded then (`cap_devs`).
+- Every device has a PCI address in sysfs, at `release` and at `load`. A
+  device list ordered by name is never matched by position, and neither is
+  one longer than `NVSNAP_IBV_MAX_DEVS` (64).
+- Each device sits in the PCIe tree relative to the process's GPUs as the
+  device at its position did. For each device and GPU, the library counts
+  the path components their sysfs paths share. The GPU count and that
+  matrix (every GPU's column) must be equal, and a path that cannot be read
+  fails. The GPUs' PCI bus IDs at `load` are the ones
+  `nvsnap-gpu-suspend` sends (`gpubus <uuid> <bus id>`, by each GPU's UUID
+  and, with `--gpu-map`, the UUID of the GPU it replaces; gpushare passes
+  them by device ordinal with `nvsnap_ibv_gpus`): inside a process restored
+  onto other GPUs the driver still reports the captured GPUs' bus IDs. A
+  GPU now that is also a GPU replaced (a restore onto GPUs that overlap the
+  captured ones) is sent once, as the one it replaces, so no key is
+  written twice; the same holds for `numa`. A restore that was sent none
+  (an older tool), not one for every device, or the same one for two
+  devices matches no device by position. At `release` the library uses the ones
+  last sent, or the driver's before any restore.
+- Each device has the port count it had (one whose count could not be read
+  at `release` fails). Each port a queue pair uses answers
+  `ibv_query_port`, is ACTIVE, and has the link layer (InfiniBand or
+  Ethernet) recorded when the queue pair moved to INIT or when NCCL first
+  queried it; a port that cannot be read at INIT makes its queue pair
+  refuse the capture. Only the port set at INIT is tracked: an INIT to
+  INIT move without `IBV_QP_PORT` keeps it, and a queue pair with an
+  alternate path (`IBV_QP_ALT_PATH`) or whose port is set after INIT
+  refuses the capture. Address handles (`ibv_create_ah`, not wrapped)
+  serve only UD queue pairs, which refuse the capture already.
+- Every restore attempt, a retry too, makes one `ibv_query_port` per port
+  a queue pair uses, on every device it opens. Everything it publishes for
+  that port (ACTIVE, the link layer, the LID) comes from that answer, and
+  the GIDs it uses are picked again. This holds by name and by position. A
+  used port that fails the query fails the restore; ports no queue pair
+  uses are not queried.
+- No two captured devices may end up on one device: their rails would
+  share a NIC. Two devices are one when they have one name, or one node
+  GUID. A position never opens a device that another captured device
+  still holds (one the `release` could not close), and an attempt that
+  opened a device compares every pair. Each node GUID is read once, when
+  its device is opened, so the comparison makes no driver call:
+  - a GUID that cannot be read (`ibv_query_device` fails) is unknown, and
+    the restore refuses;
+  - a GUID of 0 (as some virtual functions report) is known, and is
+    compared by name only.
+- A device name that does not fit the library's buffer (64 bytes) refuses;
+  it is never cut.
+
+Production shapes that now restore cold rather than on other NICs:
+
+- a pod whose GPUs are hidden from CUDA (`CUDA_VISIBLE_DEVICES` names fewer
+  GPUs than at capture);
+- NICs without a PCI address in sysfs (soft RoCE);
+- a replacement pod whose NICs sit under other PCIe switches relative to its
+  GPUs.
+
+A queue pair's source GID is matched by address family and
 GID type (IB, RoCE v1 or RoCE v2), which the library records when NCCL
 reads the GID: IB on an InfiniBand port, otherwise from `ibv_query_gid_ex`,
 or, with a libibverbs older than rdma-core 32 or when that query fails,
@@ -808,10 +1001,11 @@ where NCCL reads it. For each GID a queue pair uses (only those), `load`
 uses the entry at the index NCCL used if it still matches, otherwise the
 first matching index on the port, and refuses the restore when none matches
 or the type could not be told (a RoCE version that differs from the peer's
-would not connect). Other users of verbs in the process (an NCCL net
-plugin such as Spectrum-X's, UCX, NIXL) are not covered: their devices
-still fail the dump, which rolls the workload back, unless they release
-them first. `quiesce` refuses RDMA left outside libnvsnap_ibv and names the
+would not connect). Other users of verbs in the process are not covered
+by this library: UCX (NIXL's) is released by gpushare itself (see
+"UCX"), and any other user's devices (an NCCL net plugin such as
+Spectrum-X's) still fail the dump, which rolls the workload back, unless
+it releases them first. `quiesce` refuses RDMA left outside libnvsnap_ibv and names the
 loaded objects that link libibverbs, for example `err 8 RDMA device file(s)
 open, 0 mapped, outside NCCL's verbs library (objects linking libibverbs:
 /opt/nixl/lib/libuct_ib.so): CRIU cannot dump them`. gpushare defines no
@@ -819,6 +1013,75 @@ verbs function: a process can load several copies of libibverbs (NIXL
 bundles its own), and each user must reach its own. DEVX (mlx5dv) channel
 files are counted in that message, but alone they refuse nothing (UCX's IB
 transport keeps one).
+
+Which RDMA files are NCCL's (the list `quiesce`, the `mx` and `nixl`
+pauses and the net-plugin check leave out) is advisory only, and comes
+from identity: libnvsnap_ibv lists the numbers of the files its contexts
+hold, checked with kcmp (with kcmp denied from the start: by number, while
+the number still holds a file like the one opened there, as below), never
+which files appeared while it ran. A wrong
+list can only make one of those steps refuse, or let it pass to a later
+check. It never decides that `release` succeeded, and it never picks a
+file to close. UCX's files have no such list: a file that appears while
+UCX opens devices may be another thread's. So while UCX contexts are held,
+`quiesce` and the pauses refuse nothing on the RDMA count (they log it).
+A host test (`test_attribution_advisory.py`) reads the sources and fails
+when anything `release` can reach uses the list, when a value from it is
+closed, or when a list of UCX's files comes back.
+
+`release` ends with a fence, on every rank, whatever transports it uses
+(NCCL, UCX, both or neither). The fence is a procfs scan with nothing left
+out: every open file under `/dev/infiniband` (uverbs, rdma_cm), every
+verbs event file, and every mapping of such a device. It reads the
+process's file table and every thread's (`/proc/self/task/<tid>/fd`): a
+thread can have a table of its own (`unshare(CLONE_FILES)`,
+`close_range(CLOSE_RANGE_UNSHARE)`), and CRIU dumps it too. An entry the
+process's table holds the same at that number is counted there; the
+keeper's own table (its references) is left out. `quiesce`, the pauses and
+`void`'s final scan read them the same way (`rdma_task_tables`). A read
+that keeps answering EINTR is retried 64 times (`RDMA_EINTR_TRIES`), then
+taken as unreadable: the scan refuses, never waits on it for good. It runs once UCX and
+NCCL have released theirs, before any GPU memory goes, and again as the
+last step before the reply. The first one refuses only on what it finds:
+one that cannot read the file table (a full table: the scan needs a file)
+leaves it to the last one, which fails closed. Anything it finds was not gpushare's to
+release (an app file opened at any time, by any thread, a mapping left
+after its file closed, or a file taken for NCCL's that was not), and the
+release fails: `err 1 RDMA device file(s) open, 0 mapped after the release:
+...`. Without NCCL the tool rolls back (`load` makes UCX again). With NCCL,
+its verbs are already released, so the process never runs again (see
+below). The fence counts only those device classes: a regular file, a
+socket, a pipe or `/dev/null` never refuses. GPU device files are not
+counted: the driver's checkpoint takes them, and the shim's own import
+events and export fds are closed before the fence. DEVX channel files do
+not refuse `release`'s fence (UCX's IB transport drops them with its
+contexts); `void`'s does refuse them (below).
+
+`void` (sent by the tool after `release`, with the app's threads frozen)
+runs the same scan once more as its last step, after the keeper exits
+(design 4188-4189 R2). What it finds stays as the dump will see it: an
+RDMA file or mapping made after `release` answered (a verbs file opened
+after `release` has no keeper copy: #4189 records it unkept as
+`KU_GATED`, and the armed `void` voids nothing for it), or a verbs device
+first opened between `quiesce` and the freeze (an NCCL with no device
+open at `quiesce`, so nothing fenced its verbs: #4189's residual R1). Any
+of them, and any DEVX channel file, fails `void` with the
+`GPUSHARE_RDMA_LEFT` prefix: `err rdma-left: 1 RDMA device file(s) open,
+0 mapped, 0 DEVX channel file(s) at "void" ...`, never ok; so does a scan
+that cannot read the fd table. The copies are already voided and the
+keeper gone, so `void` disarms, and the tool does not checkpoint: it voids
+the other pids, thaws, and rolls back as after a failed `release` (`load`,
+`remap`, `resume`, across nodes held until every node has resumed, see
+the open phase above; result `failed`/`resumed`/`release`). Any other `void`
+failure stays `VOID_FAILED` (no rollback: replace the workload). An NCCL
+rank whose verbs were fenced at `quiesce` is not condemned here:
+`release` succeeded, so its queue pairs were destroyed cleanly and the
+rollback's `load` re-creates them, and it runs again (`test_ibv.py`,
+`test_rdma_left_at_void_rolls_an_nccl_rank_back_and_it_runs_again`). Only
+a `release` refused after the fence condemns it. Frozen threads may hold the allocator's,
+stdio's or the shim's locks, so this scan uses none of them:
+`getdents64`, `readlinkat`, and `read(2)` of `/proc/self/maps` into a buffer on the stack, and no
+`strerror` (`test_fd_identity.py`, `test_r2_*`).
 
 NCCL GIN, RMA and net plugins (`docker/agent/gpushare/nvsnap_rdma_users.c`)
 are refused at the start of `quiesce`, before any gate closes, so the
@@ -877,13 +1140,318 @@ KV connector (`nixl-pause`) release theirs before `quiesce`, while NCCL still ho
 devices. Their checks that no RDMA is left (device files, verbs event files
 and device mappings) skip NCCL's files, which the library names
 (`nvsnap_ibv_fds`), and mappings of those devices: another user's open file
-still fails the pause, even on one of NCCL's devices. A mapping of one of
+still fails the pause, even on one of NCCL's devices. The library names a
+number only while it is still the open file NCCL opened there (it holds a
+copy of each and compares them): a number NCCL's file had, reused by
+another file, fails the pause. The copy is a number too: the library uses
+or closes it only while it can prove it is still the copy it made
+(`nvsnap_ibv.c` `pin_ours`), and otherwise leaves the number open.
+
+How a copy is proven (`pin_files`, `pin_ours`, `same_open`): by `kcmp`
+only. `fstat` (`st_dev`, `st_ino`, type, `st_rdev`) proves nothing alone:
+the verbs event file is an anonymous inode that every epoll, eventfd and
+timerfd on the host shares, and every open of a device has the same inode.
+
+- The library makes a copy (`F_DUPFD_CLOEXEC` of NCCL's file, never at 0,
+  1 or 2) only when `kcmp` proves it at once. With `kcmp` denied it makes
+  none, so none can be left unproven and leak. Denied from the start,
+  NCCL's numbers are then taken by number, as main does (below). Each copy is listed with
+  NCCL's numbers, so it is handed to the keeper as they are (`pins_of`),
+  and dropped before it closes: `quiesce` leaves a listed number out only
+  while the keeper's reference proves it (`rref_ok`).
+- A number is the copy while it is still close-on-exec (`dup` and `dup2`
+  clear the flag, so the app's own dup of NCCL's file at the copy's number
+  is not the copy; a `dup3(O_CLOEXEC)` is not told apart), its `fstat`
+  matches the record, and `kcmp` says NCCL's number is the same open file.
+  For an anonymous inode (the event file), the copy and NCCL's number must
+  also still be of the kind the copy was made of (`anon_inode:[...]` in
+  `/proc/self/fd`): two `dup3(O_CLOEXEC)` of one app epoll at both numbers
+  pass the flag, the record and `kcmp`, but are not the event file.
+  Only then is it listed, or closed at `ibv_close_device`. Otherwise it is
+  left open and forgotten, never closed.
+- **Taint.** A copy that cannot be proven at `ibv_close_device`, or one of
+  NCCL's numbers found not NCCL's file at `quiesce` or "release", taints
+  the process for its life: the list is `-1`, and every later pause and
+  `quiesce` refuses, named `fd-identity-unavailable`, even after NCCL has
+  closed or reopened its devices. Proof once lost is not regained, because
+  the app may hold a file the library took for its own. `nixl-pause` asks
+  every worker for the list before it stops anything, so a tainted worker
+  refuses the pause while the engine keeps its id.
+- The proof holds when it is made: an app thread that closes and reuses a
+  number between the check and the library's `close` is not excluded (no
+  process can lock its own fd table against its threads).
+- **Known limit: `MSG_CMSG_CLOEXEC`.** An app that frees NCCL's number and
+  the copy's (`close_range`) and receives another process's verbs file into
+  both, one open file, by `SCM_RIGHTS` with `MSG_CMSG_CLOEXEC`, cannot be
+  told from NCCL's: the copy is close-on-exec and `kcmp` matches. Without
+  `MSG_CMSG_CLOEXEC` the copy's number is not close-on-exec, and `quiesce`
+  refuses. With it, "release" closes both received files. Its check after
+  NCCL's verbs closed (`do_release`) then finds the RDMA NCCL's devices
+  left (its own file or mapping) and dooms the process, which is replaced,
+  instead of running on or being dumped with it. This is pinned by
+  `test_rdma_fd_reuse.py` `test_known_limit_peer_files_received_cloexec`.
+  The same holds for any file of the event file's own kind at both
+  numbers: the kind check stops other kinds only. The fix is a reference
+  the app cannot reach (a keeper thread with its own fd table).
+
+`quiesce` (`nvsnap_ibv_fence`) and "release"
+(`nvsnap_ibv_suspend`) both refuse, before anything is fenced or
+destroyed, when one of NCCL's numbers is not NCCL's file any more
+(`foreign_files`): a refusal at "release" after the fence holds NCCL's
+calls for good, so `quiesce` catches it first. The list of NCCL's files in
+`gpushare.c` (`nccl_rdma_fds`) and in `nixl-pause`'s workers is as long as
+the library's, however many devices.
+`kcmp` also tells this process's exported
+memory fds apart, against the keeper's references (see "fd identity"
+below). Where a seccomp profile denies it (RuntimeDefault without
+`CAP_SYS_PTRACE`) when the keeper starts, the approved fd-identity design
+keeps main's behaviour: nothing is refused for it, and the result says
+`fd-identity-unverified` (`gpushare.c` `fd_identity_refusal` returns at
+once). libnvsnap_ibv does the same for NCCL's files (`by_number`): with
+`kcmp` denied before it ever worked, it lists NCCL's numbers with no copy,
+as main does, and logs `fd-identity-unverified`. A number is listed only
+while it still holds a file like the one opened there: the same `fstat`
+record (`st_dev`, `st_ino`, type and `st_rdev`, so the same verbs device)
+and, for the event file, the same anonymous-inode kind. A file of another
+type or device at the number (a pipe, a socket, an epoll) is not NCCL's:
+`quiesce` and "release" refuse, leave it open and taint the process, as
+any number found not NCCL's file does (`foreign_files`;
+`test_rdma_fd_reuse.py`
+`test_kcmp_denied_number_of_another_file_type_refuses_and_stays_open`).
+Another open of the same device, or another event file, at the number
+cannot be told without `kcmp`, as on main. `kcmp` that worked at the
+keeper's start and is denied later refuses, named
+`fd-identity-unavailable` (the agent's `fd_identity` reason): a pause
+(`do_py`) when NCCL has RDMA devices open, and `quiesce` (`do_quiesce`)
+when NCCL has RDMA devices open, the process has exports, or a denial was
+already seen. With none of these, a denied `kcmp` blocks nothing. On clusters
+whose kubelet runs pods unconfined (`seccompDefault` off), `kcmp` works, and
+this refusal is the rare path. A mapping of one of
 NCCL's devices that another user left after closing its file cannot be told
 from NCCL's; rdma-core unmaps at close, so none is expected, and the dump
 would fail on it and roll the workload back. The check stays at the pause,
 before any rank releases: a refusal at `release`, with other ranks already
 released, would leave shared GPU memory and other nodes to a harder
 rollback.
+
+### UCX
+
+NIXL (vLLM's and TRT-LLM's KV transfers) holds RDMA devices through UCX,
+loaded `RTLD_LOCAL` with NIXL's own UCX copy. `libnvsnap_gpushare.so`
+exports the `ucp_*` calls NIXL's UCX plugin makes (`nvsnap_ucx.c`); being
+preloaded, they are the ones the plugin binds to. Each records what it made
+and passes the call on to the caller's UCX copy. No engine code is involved.
+
+- **`quiesce`**, once the GPU work has drained: refuse what could not be
+  released (below), hold new UCX work, and drain outstanding work (up to
+  2 s). The drain progresses the workers on the control thread; a
+  completion callback UCX runs from that progress may call UCX again (send
+  the next message, free its request) and is not held, as the control
+  thread never waits on the gate it closed. The refusal checks run again
+  after the drain, as such a callback may make what cannot be released
+  (memory UCX allocates), and `release` checks once more before it
+  destroys anything. A worker is progressed only once no other thread is
+  inside UCX, so none can be destroying it. Nothing is destroyed. With UCX
+  contexts held, the RDMA count refuses nothing, because UCX's device
+  files cannot be told from another user's; `release`'s fence decides.
+  A quiesce that goes no further (refused later, given up, `resume`, or the
+  launch lease running out) lets UCX work run on as it was.
+- **`release`**: every rkey, endpoint, memory registration and worker,
+  then the context, is destroyed, before any GPU memory goes. Endpoints are
+  force-closed as the drain progresses: without the record lock, with the
+  gate open to this thread, so a callback UCX runs from the close (a send
+  it cancels) may close or destroy what it holds; it cannot make anything
+  new or send (`UCS_ERR_CANCELED`). `ucp_request_cancel` goes through the
+  gate like every call on a worker; one that waited across a release does
+  nothing, as its request went with the worker (UCX's cancel is best
+  effort). `ucp_request_check_status` and `ucp_request_free` do not
+  wait (the drain needs the app to free requests while UCX work is held);
+  while released they do not reach UCX: the status is `UCS_ERR_CANCELED`
+  and a free does nothing. No request UCX allocated can outlive a release
+  (the drain waits until the app has freed each one), so a request then
+  is the app's own storage or one it already freed. A host test walks the
+  library's exported `ucp_`/`uct_`/`ucs_` symbols and fails on any that
+  does not go through the gate and is not listed with a reason.
+- **`load`**, once GPU memory is back at its addresses: the context,
+  workers and their active-message handlers, and memory registrations are
+  made again, on the NICs the process now has. New UCX work keeps waiting
+  until `remap` (with the exchange file) has completed every step (GPU
+  memory, host registrations, imports, NCCL's connections: on any failure
+  UCX stays held and the remap reports it) or `resume`. A
+  `ucp_worker_signal` while UCX work is held answers `UCS_OK` and is kept:
+  it is sent to the worker live when UCX work runs again, however the
+  capture ended (an aborted quiesce included). A worker of a context
+  made outside this library is not held: its signal is sent at once.
+  A worker's event fd
+  keeps its number; an app waiting on it is woken. An epoll entry belongs
+  to the file, not the number, so the library reads the entries on a
+  worker's event fd from `/proc/self/fdinfo` of every epoll set (checked
+  with `kcmp(KCMP_EPOLL_TFD)`) and adds them again on the file that takes
+  the number: at `release` on the stand-in eventfd, at `load` on the
+  rebuilt worker's file. Each set is read and changed only through the
+  library's own dup of it, taken when the set is found (`F_DUPFD_CLOEXEC`
+  of the app's number, then the dup's fdinfo and `kcmp` slot are read).
+  It never goes through the app's number, which the app may close and
+  reuse for another set meanwhile. That set is then left alone, and the
+  set that was found still gets the entry. The dups are closed at the end
+  of `release` and of `load`, so none is in the dump. Reading, not recording `epoll_ctl` calls, finds
+  entries made by a raw system call (as Go's runtime makes them), while
+  released, or by CRIU's restore. When the epoll sets cannot be read,
+  `release` refuses.
+- **A rebuild that fails part way:** what it made again is live beside
+  what it did not, and a worker's stand-in event fd may be closed, so no
+  rebuild is tried again. `load` fails with `err UCX could not be made
+  again (...): ... the process must be replaced`; from then on every
+  `load`, `resume` and `remap <file>` refuses at once and makes nothing
+  (no second `ucp_init` into a live context, no map over a live handle,
+  no endpoint revived). A bare `remap` (no exchange file) does not read
+  UCX's state: its GPU and host steps run, and the `resume` after it
+  refuses. UCX work stays held. The tool's resume then says to replace
+  the workload, not to re-run resume. A later capture of the process
+  refuses at `quiesce` with the same error.
+- **Clone semantics:** endpoints and rkeys from before are not made again
+  unless a rebind revives them (below).
+  Every call on one fails with `UCS_ERR_CONNECTION_RESET` (closing or
+  destroying one succeeds), so no stale path can reach the memory of a
+  process this one was cloned from. The engine connects again through its
+  error path. The identity it shows its peers (engine id, NIXL agent name)
+  is the engine's to refresh.
+- **Rebind:** an engine may cache the addresses and rkeys it published
+  (NIXL builds its agent metadata once), so after a rebuild its peers
+  would dial a destroyed worker. The library records every worker address
+  and packed rkey it hands the app. `fabmap` writes each one's old -> new
+  value (`ucxa:`/`ucxr:` lines, beside the fabric handles and NCCL's verbs
+  rows), the tool or the agent hands the merged lists to `remap` as for
+  fabric handles, and from then on a stale address passed to
+  `ucp_ep_create`, or rkey to `ucp_ep_rkey_unpack`, is replaced by the
+  peer's current one. Endpoints the app made to a peer's address before
+  the release are made again to that peer's new address at `remap`, under
+  the values the app holds, with their rkeys: an engine that never dials
+  again (vLLM's NIXL connector) goes on with the handles it has. One whose
+  peer sent no map, or made without an address, stays dead. One whose
+  peer sent a map but that UCX cannot make again (or whose rkey it cannot
+  unpack again) fails the `remap` (`err UCX endpoint to a rebound peer
+  could not be made again ...`), with UCX work still held; a retry tries
+  again. The tool exchanges lists between the pids it drives also when
+  only UCX is in use (`ucx` verb). Each `remap` with an exchange replaces
+  the peers' table: a peer an earlier restore mapped but this exchange
+  leaves out stays dead. An exchange that cannot be opened or read whole
+  (a read error) or has a UCX row that does not parse fails the remap before
+  anything is revived, and leaves the table empty: no row of it rebinds
+  an endpoint the app makes later. Rows are staged while the file is
+  read and become the table only once all of it has parsed. Processes
+  restored as
+  clones are not in their sources' exchange: their peers outside it keep
+  the sources.
+  A packed rkey is kept up to 4 KiB to match a peer's map against (its
+  length is not given at the unpack; UCX packs a key per memory domain, 320
+  bytes and more with several NICs); a longer one stays dead.
+- **Worker event fd dups:** the app's own dups of a worker's event fd
+  (made by any call) are numbers the app owns, and the library never
+  writes over them. A worker whose event fd has a dup cannot be moved to a
+  rebuilt worker, so `release` refuses before anything is destroyed:
+  `err ucx-efd-aliases: UCX cannot be released (nothing released): the app
+  holds dup(s) <n,...> of UCX worker event fd <efd>, ...`. The capture
+  falls back, which is a false refusal and the safe direction. NIXL's UCX
+  backend, with its progress thread on, polls the number
+  `ucp_worker_get_efd` returns; the files read (ai-dynamo/nixl
+  `src/plugins/ucx`, 2026-12-13) make no dup of it. Dups are
+  found with `kcmp(KCMP_FILE)`. Where a seccomp profile refuses `kcmp`,
+  `release` refuses too. A thread other than gpushare's keeper with a
+  file table of its own (`unshare(CLONE_FILES)`,
+  `close_range(CLOSE_RANGE_UNSHARE)`, found with `kcmp(KCMP_FILES)` over
+  `/proc/self/task`) may hold dups and epoll sets that `/proc/self/fd`
+  does not list and `dup2` cannot reach: `release` refuses the same way,
+  nothing destroyed (`err ucx-efd-aliases: ... a thread has a file table
+  of its own ...`); after its endpoints close it marks UCX broken, and a
+  rebuild fails (test `test_ucx_release.py`
+  `test_a_thread_with_its_own_file_table_refuses_the_release_untouched`).
+- **Release reserves, then destroys:** the stand-in eventfd for every
+  worker is made before anything is destroyed. With too few fds free,
+  `release` refuses (`err UCX cannot be released: no stand-in eventfd for
+  a worker's event fd (...): nothing released`), changes nothing, and the
+  tool's lease stands (as for `err not quiesced`): a worker destroyed
+  without its stand-in could never be made again at the app's number.
+- **What the library writes over:**
+  - Only two numbers. One is the event fd's number inside UCX's own close
+    of it, while the worker is destroyed (the library's `close` puts the
+    stand-in there). The other is the stand-in, which the library owns
+    and which the rebuild replaces with the new worker's file.
+  - After a rebuild, the app's number is the library's dup of UCX's file.
+    The next `release` proves it with `kcmp` just before the stand-in goes
+    in. A number that is not the worker's file is never touched; it is
+    forgotten with its epoll entries (logged).
+  - The forced endpoint closes run the app's callbacks. A dup a callback
+    makes then is found once the endpoints are closed (listed from UCX's
+    own number of the file). It is not written over: the release fails
+    with UCX half released (`err ucx-efd-aliases: UCX release, after its
+    endpoints closed: ... the process must be replaced`), never `ok`.
+  - A dup the app makes of the stand-in while released fails the
+    rebuild (`load` refuses, logged as `ucx-efd-aliases`), and is left
+    alone.
+  - After a rebuild, the number at the app's event fd holds a file the
+    library put there: its `dup2` of the rebuilt worker's event fd over
+    its own stand-in. The app never closes UCX's event fd, so that number
+    is the library's (design 4188-4189 R1'). The `kcmp` before the next
+    `dup2` there is a second check, not the proof.
+  - Documented limit: if the app closes UCX's event fd number itself,
+    its number may be another file of its own when the library acts on
+    it. Every library with long-lived fds has that exposure.
+- **Handle values:** the app keeps the values it holds. After a rebuild an
+  old value maps to the new object; a new object at an address the app
+  still holds for an old one is given a stand-in value.
+- **Fails closed**, with nothing destroyed and the work going on:
+  - an object that can hold a UCX handle the library maps imports a
+    `ucp_*` call outside the handled set (`err UCX cannot be released:
+    <object> calls <call> ...`). The objects checked are each one that made
+    a context or called an intercepted call with a mapped handle, and the
+    libraries those need (`DT_NEEDED`, transitively, matched by soname or
+    file name). Other loaded objects are not checked: HPC-X's
+    `libopen-pal.so.80` imports `ucp_worker_fence`, `ucp_ep_destroy` and
+    other calls outside the set, and needs `libucp.so.0`, even when Open MPI
+    runs `pml=ob1` and makes no context, so beside NIXL it does not refuse.
+    A call from outside every loaded object (generated code), more than 64
+    holders, or a closure over 256 objects or 512 needed names checks every
+    loaded object, as before.
+    The caller is told by the call's return address and the call
+    instruction before it. A function that ends in a jump to a `ucp_*` call
+    (a tail call, as optimized code does) leaves its own caller's return
+    address: the call before it then goes to that function, not to the
+    library, so the object holding that function is noted too when it
+    imports the call; a call through a register, or to an object that does
+    not import the call, notes every loaded object importing it (x86-64 and
+    arm64 call and PLT forms are read; on others every importer is noted).
+    Two tail calls in a row through an object that imports the call itself
+    name that object, not the last one.
+    Residual risk, not checked: an object outside that set that is handed a
+    handle (a callback argument, a pointer the holder exports, or a library
+    the holder `dlopen`s rather than needs) and passes it only to calls the
+    library does not handle, never to one it intercepts, before `quiesce`.
+    Such a call after a rebuild reaches UCX with an app value the library
+    maps (or a stand-in), not UCX's object. UCX's own dlopen'ed modules
+    (`libuct_ib`, `libucs` modules) import no `ucp_*` calls, so they never
+    refuse. A holder with a large closure (a program that links MPI and
+    calls UCX itself) checks all of it, and refuses as before;
+  - memory was mapped with `UCP_MEM_MAP_ALLOCATE` or from an exported
+    handle, which cannot be mapped again at its address;
+  - a context or worker was made with a `field_mask` bit the library
+    cannot give UCX again (the refusal names the bits and, for a context,
+    the file that called `ucp_init`), a context was given a config not read
+    through `ucp_config_read` as the library saw it, or a worker reports to
+    the app's own event fd. A config is replayed as read, then each
+    `ucp_config_modify` that succeeded, in order (NIXL's UCX backend).
+    `node_local_id` (bit 9, set by Open MPI 5's `pml/ucx` and `osc/ucx`) is
+    kept and given again where UCX 1.22 lays it out, after `name`, also
+    when the library is built against older UCX headers. Open MPI's
+    `pml/ucx` also imports tag-matching calls outside the handled set, so a
+    process that uses MPI over UCX still refuses, on the import check;
+  - outstanding work did not drain in time (`err busy (UCX: ...)`): a
+    request the app was given and has not freed counts. The tool retries.
+- **GPU-device API:** a device memory list made after a rebuild fails with
+  `UCS_ERR_UNSUPPORTED`; its parameters would carry handles the library
+  does not map. The generation is read again after the create passes the
+  launch gate: one that waited there through a release and a rebuild
+  fails the same way.
 
 ## Requirements and limits
 
@@ -969,6 +1537,23 @@ rollback.
     in the child can crash even a process about to exec. The reset runs
     once, including when an earlier child handler enters the shim.
 
+  The main lock stays recursive. A child with no inherited UCX work can
+  create its own contexts and release and rebuild them. It keeps published
+  library bindings. A partial binding is overwritten on the next lookup.
+  The child drops the parent's UCX tables without walking them.
+  The parent may have been growing a table at the fork.
+
+  UCX handles and requests do not cross a fork. When a child inherits
+  tracked objects or device lists, outstanding requests, an active call
+  or an incomplete release, quiesce refuses before release. This includes
+  a config call that has yet to publish a config or has removed the last
+  one. The first intercepted call starts the child's control socket so
+  the tool can reach that refusal even without CUDA. UCX calls in
+  that child return an error, no progress or nothing for void calls until
+  exec. Passing an old handle through to UCX could pass a stand-in address.
+  Forking inside a UCX callback and continuing the parent call in the
+  child is unsupported. The child must exec or exit.
+
   A child that uses the parent's CUDA context is unsupported (by CUDA).
   The shim guarantees only that a child never blocks on a lock the parent
   held and never closes a file of its own. `libnvsnap_ibv`'s locks are
@@ -1011,7 +1596,9 @@ rollback.
   (`fd-identity-unproven`). Where `kcmp` is denied when the keeper starts
   (a seccomp profile), the shim keeps its earlier behaviour: no fd is proven
   the same (as when `kcmp` failed before), NCCL's RDMA files are told by
-  number, nothing is voided, and `void` says `fd-identity-unverified`. If `void` fails, the tool does not roll back (the
+  number (only while the number holds a file of the same `fstat` record
+  and kind: libnvsnap_ibv's `by_number` above; anything else at it is
+  refused, never closed), nothing is voided, and `void` says `fd-identity-unverified`. If `void` fails, the tool does not roll back (the
   copies may be half voided) and reports a failed rollback. Before rollback,
   the tool sends `void` even when `release` failed partway. Once a rank
   has dropped an import, multicast object or saved allocation, its exports
@@ -1607,6 +2194,28 @@ rollback.
   checkpoint's directory and the chunks no remaining `gpu-*.chunks` list
   names. Temporary files a crash leaves in a store are not removed.
   `cache-gc` covers the node cache only.
+- UCX's GPU-device API (`ucp_device_local_mem_list_create`,
+  `ucp_device_remote_mem_list_create`; vLLM's `--all2all-backend nixl_ep`):
+  GPU kernels hold NIC handles that no release can take back. While any
+  device memory list is live, `quiesce` refuses with `err UCX's GPU-device
+  API is in use (N device memory list(s)) ...`, before anything stops.
+  Once the process has made a list, even with none live, it refuses too,
+  for good (`err UCX's GPU-device API was used ...`): after a rebuild
+  every create fails with `UCS_ERR_UNSUPPORTED` and reaches no UCX (its
+  parameters may hold UCX handles from before, which the library does
+  not map), so a
+  process that makes its lists again after a restore would come back
+  `ok` and then break. The
+  library counts the lists and passes each call on to the caller's own UCX
+  (NIXL's bundled copy, loaded `RTLD_LOCAL`). Each list is recorded with
+  the release of the copy that made it, so its release reaches that copy
+  even when the caller's tail call hides it, or another copy later gets
+  the same address. A list already recorded at an address a create
+  returns was released where the library could not see it: it is dropped
+  and stops counting. A `dlsym` on a UCX copy's own handle for
+  `ucp_device_*` returns a wrapper bound to that copy (up to 8 copies; a
+  create through a ninth fails with `UCS_ERR_NO_ELEM`), so those creates
+  and releases are counted too.
 - RDMA and MPTCP: a workload holding RDMA devices (`/dev/infiniband/uverbs*`,
   `rdma_cm`) or an MPTCP socket at capture cannot be captured; CRIU cannot
   dump them (checkpoint-restore/criu#267), and RDMA state (memory

@@ -352,6 +352,77 @@ func TestRDMAFindingsDEVXDoesNotBlock(t *testing.T) {
 	}
 }
 
+// A process whose environment names its own NCCL_IBVERBS_LIB (its image
+// set one, so the preloaded library did not point NCCL at libnvsnap_ibv.so)
+// blocks with that reason named: nvsnap never replaces a workload's verbs
+// library. A process that names libnvsnap_ibv.so, names none, or whose
+// environment cannot be read blocks with the plain reason.
+func TestRDMAFindingsNamesTheWorkloadsVerbsLib(t *testing.T) {
+	proc := t.TempDir()
+	env := map[int]string{
+		41: "PATH=/usr/bin\x00NCCL_IBVERBS_LIB=/opt/vendor/lib/libibverbs.so.1\x00NVSNAP_IBV_LIB=/nvsnap/libnvsnap_ibv.so\x00",
+		42: "NCCL_IBVERBS_LIB=/nvsnap/libnvsnap_ibv.so\x00",
+		43: "PATH=/usr/bin\x00",
+	}
+	for _, pid := range []int{41, 42, 43, 44} {
+		fakeRDMAProc(t, proc, pid, "VllmWorker", nil, "")
+		if e, ok := env[pid]; ok {
+			if err := os.WriteFile(filepath.Join(proc, fmt.Sprint(pid), "environ"), []byte(e), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	fs := rdmaFindings(proc, "w-0", "main", map[int][]string{
+		41: {"/dev/infiniband/uverbs0"}, 42: {"/dev/infiniband/uverbs0"},
+		43: {"/dev/infiniband/uverbs0"}, 44: {"/dev/infiniband/uverbs0"},
+	})
+	if b := blocking(fs); len(b) != 4 {
+		t.Fatalf("want 4 blocking findings: %+v", fs)
+	}
+	const named = "NCCL_IBVERBS_LIB names /opt/vendor/lib/libibverbs.so.1"
+	if !strings.Contains(fs[0].Detail, named) {
+		t.Errorf("process 41: detail does not name the workload's verbs library: %s", fs[0].Detail)
+	}
+	for _, f := range fs[1:] {
+		if strings.Contains(f.Detail, "NCCL_IBVERBS_LIB") {
+			t.Errorf("process %d: %s", f.PID, f.Detail)
+		}
+	}
+}
+
+// CodeRabbit on #4188: an environment read cut at the limit inside
+// NCCL_IBVERBS_LIB gave the cut value as the library; one whose last whole
+// entry names it still reports it. A very long value is quoted short.
+func TestOwnIBVerbsLibAtTheReadLimit(t *testing.T) {
+	proc := t.TempDir()
+	write := func(pid int, env string) {
+		dir := filepath.Join(proc, fmt.Sprint(pid))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "environ"), []byte(env), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const lib = "/opt/vendor/lib/libibverbs.so.1"
+	pad := "PAD=" + strings.Repeat("x", maxEnvironBytes-len("PAD=")-1-len("NCCL_IBVERBS_LIB=/opt/v")) + "\x00"
+	write(51, pad+"NCCL_IBVERBS_LIB="+lib+"\x00")                                                                  // cut at "/opt/v"
+	write(52, pad[len("NCCL_IBVERBS_LIB="+lib+"\x00"):]+"NCCL_IBVERBS_LIB="+lib+"\x00X="+strings.Repeat("y", 100)) // whole, then cut
+	if got := ownIBVerbsLib(proc, 51); got != "" {
+		t.Errorf("a value cut at the read limit was reported: %q", got)
+	}
+	if got := ownIBVerbsLib(proc, 52); got != lib {
+		t.Errorf("a whole entry before the limit: got %q, want %q", got, lib)
+	}
+	long := "/" + strings.Repeat("d", 4096) + "/libibverbs.so.1"
+	if got := detailLib(long); len(got) > maxDetailLibBytes+32 || !strings.HasSuffix(got, fmt.Sprintf("(%d bytes)", len(long))) {
+		t.Errorf("long library quoted as %d bytes: %.80q", len(got), got)
+	}
+	if got := detailLib(lib); got != lib {
+		t.Errorf("short library quoted as %q", got)
+	}
+}
+
 // The host checks of a container block its capture when one of its
 // processes holds an RDMA device, and only then; the other checks still
 // report.

@@ -375,6 +375,13 @@ const (
 	ResumeStalledText = "the workload stopped making progress after resume"
 )
 
+// FDIdentityText is in the GPU tool's refusal when the workload's process
+// may not call kcmp (a seccomp profile denies it), so gpushare cannot tell
+// NCCL's RDMA files or its exported memory fds from other files at the same
+// numbers (docker/agent/gpushare/gpushare.c, FD_IDENTITY_TEXT). The capture
+// is refused before anything is released; the workload runs on uncaptured.
+const FDIdentityText = "fd-identity-unavailable"
+
 // BundleUnavailableText starts the error of a restore that cannot run
 // because no node has the bundle version its checkpoint recorded (lower
 // case, as Reason matches it).
@@ -406,6 +413,8 @@ func Reason(text string) string {
 		return "host_memory"
 	case strings.Contains(t, ResumeStalledText):
 		return "resume_stalled"
+	case strings.Contains(t, FDIdentityText):
+		return "fd_identity"
 	case strings.Contains(t, "mptcp"):
 		return "mptcp"
 	case strings.Contains(t, "no nvsnap agent"):

@@ -250,9 +250,6 @@ spec:
             {{- if .Values.webhook.captureHold }}
             - --webhook-capture-hold=true
             {{- end }}
-            {{- if .Values.webhook.gpushareIBV }}
-            - --webhook-gpushare-ibv=true
-            {{- end }}
             {{- if .Values.webhook.nixlPause.enabled }}
             - --webhook-nixl-pause=true
             {{- end }}

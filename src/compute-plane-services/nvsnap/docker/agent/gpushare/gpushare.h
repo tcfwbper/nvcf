@@ -53,6 +53,10 @@ SPDX-License-Identifier: Apache-2.0
  *   lease    (after "resume hold", from the process that will send "open")
  *            the same lease alone; "err no lease (why): launches let
  *            through" when none can be taken ("hold" too).
+ *   hold     (the tool's rounds while ranks catch up)  hold launches only,
+ *            with a lease on the sender: memory calls, NCCL's verbs and UCX
+ *            work a quiesce held run again (UCX's not after "release", nor
+ *            while a rebuild holds it until its remap).
  *   mx pause  (before quiesce)  ModelExpress stops serving its weights to
  *            peers and drops its NIXL/RDMA state, which CRIU cannot dump.
  *   mx resume (after open)  it registers them again and republishes.
@@ -112,6 +116,10 @@ SPDX-License-Identifier: Apache-2.0
 /* Largest reply on the control socket, with its NUL. A shorter receive
  * buffer (an older tool) gets the reply cut, never overrun (SOCK_SEQPACKET). */
 #define GPUSHARE_REPLY_MAX 4096
+/* "void"'s reply when its fence (R2) finds RDMA left with the app frozen:
+ * the copies were voided and the keeper is gone, so the tool rolls the
+ * capture back (as after a failed release) instead of checkpointing. */
+#define GPUSHARE_RDMA_LEFT "err rdma-left: "
 /* Control thread name (/proc/<pid>/task/<tid>/comm): must not be frozen. */
 #define GPUSHARE_THREAD "nvsnap-gpushare"
 /* The keeper thread (its own fd table: the references that identify this

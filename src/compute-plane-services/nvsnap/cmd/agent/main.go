@@ -234,10 +234,9 @@ func main() {
 	flag.StringVar(&config.Webhook.AgentPlacement, "webhook-agent-placement", "",
 		"The agent DaemonSet's nodeSelector and nodeAffinity as JSON; pods nvsnap creates without a GPU request run within it.")
 
-	// Accepted and ignored for one release, so a chart that still passes it
-	// does not stop the agent: group placeholders always skip the setup of
-	// volumes no restored process uses (internal/webhook/unused_volumes.go).
-	flag.Bool("webhook-skip-unused-inits", true, "Deprecated and ignored: always on.")
+	// Flags earlier releases took, accepted and ignored so that a chart that
+	// still passes them does not stop the agent (removed_flags.go).
+	registerRemovedFlags(flag.CommandLine)
 
 	flag.StringVar(&config.Webhook.DynamoNamespace, "webhook-dynamo-namespace", "",
 		"Fixed Dynamo namespace (DYN_NAMESPACE, DYN_NAMESPACE_PREFIX) for Dynamo components whose etcd and NATS are their instance's own; empty keeps the operator's.")
@@ -265,9 +264,6 @@ func main() {
 		"Hold a pod a CRIU capture may freeze out of service (a readiness gate) until the node agent has captured it or decided not to, so that a capture never stops an instance that serves.")
 	flag.BoolVar(&config.Webhook.NIXLPause, "webhook-nixl-pause", false,
 		"Honor the nvsnap.io/nixl-pause pod annotation: a gpushare pod that sets it has its vLLM NIXL KV connector released before a capture and brought back after a restore (docs/design/NIXL-PAUSE.md). Off: the annotation is ignored, and such pods are refused as before.")
-
-	flag.BoolVar(&config.Webhook.GPUShareIBV, "webhook-gpushare-ibv", false,
-		"Point NCCL in every pod under the gpushare library at the bundled verbs library (libnvsnap_ibv.so), so that a workload whose NCCL uses RDMA (IB or RoCE) can be captured; a pod annotated nvsnap.io/gpushare-ibv: \"false\" keeps NCCL's own.")
 
 	flag.StringVar(&config.Webhook.HostBundleRoot, "webhook-host-bundle-root", "",
 		"On-host path the nvsnap-agent DaemonSet stages the restore bundle into (default /var/lib/nvsnap/bundle). Function pods mount {root}/nvsnap + {root}/nvsnap-lib via hostPath.")
@@ -414,6 +410,7 @@ func main() {
 
 	log := logrus.New()
 	log.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
+	warnRemovedFlags(flag.CommandLine, log)
 	// v0.0.88 instrumentation: confirm at boot whether prewarm is enabled.
 	log.WithField("prewarm", config.Prewarm).Info("nvsnap-agent config: page-cache prewarm")
 

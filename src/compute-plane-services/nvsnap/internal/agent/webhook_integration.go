@@ -69,8 +69,6 @@ type WebhookConfig struct {
 	// freeze is held out of service until its capture is settled
 	// (capture_hold.go).
 	CaptureHold bool
-	// GPUShareIBV is webhook.Mutator.GPUShareIBVByDefault.
-	GPUShareIBV bool
 	// NIXLPause is webhook.Mutator.NIXLPause: the cluster honors the
 	// nvsnap.io/nixl-pause annotation (gpushare_nixl.go).
 	NIXLPause bool
@@ -231,9 +229,6 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 		// On a CRIU cluster every GPU pod runs under the gpushare library,
 		// which keeps GPU memory out of the CRIU image.
 		GPUShareByDefault: criuIsDefault(),
-		// NCCL in pods under the library takes its verbs from the bundled
-		// library, which releases its RDMA state around a capture.
-		GPUShareIBVByDefault: cfg.GPUShareIBV,
 		// Pods annotated nvsnap.io/nixl-pause get the env nixl-pause
 		// needs, where the cluster enables it.
 		NIXLPause: cfg.NIXLPause,

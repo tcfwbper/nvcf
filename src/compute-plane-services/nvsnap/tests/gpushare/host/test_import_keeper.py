@@ -682,9 +682,13 @@ static void afo_reopen(void)
  * Wait here until the parent has retired its event and installed the alias. */
 static int afo_ready[2];
 static volatile int afo_match;
+static void fork_ctx(void);
 static void afo_before(void)
 {
-    if (afo_arm == 4) {
+    if (afo_arm == 5) {
+        if (nvsnap_ucx_in_use()) _exit(4);
+        fork_ctx();  /* new in the child, before the shim's own handler */
+    } else if (afo_arm == 4) {
         char b;
         int e = afo_num[0];
         close(afo_ready[1]);
@@ -701,14 +705,16 @@ static volatile int fl_held, fl_done;
 static void *fl_holder(void *a)
 {
     pthread_mutex_lock(a);
-    fl_held = 1;
-    while (!fl_done) usleep(1000);
+    __atomic_store_n(&fl_held, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&fl_done, __ATOMIC_ACQUIRE)) usleep(1000);
     pthread_mutex_unlock(a);
     return NULL;
 }
 static pthread_mutex_t *lock_named(const char *n)
 {
     struct { const char *n; pthread_mutex_t *m; } t[] = {
+        { "ux_mu", &ux_mu }, { "ux_gate_mu", &ux_gate_mu }, { "ux_lib_mu", &ux_lib_mu },
+        { "ux_holder_mu", &ux_holder_mu },
         { "mu", &mu }, { "imex_mu", &imex_mu }, { "untracked_mu", &untracked_mu }, { "sync_mu", &sync_mu },
         { "gate_mu", &gate_mu }, { "kmu", &kmu }, { "klmu", &klmu }, { "ksmu", &ksmu }, { "kqmu", &kqmu },
         { "kdmu", &kdmu }, { "khand_mu", &khand_mu }, { "rmu", &rmu }, { "smu", &smu }, { "nccl_mu", &nccl_mu },
@@ -716,6 +722,116 @@ static pthread_mutex_t *lock_named(const char *n)
     for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) if (!strcmp(t[i].n, n)) return t[i].m;
     return NULL;
 }
+/* Like a UCX plugin's CUDA calls inside release and load, take mu again
+ * on the control thread. A normal mutex in the child deadlocks here. */
+static int ux_destroyed, ux_rebuilt, app_fd;
+static void fork_cleanup(ucp_context_h ctx)
+{
+    slock(&mu);
+    ux_destroyed++;
+    pthread_mutex_unlock(&mu);
+}
+static ucs_status_t fork_init(unsigned a, unsigned b, const ucp_params_t *p, const ucp_config_t *c, ucp_context_h *ctx)
+{
+    slock(&mu);
+    *ctx = (ucp_context_h)&ux_rebuilt;
+    ux_rebuilt++;
+    pthread_mutex_unlock(&mu);
+    return UCS_OK;
+}
+static void fork_ctx(void)
+{
+    static struct ux_ucpl lib = { .init_version = fork_init, .cleanup = fork_cleanup };
+    struct ux_obj *o = ux_new_obj(K_CTX, &ux_destroyed, &lib, NULL);
+    o->app = &ux_destroyed;
+    ux_add(o);
+}
+
+static pthread_barrier_t fork_start;
+static void *fork_first(void *arg)
+{
+    pthread_barrier_wait(&fork_start);
+    return (void *)(long)nvsnap_ucx_in_use();
+}
+static void fork_dev_release(void *arg) { ux_destroyed++; }
+
+/* The last config has left the registry, but the call is still inside UCX. */
+static void fork_config_release(ucp_config_t *c)
+{
+    __atomic_store_n(&fl_held, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&fl_done, __ATOMIC_ACQUIRE)) usleep(1000);
+}
+static void *fork_config(void *arg)
+{
+    static struct ux_ucpl lib = { .config_release = fork_config_release };
+    struct ux_obj *o = ux_new_obj(K_CONFIG, arg, &lib, NULL);
+    o->app = arg;
+    ux_add(o);
+    ucp_config_release(arg);
+    return NULL;
+}
+
+static void fork_ucx(char *o, size_t n, pthread_mutex_t *m, const char *mode)
+{
+    if (!strcmp(mode, "live") || !strcmp(mode, "device") || !strcmp(mode, "active") || !strcmp(mode, "config")) {
+        if (!strcmp(mode, "active")) ux_leave();  /* return through a parent frame */
+        /* The intercepted call must make the refusal reachable on the
+         * control socket even if the child never calls CUDA. */
+        ucs_status_t s = ucp_request_check_status(&ux_destroyed);
+        char check[160] = "";
+        ctl("ucx", check, sizeof(check));
+        ucx_dev_release(fork_dev_release, &ux_destroyed);
+        ucp_request_free(&ux_destroyed);
+        ucp_cleanup((ucp_context_h)&ux_destroyed);
+        char a[160] = "", b[160] = "", c[160] = "";
+        ctl("hold", a, sizeof(a));
+        ctl("quiesce", b, sizeof(b));
+        ctl("resume", c, sizeof(c));
+        sp(a), sp(b), sp(c);
+        snprintf(o, n, "hold=%s quiesce=%.40s resume=%s stale=%d", a, b, c,
+                 ux_destroyed || ux_n_objs || ux_outstanding || ux_inflight || s != UCS_ERR_CANCELED ||
+                 strncmp(check, "ok ucx", 6));
+        return;
+    }
+    if (!strcmp(mode, "threads")) {
+        /* The thread that wins the reset cannot clear the forking
+         * thread's TLS. Its close must still reach the app's file. */
+        pthread_t t[4];
+        if (pthread_barrier_init(&fork_start, NULL, 4)) _exit(3);
+        for (int i = 0; i < 4; i++)
+            if (pthread_create(&t[i], NULL, fork_first, NULL)) _exit(3);
+        for (int i = 0; i < 4; i++) {
+            void *ret;
+            if (pthread_join(t[i], &ret) || ret) _exit(3);
+        }
+    }
+    if (app_fd) {
+        int fd = app_fd;
+        int rc = close(fd);
+        snprintf(o, n, "closed=%d", !rc && fcntl(fd, F_GETFD) < 0 && errno == EBADF);
+        return;
+    }
+    /* First entry in a raw child, before CUDA or the control thread. */
+    if (nvsnap_ucx_in_use() != (afo_arm == 5) || pthread_mutex_trylock(m)) {
+        snprintf(o, n, "inherited=1");
+        return;
+    }
+    pthread_mutex_unlock(m);
+    if (afo_arm != 5) fork_ctx();
+    start_ctl();
+    const char *cmd[] = { "hold", "quiesce", "release", "load", "remap", "resume" };
+    for (unsigned i = 0; i < sizeof(cmd) / sizeof(cmd[0]); i++) {
+        char r[160] = "";
+        ctl(cmd[i], r, sizeof(r));
+        if (strncmp(r, "ok", 2)) {
+            sp(r);
+            snprintf(o, n, "failed=%s reply=%s", cmd[i], r);
+            return;
+        }
+    }
+    snprintf(o, n, "destroyed=%d rebuilt=%d", ux_destroyed, ux_rebuilt);
+}
+
 /* What a fork-started worker does first: an import, an export, and its
  * control plane (hold, quiesce, resume); "ok" or what failed, in o. */
 static void child_work(char *o, size_t n)
@@ -2199,7 +2315,23 @@ int main(int argc, char **argv)
         printf("child=done %s\n", o);
         return 0;
     }
-    if (!strcmp(c, "forklock")) {
+    if (!strcmp(c, "forklock") || !strcmp(c, "forkucx")) {
+        int ucx = !strcmp(c, "forkucx");
+        const char *mode = argc > 4 ? argv[4] : "";
+        if (!strcmp(mode, "live")) {
+            fork_ctx();
+            ux_outstanding = 1;
+        }
+        if (!strcmp(mode, "early")) afo_arm = 5;
+        if (!strcmp(mode, "device")) ucx_dev_live = 1;
+        if (!strcmp(mode, "active")) ux_enter(1);
+        if (!strcmp(mode, "close") || !strcmp(mode, "threads")) {
+            ux_released = 1;  /* inside worker_destroy */
+            int pair[2];
+            if (pipe(pair)) return 3;
+            app_fd = ux_keep_fd = pair[0];
+            ux_keep_with = pair[1];
+        }
         /* argv[2] a lock of the shim's, argv[3] fork|rawfork: another
          * thread holds the lock across the fork, before the first import
          * (the keeper has not started). The child must import, export and
@@ -2208,25 +2340,29 @@ int main(int argc, char **argv)
         int raw = argc > 3 && !strcmp(argv[3], "rawfork");
         if (!m) return 3;
         pthread_t t;
-        pthread_create(&t, NULL, fl_holder, m);
-        for (int i = 0; !fl_held && i < 5000; i++) usleep(1000);
+        pthread_create(&t, NULL, !strcmp(mode, "config") ? fork_config : fl_holder, m);
+        for (int i = 0; !__atomic_load_n(&fl_held, __ATOMIC_ACQUIRE) && i < 5000; i++) usleep(1000);
+        if (!__atomic_load_n(&fl_held, __ATOMIC_ACQUIRE)) return 3;
         int res[2];
         if (pipe(res)) return 3;
         extern pid_t _Fork(void);
         pid_t k = raw ? _Fork() : fork();
         if (k < 0) return 3;
         if (!k) {
-            close(res[0]);
+            syscall(SYS_close, res[0]);
             char o[400];
-            child_work(o, sizeof(o));
+            if (ucx) fork_ucx(o, sizeof(o), m, mode);
+            else child_work(o, sizeof(o));
             (void)!write(res[1], o, strlen(o) + 1);
             _exit(0);
         }
         close(res[1]);
         char o[400] = "";
         int st = 0, hung = child_line(k, res[0], o, sizeof(o), 20, &st) < 0;
-        fl_done = 1;
+        __atomic_store_n(&fl_done, 1, __ATOMIC_RELEASE);
         pthread_join(t, NULL);
+        if (!strcmp(mode, "live") && (ux_n_objs != 1 || ux_outstanding != 1 || ux_destroyed)) return 3;
+        if (app_fd && fcntl(app_fd, F_GETFD) < 0) return 3;
         printf("lock=%s how=%s child=%s %s\n", argv[2], raw ? "rawfork" : "fork", hung ? "hung" : "done", o);
         return 0;
     }
@@ -3367,6 +3503,33 @@ class ImportKeeper(unittest.TestCase):
                         not out.get("resume", "").startswith("ok"):
                     bad.append(out)
         self.assertEqual(bad, [], "a fork child blocked on, or failed past, an inherited lock")
+
+    def test_fork_ucx_child_releases_and_rebuilds_with_fresh_locks(self):
+        for lock in ("mu", "ux_mu", "ux_gate_mu", "ux_holder_mu", "ux_lib_mu"):
+            for how in ("fork", "rawfork"):
+                with self.subTest(lock=lock, how=how):
+                    out = self.probe("forkucx", lock, how)
+                    self.assertEqual((out.get("destroyed"), out.get("rebuilt")), ("1", "1"), out)
+
+    def test_fork_ucx_early_child_handler_keeps_its_own_context(self):
+        out = self.probe("forkucx", "ux_mu", "fork", "early")
+        self.assertEqual((out.get("destroyed"), out.get("rebuilt")), ("1", "1"), out)
+
+    def test_fork_ucx_child_refuses_inherited_handles_and_resumes(self):
+        for mode in ("live", "device", "active", "config"):
+            for how in ("fork", "rawfork"):
+                with self.subTest(how=how, mode=mode):
+                    out = self.probe("forkucx", "mu", how, mode)
+                    self.assertEqual(out.get("stale"), "0", out)
+                    self.assertTrue(out["hold"].startswith("ok"), out)
+                    self.assertTrue(out["quiesce"].startswith("err_UCX"), out)
+                    self.assertTrue(out["resume"].startswith("ok"), out)
+
+    def test_fork_ucx_close_does_not_replace_a_child_fd(self):
+        for how, mode in (("fork", "close"), ("rawfork", "close"), ("rawfork", "threads")):
+            with self.subTest(how=how, mode=mode):
+                out = self.probe("forkucx", "ux_mu", how, mode)
+                self.assertEqual(out.get("closed"), "1", out)
 
     def test_threads_of_a_raw_fork_child_enter_the_shim_at_once(self):
         """Four threads of a _Fork child enter the shim at once, kmu held in

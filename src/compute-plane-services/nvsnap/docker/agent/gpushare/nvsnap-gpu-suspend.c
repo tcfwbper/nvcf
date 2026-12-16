@@ -80,7 +80,9 @@ SPDX-License-Identifier: Apache-2.0
  * bound its memory yet. It says so too when a process's library has no
  * "resume hold lease", or could not take the lease (it opened at its
  * resume: no hold is left without a lease). Without --sync-open the resume
- * opens at once, as before.
+ * opens at once, as before. With suspend, the same for the rollback of a
+ * suspend that released memory and then failed: the other nodes may be
+ * rolling back too, each resumed once its own handle list came.
  * --clock-at NS (resume after stop + CRIU restore): NS is the CLOCK_MONOTONIC
  * CRIU dumped. Thaw only once the pids' clock (in their time namespace) has
  * reached it, so that no thread sees its clock behind the dump, nor the
@@ -680,6 +682,7 @@ static __typeof__(cuDeviceGetCount) *fn_dev_count;
 static __typeof__(cuDeviceGet) *fn_dev_get;
 static CUresult (*fn_dev_uuid)(CUuuid *, CUdevice);
 static __typeof__(cuDeviceGetAttribute) *fn_dev_attr;
+static __typeof__(cuDeviceGetPCIBusId) *fn_dev_bus;
 
 static void uuid_str(const CUuuid *u, char out[41])
 {
@@ -712,6 +715,7 @@ static int visible_gpus(CUuuid *out, int max)
     fn_dev_count = dlsym(h, "cuDeviceGetCount");
     fn_dev_get = dlsym(h, "cuDeviceGet");
     fn_dev_attr = dlsym(h, "cuDeviceGetAttribute");
+    fn_dev_bus = dlsym(h, "cuDeviceGetPCIBusId");
     fn_dev_uuid = dlsym(h, "cuDeviceGetUuid_v2");
     if (!fn_dev_uuid) fn_dev_uuid = dlsym(h, "cuDeviceGetUuid");
     int n = 0;
@@ -808,8 +812,15 @@ static const char *store_dir, *ckpt_dir, *cache_dir, *fabric_dir;
 static int hold_gate;  /* --hold-gate */
 static unsigned sync_open_ms;  /* --sync-open */
 static unsigned memory_vote_ms;  /* --memory-vote: the rollback's sync-open wait */
-static int sync_gate;  /* resume_unheld, with --sync-open: hold, then open_synced */
+static int sync_gate;  /* resume_unheld, or undo, with --sync-open: hold, then open_synced */
 static int held_fallback;  /* resume_held: processes resumed without the hold (see there) */
+/* A process replied that it must be replaced (its UCX was half made again
+ * by a failed load, nvsnap_ucx.c): no resume can bring it back, so the
+ * failure says so instead of asking for a re-run. Set by any ctl thread. */
+static int must_replace;
+#define MUST_REPLACE "must be replaced"
+#define REPLACE_NOTE ": the restore failed for good (a process " MUST_REPLACE ", above): replace the workload, " \
+                     "do not re-run resume"
 static long long clock_at = -1;  /* --clock-at, ns */
 static int resume_held(const int *pids, int n);
 
@@ -1344,6 +1355,7 @@ static int ctl_rep_ms(int pid, const char *cmd, char *out, size_t outlen, int qu
     }
     close(s);
     if (!quiet || strncmp(rep, "ok", 2)) printf("pid=%d %s: %s\n", pid, cmd, rep);
+    if (strncmp(rep, "ok", 2) && strstr(rep, MUST_REPLACE)) __atomic_store_n(&must_replace, 1, __ATOMIC_SEQ_CST);
     if (out) snprintf(out, outlen, "%s", rep);
     if (timed_out) return -4;
     if (!strncmp(rep, "err busy", 8)) return -2;
@@ -1422,17 +1434,18 @@ static int fabric_exchange(const int *pids, int n, char *remap, size_t len);
 static int local_exchange(const int *pids, int n, char *remap, size_t len);
 static char local_dir[32];  /* local_exchange's directory, removed after "remap" */
 
-/* Tell every process the host NUMA node of each GPU it now has, by the
- * GPU's UUID and, with --gpu-map, by the UUID of the GPU it replaces:
- * inside a process restored onto other GPUs the driver still describes
- * the GPUs captured (see "numa" in gpushare.c). Best effort: a library
- * without "numa" (an older capture) answers "err unknown command" and
- * loads as before. */
+/* Tell every process the host NUMA node and the PCI bus ID of each GPU it
+ * now has, by the GPU's UUID and, with --gpu-map, by the UUID of the GPU
+ * it replaces: inside a process restored onto other GPUs the driver still
+ * describes the GPUs captured (see "numa" and "gpubus" in gpushare.c).
+ * Best effort: a library without them (an older capture) answers "err
+ * unknown command" and loads as before; without "gpubus" its RDMA devices
+ * are not matched by position. */
 static void send_numa(const int *pids, int n)
 {
     CUuuid now[MAX_GPUS], old[MAX_GPUS];
     int n_now = visible_gpus(now, MAX_GPUS), n_old = 0;
-    if (n_now <= 0 || !fn_dev_attr) return;
+    if (n_now <= 0) return;
 #if CUDA_VERSION >= 13000
     FILE *fp = gpu_map_file ? fopen(gpu_map_file, "r") : NULL;
     char line[128];
@@ -1443,16 +1456,29 @@ static void send_numa(const int *pids, int n)
     for (int i = 0; i < n_now; i++) {
         CUdevice d;
         int node = -1;
-        if (fn_dev_get(&d, i) != CUDA_SUCCESS ||
-            fn_dev_attr(&node, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, d) != CUDA_SUCCESS || node < 0)
-            continue;
+        char bus[32] = "";
+        if (fn_dev_get(&d, i) != CUDA_SUCCESS) continue;
+        if (!fn_dev_attr || fn_dev_attr(&node, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, d) != CUDA_SUCCESS) node = -1;
+        if (!fn_dev_bus || fn_dev_bus(bus, sizeof(bus), d) != CUDA_SUCCESS) bus[0] = 0;
         for (int k = 0; k < (i < n_old ? 2 : 1); k++) {
+            /* A GPU now that is also a GPU replaced (another position in
+             * the map): its UUID is that old one's key, which the process
+             * restored from the map looks up. Sent once, as the old one:
+             * "numa" and "gpubus" keep the last write by UUID. */
+            int also_old = 0;
+            for (int j = 0; !k && j < n_old && !also_old; j++) also_old = !memcmp(now[i].bytes, old[j].bytes, 16);
+            if (also_old) continue;
             const unsigned char *b = (const unsigned char *)(k ? old[i] : now[i]).bytes;
-            char cmd[64];
-            int o = snprintf(cmd, sizeof(cmd), "numa ");
-            for (int j = 0; j < 16; j++) o += snprintf(cmd + o, sizeof(cmd) - o, "%02x", b[j]);
-            snprintf(cmd + o, sizeof(cmd) - o, " %d", node);
-            for (int p = 0; p < n; p++) ctl(pids[p], cmd);
+            char hex[33], cmd[96];
+            for (int j = 0; j < 16; j++) snprintf(hex + 2 * j, 3, "%02x", b[j]);
+            for (int p = 0; node >= 0 && p < n; p++) {
+                snprintf(cmd, sizeof(cmd), "numa %s %d", hex, node);
+                ctl(pids[p], cmd);
+            }
+            for (int p = 0; bus[0] && p < n; p++) {
+                snprintf(cmd, sizeof(cmd), "gpubus %s %.31s", hex, bus);
+                ctl(pids[p], cmd);
+            }
         }
     }
 }
@@ -1552,19 +1578,33 @@ static int open_all(const int *pids, int n)
     return bad ? -1 : 0;
 }
 
-/* NCCL's verbs (libnvsnap_ibv.so): its queue pairs and keys have new
- * numbers after "load", and their peers here need them. Without
- * --fabric-map the peers are all among pids: merge their lists into a
- * directory of the workload's user (they write their parts) and pass the
- * merged list to "remap" at once. Nothing to do when no pid has NCCL's
- * verbs open (an older library answers "err unknown command"). */
+/* NCCL's verbs (libnvsnap_ibv.so) and UCX (NIXL): queue pairs, keys and
+ * UCX worker addresses have new values after "load", and their peers here
+ * need them. Without --fabric-map the peers are all among pids: merge
+ * their lists into a directory of the workload's user (they write their
+ * parts) and pass the merged list to "remap" at once. Nothing to do when
+ * no pid has NCCL's verbs open or uses UCX (an older library answers "err
+ * unknown command"). */
 static int local_exchange(const int *pids, int n, char *remap, size_t len)
 {
     char rep[GPUSHARE_REPLY_MAX];
     int any = 0;
     for (int i = 0; i < n && !any; i++) {
-        int d = 0;
-        any = ctl_rep(pids[i], "ibv", rep, sizeof(rep), 1) == 0 && sscanf(rep, "ok ibv %d", &d) == 1 && d > 0;
+        /* Skip an absent shim and commands an older shim lacks.
+         * A failed count must not let a rank resume without its map. */
+        const char *probes[] = { "ibv", "ucx" };
+        for (int k = 0; k < 2 && !any; k++) {
+            int r = ctl_rep(pids[i], probes[k], rep, sizeof(rep), 1);
+            if (r == 1) break;
+            if (r == -3) continue;
+            char kind[4];
+            int d;
+            if (r < 0 || sscanf(rep, "ok %3s %d", kind, &d) != 2 || strcmp(kind, probes[k]) || d < 0) {
+                fprintf(stderr, "pid=%d: cannot determine whether %s needs a local exchange\n", pids[i], probes[k]);
+                return -1;
+            }
+            any = d > 0;
+        }
     }
     if (!any) return 0;
     char path[64];
@@ -1589,7 +1629,7 @@ static int local_exchange(const int *pids, int n, char *remap, size_t len)
  * drives the nodes, and pass it to "remap". */
 static int fabric_exchange(const int *pids, int n, char *remap, size_t len)
 {
-    char in[512], out[512], part[600], name[32], cmd[700], line[300];
+    char in[512], out[512], part[600], name[32], cmd[700], buf[4096];
     snprintf(in, sizeof(in), "%s/in", fabric_dir);
     snprintf(out, sizeof(out), "%s/out", fabric_dir);
     /* The session directory belongs to the workload's user, and this tool
@@ -1606,35 +1646,60 @@ static int fabric_exchange(const int *pids, int n, char *remap, size_t len)
         close(dfd);
         return -1;
     }
-    int nh = 0;
+    long long nh = 0;
     for (int i = 0; i < n; i++) {
         snprintf(name, sizeof(name), "out.%d", pids[i]);
         snprintf(part, sizeof(part), "%s/%s", fabric_dir, name);
         snprintf(cmd, sizeof(cmd), "fabmap %s", part);
-        if (ctl(pids[i], cmd) < 0) {
+        char rep[GPUSHARE_REPLY_MAX];
+        int r = ctl_rep(pids[i], cmd, rep, sizeof(rep), 0);
+        if (r == 1) continue;  /* no control socket, no part */
+        if (!r) {
+            /* Even a rank with zero rows writes a regular file. Never
+             * publish a partial exchange, or block on a substituted FIFO. */
+            int pfd = openat(dfd, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+            struct stat st;
+            FILE *f = pfd >= 0 && !fstat(pfd, &st) && S_ISREG(st.st_mode) ? fdopen(pfd, "r") : NULL;
+            if (!f) {
+                if (pfd >= 0) close(pfd);
+                r = -1;
+            } else {
+                /* Old shims reported just handles, then also verbs.
+                 * A clean EOF alone does not prove every row made it. */
+                long long handles = 0, verbs = 0, ucx = 0, before = nh;
+                int end = 0, complete = 1;
+                sscanf(rep, "ok %10lld fabric handle(s)%n, %10lld verbs line(s)%n, %10lld UCX line(s)%n",
+                       &handles, &end, &verbs, &end, &ucx, &end);
+                if (!end || rep[end] || handles < 0 || verbs < 0 || ucx < 0) r = -1;
+                size_t got;
+                while (!r && (got = fread(buf, 1, sizeof(buf), f)) != 0) {
+                    if (memchr(buf, 0, got) || fwrite(buf, 1, got, o) != got) { r = -1; break; }
+                    for (size_t j = 0; j < got; j++) nh += buf[j] == '\n';
+                    complete = buf[got - 1] == '\n';
+                }
+                if (ferror(f) || !feof(f) || ferror(o) || !complete || nh - before != handles + verbs + ucx) r = -1;
+                if (fclose(f)) r = -1;
+            }
+            if (r) fprintf(stderr, "cannot copy the complete fabric map from %s\n", part);
+        }
+        unlinkat(dfd, name, 0);
+        if (r < 0) {
             fclose(o);
-            unlinkat(dfd, name, 0);
             unlinkat(dfd, "out.tmp", 0);
             close(dfd);
             return -1;
         }
-        int pfd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        FILE *f = pfd < 0 ? NULL : fdopen(pfd, "r");
-        if (!f && pfd >= 0) close(pfd);
-        while (f && fgets(line, sizeof(line), f)) { fputs(line, o); nh++; }
-        if (f) fclose(f);
-        unlinkat(dfd, name, 0);
     }
     int r = fclose(o) != 0 || renameat(dfd, "out.tmp", dfd, "out") != 0 ? -1 : 0;
     if (r < 0) fprintf(stderr, "%s: %s\n", out, strerror(errno)), unlinkat(dfd, "out.tmp", 0);
     close(dfd);
     if (r < 0) return -1;
     if (fabric_dir == local_dir) {  /* local_exchange: every peer is here */
-        printf("verbs map: %d line(s) in %s\n", nh, out);
+        printf("verbs and UCX map: %lld line(s) in %s\n", nh, out);
         snprintf(remap, len, "remap %s", out);
         return 0;
     }
-    printf("fabric map: %d handle(s) in %s; waiting for %s\n", nh, out, in);
+    printf("fabric map: %lld handle(s) in %s; waiting for %s\n", nh, out, in);
     for (int t = 0; access(in, R_OK) != 0; t++) {
         if (t >= 6000) { fprintf(stderr, "no %s after 600 s\n", in); return -1; }
         usleep(100000);
@@ -1647,7 +1712,7 @@ static int fabric_exchange(const int *pids, int n, char *remap, size_t len)
 
 /* TOOL_HOOK (defined before finish_result): "locked" in suspend and in a
  * resume with no holder, between the run lock and the markers' check
- * under it; "checked" and "send" in signal_holder, after the caller
+ * under it; "checked" and "send" in signal_holder_locked, after the caller
  * checked the group, and before the signal; "sent" after it, before the
  * reply is read; "mismatch" when the reply read is not this request's;
  * "preflight" in the holder between its state read of a pid and the
@@ -1986,12 +2051,14 @@ static int resume_unheld(const int *pids, int n)
     if (remap_all(pids, n) < 0) {
         set_result("failed", "suspended", "remap");
         /* Restored and unlocked, but shared mappings are missing: running
-         * would fault on them. Stay frozen; re-run resume. A pid not
+         * would fault on them. Stay frozen; re-run resume (unless a
+         * process must be replaced: then no re-run can help). A pid not
          * stopped again runs without them: unknown. */
         for (int i = 0; i < n; i++)
             if (signal_target(pids[i], SIGSTOP) < 0) set_result("failed", "unknown", "remap");
         thaw_all(fz, n);
-        fprintf(stderr, "remap failed; pids left SIGSTOPped\n");
+        fprintf(stderr, "remap failed; pids left SIGSTOPped%s\n",
+                __atomic_load_n(&must_replace, __ATOMIC_SEQ_CST) ? REPLACE_NOTE : "");
         free(fz);
         return -1;
     }
@@ -2016,7 +2083,8 @@ out:
         for (int i = 0; i < n; i++)
             if (signal_target(pids[i], SIGSTOP) < 0) set_result("failed", "unknown", res_class);
         thaw_all(fz, n);
-        fprintf(stderr, "resume failed; pids left SIGSTOPped (re-run resume)\n");
+        fprintf(stderr, "resume failed; pids left SIGSTOPped%s\n",
+                __atomic_load_n(&must_replace, __ATOMIC_SEQ_CST) ? REPLACE_NOTE : " (re-run resume)");
     }
     free(fz);
     return rc;
@@ -2041,7 +2109,10 @@ static int void_pid(int pid, const struct frozen *f, int rollback)
     char cmd[32], rep[GPUSHARE_REPLY_MAX] = "";
     snprintf(cmd, sizeof(cmd), "void %d%s", f->keep, rollback ? " rollback" : "");
     int r = ctl_rep(pid, cmd, rep, sizeof(rep), 0);
-    return r == 0 || r == 1 || (rollback && void_unarmed_refusal(rep)) ? 0 : -1;
+    if (r == 0 || r == 1 || (rollback && void_unarmed_refusal(rep))) return 0;
+    /* Voided, keeper gone, but RDMA left that the dump cannot take (R2):
+     * the capture rolls back. */
+    return !strncmp(rep, GPUSHARE_RDMA_LEFT, strlen(GPUSHARE_RDMA_LEFT)) ? -2 : -1;
 }
 
 /* Quiesced, before the memory guard, the vote and any "release": every
@@ -2089,7 +2160,7 @@ static int void_all(const int *pids, int n)
             int c = ctl_rep(pids[i], "void 0 rollback", rep, sizeof(rep), 0);
             r = c == 1 || (c == 0 && !strcmp(rep, "ok not released")) || void_unarmed_refusal(rep) ? 0 : -1;
         }
-        if (r < 0) return -1;
+        if (r == -1) return -1;  /* -2, RDMA left (R2): voided all the same, and this is a rollback */
     }
     return 0;
 }
@@ -2120,7 +2191,12 @@ static int void_before_undo(const int *pids, int n, int shared)
 static void undo(const int *pids, int n, int locked, int shared, const char *outcome, const char *cls)
 {
     int bad = locked ? rollback(pids, n) : 0;
+    /* --sync-open: the other nodes may roll back too, each binding its
+     * share of the multicast memory at its resume after its own handle
+     * list came: hold the launches until every node has (open_synced). */
+    sync_gate = shared && sync_open_ms;
     if (shared && remap_all(pids, n) < 0) bad++;
+    else if (sync_gate && open_synced(pids, n) < 0) bad++;
     if (bad) fprintf(stderr, "suspend failed and so did the rollback: the workload may be stuck (errors above)\n");
     else fprintf(stderr, "suspend failed; rolled back, the workload runs as before\n");
     if (bad) set_result("failed", "suspended", "rollback");
@@ -3171,13 +3247,26 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
             goto out;
         }
     }
+    int rdma_left = 0;
     for (int i = 0; shared && i < n; i++) {
-        if (void_pid(pids[i], &fz[i], 0) < 0) {
+        int v = void_pid(pids[i], &fz[i], 0);
+        if (v == -2) {
+            /* Voided, but RDMA the dump cannot take is left (a verbs file
+             * opened after "release", say): the rest are voided too, then
+             * the capture rolls back, as after a failed release. */
+            printf("pid=%d: RDMA left at \"void\" (above): not checkpointed, rolling back\n", pids[i]);
+            rdma_left = 1;
+        } else if (v < 0) {
             thaw_all(fz, n);
             fprintf(stderr, VOID_FAILED);
             set_result("failed", "unknown", "rollback");
             goto out;
         }
+    }
+    if (rdma_left) {
+        thaw_all(fz, n);
+        undo(pids, n, 1, shared, "failed", "release");
+        goto out;
     }
     for (int i = 0; i < n; i++) {
         /* Its references would pin the freed memory in the checkpoint, and
@@ -3315,7 +3404,10 @@ out:;
         for (int i = 0; i < n; i++) pid_is_target(pids[i]);
         if (!ids_lost() && full_restore(pids, n) == 0 && remap_all(pids, n) >= 0) break;
         /* Stay frozen (and locked): a thawed CHECKPOINTED process would crash. */
-        publish_reply(rid, "resume", ids_lost() ? "lost" : "fail", pids[0]);
+        /* "replace": the CUDA restore may have run (a UCX load failed
+         * after it); no re-run can help. */
+        publish_reply(rid, "resume", ids_lost() ? "lost" : __atomic_load_n(&must_replace, __ATOMIC_SEQ_CST) ? "replace" : "fail",
+                      pids[0]);
     }
     thaw_all(fz, n);
     printf("thawed all pids\n");
@@ -3433,7 +3525,7 @@ static int suspend(const int *pids, int n, unsigned timeout_ms)
     return 0;
 }
 
-static int signal_holder(const int *pids, int sig, unsigned timeout_s, int vh, unsigned long long vhs);
+static int signal_holder(const int *pids, int n, int sig, unsigned timeout_s, int vh, unsigned long long vhs);
 
 /* The one holder of the group pids: 1 with *h, *hs (its pid and start
  * time) if pids[0] has a marker and every pid one of the same holder, and
@@ -3495,7 +3587,7 @@ static int resume(const int *pids, int n, unsigned timeout_s)
         /* The stop failed after the suspend: the holder resumes and opens
          * at once, so the caller learns this node was not held. */
         if (sync_open_ms) printf("sync-open: only after stop; " SYNC_OPEN_UNSYNCED "\n"), res_unsynced = 1;
-        return signal_holder(pids, SIGUSR1, timeout_s, h, hs);
+        return signal_holder(pids, n, SIGUSR1, timeout_s, h, hs);
     }
     /* No holder: no other run may be suspending these pids meanwhile. */
     if (pids_lock(pids, n) < 0) return -1;
@@ -3531,7 +3623,7 @@ static int resume(const int *pids, int n, unsigned timeout_s)
  * holder is not signalled at all. The request carries a random id (the
  * signal's value); its reply, req-<id>.reply, says the operation and the
  * id, and only this caller reads and removes it. */
-static int signal_holder(const int *pids, int sig, unsigned timeout_s, int vh, unsigned long long vhs)
+static int signal_holder_locked(const int *pids, int sig, unsigned timeout_s, int vh, unsigned long long vhs)
 {
     const char *op = sig == SIGUSR2 ? "stop" : "resume";
     char path[256], reply[64], log[256];
@@ -3657,6 +3749,13 @@ static int signal_holder(const int *pids, int sig, unsigned timeout_s, int vh, u
         set_result("failed", "unknown", "state");
         return -1;
     }
+    if (!strcmp(word, "replace")) {
+        /* The CUDA restore may have run (a UCX load failed after it): no
+         * CUDA state is claimed. */
+        fprintf(stderr, "holder reported failure; pids stay frozen" REPLACE_NOTE "\n");
+        set_result("failed", "unknown", "restore");
+        return -1;
+    }
     if (strcmp(word, "ok") != 0) {
         /* A stop not confirmed: the holder has detached and exited, and a
          * pid may run; no holder keeps the freeze. A failed resume: the
@@ -3669,6 +3768,37 @@ static int signal_holder(const int *pids, int sig, unsigned timeout_s, int vh, u
         return -1;
     }
     return 0;
+}
+
+/* Standard signals can coalesce, losing a request id. Allow one caller
+ * from the identity check through the reply. group_holder checked the
+ * whole group, so even callers listing its members in another order lock
+ * the same marker. The next holder writes a new marker. A caller that
+ * exits or times out leaves no lock behind. */
+static int signal_holder(const int *pids, int n, int sig, unsigned timeout_s, int vh, unsigned long long vhs)
+{
+    int first = pids[0];
+    for (int i = 1; i < n; i++)
+        if (pids[i] < first) first = pids[i];
+    char path[64];
+    state_path(path, sizeof(path), first, "holder");
+    int fd = state_open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
+        int e = errno;
+        fprintf(stderr, "cannot open holder marker %s: %s\n", path, strerror(e));
+        set_result("refused", "unknown", e == ENOENT ? "holder" : "state");
+        return -1;
+    }
+    if (try_state_lock(fd) != 0) {
+        int e = errno;
+        close(fd);
+        fprintf(stderr, "cannot lock holder marker %s: %s\n", path, strerror(e));
+        set_result("refused", "unknown", e == EWOULDBLOCK ? "busy" : "internal");
+        return -1;
+    }
+    int r = signal_holder_locked(pids, sig, timeout_s, vh, vhs);
+    close(fd);
+    return r;
 }
 
 static int parse_pid(const char *s, int *out)
@@ -3907,7 +4037,8 @@ static void usage(const char *prog)
         "         fabric handles to DIR/out and wait for DIR/in, all nodes' out merged\n"
         "--hold-gate: (resume after CRIU restore) thaw with GPU launches held until open\n"
         "--sync-open MS: (resume after stop, with --fabric-map) hold the GPU launches,\n"
-        "         write DIR/resumed and open on DIR/o, or anyway after MS\n"
+        "         write DIR/resumed and open on DIR/o, or anyway after MS; (suspend) the\n"
+        "         same for its rollback after a release\n"
         "--memory-vote MS: (suspend, with --fabric-map) after release and the lock, vote on\n"
         "         host memory in DIR/m (the driver claims it as DIR/mc) and wait for DIR/md; on abort\n"
         "         roll back with the launches held until every node resumed\n"
@@ -4014,8 +4145,8 @@ static int run(int argc, char **argv)
         fprintf(stderr, "--memory-vote goes with --fabric-map and suspend\n");
         return 1;
     }
-    if (sync_open_ms && (argi >= argc || strcmp(argv[argi], "resume"))) {
-        fprintf(stderr, "--sync-open goes with resume\n");
+    if (sync_open_ms && (argi >= argc || (strcmp(argv[argi], "resume") && strcmp(argv[argi], "suspend")))) {
+        fprintf(stderr, "--sync-open goes with resume or suspend\n");
         return 1;
     }
 
@@ -4120,7 +4251,7 @@ static int run(int argc, char **argv)
             fprintf(stderr, "pid=%d is not suspended (no holder marker)\n", pids[0]);
             set_result("refused", "unknown", "holder");
         }
-        failures = g <= 0 || signal_holder(pids, SIGUSR2, 60, h, hs) < 0;
+        failures = g <= 0 || signal_holder(pids, n, SIGUSR2, 60, h, hs) < 0;
         free(pids);
         return failures;
     }

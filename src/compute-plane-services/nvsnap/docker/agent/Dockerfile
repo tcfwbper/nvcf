@@ -45,7 +45,7 @@ RUN gcc -O2 -o /src/nvsnap-cuda-checkpoint /src/nvsnap-cuda-checkpoint.c \
 # at the x86_64 target and cannot be read when building for arm64).
 FROM --platform=$BUILDPLATFORM nvidia/cuda:13.0.3-devel-ubuntu22.04 AS cuda-headers
 FROM rockylinux:8 AS gpushare-builder
-RUN dnf -y install gcc make rdma-core-devel && dnf clean all
+RUN dnf -y install gcc make rdma-core-devel ucx-devel && dnf clean all
 COPY --from=cuda-headers /usr/local/cuda/include/cuda.h /cuda/include/cuda.h
 COPY --from=cuda-headers /usr/local/cuda/include/nvml.h /cuda/include/nvml.h
 # Sources only: binaries from a local build would look up to date to make

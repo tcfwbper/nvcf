@@ -42,16 +42,19 @@ const (
 	// a workload healthy; off the fabric path, a process holding fabric
 	// memory of another node is refused at capture and runs on.
 	GPUShareFabricAnnotation = "nvsnap.io/gpushare-fabric"
-	// GPUShareIBVAnnotation ("true") sets NCCL_IBVERBS_LIB to
-	// libnvsnap_ibv.so in each GPU container that gets the gpushare library
-	// (nvsnap.io/gpushare, gpusharePatches) and does not set that variable
-	// in its env, so that a pod whose NCCL uses RDMA (IB or RoCE) can be
-	// captured: the library destroys NCCL's RDMA state before the checkpoint
-	// and creates it again after the restore (docs/design/GPUSHARE.md).
-	// "false" opts a pod out of Mutator.GPUShareIBVByDefault; unset follows
-	// it (off unless the chart sets webhook.gpushareIBV), except in a
-	// container whose envFrom may set the variable (admission does not read
-	// ConfigMaps or Secrets): only "true" overrides that. A container that
+	// GPUShareIBVAnnotation ("false") opts a pod out of NVSNAP_IBV_LIB set
+	// to libnvsnap_ibv.so, which every GPU container that gets the
+	// gpushare library (nvsnap.io/gpushare, gpusharePatches) and does not
+	// set NCCL_IBVERBS_LIB in its env otherwise gets, with no cluster
+	// switch, so that a pod whose NCCL uses RDMA (IB
+	// or RoCE) can be captured: the library destroys NCCL's RDMA state
+	// before the checkpoint and creates it again after the restore
+	// (docs/design/GPUSHARE.md). The preloaded library hands that path to
+	// NCCL for its dlopen of the default verbs names; it never sets
+	// NCCL_IBVERBS_LIB, so an image's or NCCL_CONF_FILE's value wins; a container
+	// whose envFrom may set the variable (admission does not read
+	// ConfigMaps or Secrets) is skipped. "true" sets NCCL_IBVERBS_LIB itself,
+	// over the image's value and envFrom's. A container that
 	// already mounts something other than the selected node bundle at
 	// /nvsnap gets no path, annotated or not: a library that is not there
 	// would turn NCCL's RDMA off.
@@ -83,6 +86,12 @@ const (
 	gpusharePodUIDEnv   = "NVSNAP_POD_UID"
 	gpushareFabricEnv   = "NVSNAP_GPUSHARE_FABRIC"
 	ncclIBVerbsLibEnv   = "NCCL_IBVERBS_LIB"
+	// gpushareIBVLibEnv carries GPUShareIBVLibPath for a pod not annotated
+	// nvsnap.io/gpushare-ibv. The preloaded library reads it for NCCL's
+	// dlopen of the default verbs names (gpushare.c ibv_redirect): a
+	// NCCL_IBVERBS_LIB in the pod's env would replace one the image sets,
+	// which admission cannot see.
+	gpushareIBVLibEnv = "NVSNAP_IBV_LIB"
 
 	// NIXLPauseAnnotation opts a gpushare pod in to nixl-pause when it is
 	// "true" and webhook.nixlPause.enabled is on (default off; alone, the
@@ -183,8 +192,8 @@ func (m *Mutator) gpushareMode(ctx context.Context, pod *corev1.Pod) (wanted, fa
 }
 
 // gpushareIBV reports whether a pod under the library gets NCCL pointed at
-// the bundled verbs library: its nvsnap.io/gpushare-ibv annotation
-// (explicit), or GPUShareIBVByDefault when it has none.
+// the bundled verbs library: always, unless its nvsnap.io/gpushare-ibv
+// annotation is "false"; explicit when the annotation is set.
 func (m *Mutator) gpushareIBV(pod *corev1.Pod) (on, explicit bool) {
 	switch pod.Annotations[GPUShareIBVAnnotation] {
 	case "true":
@@ -192,7 +201,7 @@ func (m *Mutator) gpushareIBV(pod *corev1.Pod) (on, explicit bool) {
 	case "false":
 		return false, true
 	}
-	return m.GPUShareIBVByDefault, false
+	return true, false
 }
 
 // envFromMaySet reports whether one of c's envFrom sources could set name:
@@ -492,16 +501,26 @@ func (m *Mutator) gpusharePatches(ctx context.Context, pod *corev1.Pod) []PatchO
 			vars = append(vars, corev1.EnvVar{Name: gpushareFabricEnv, Value: "1"})
 		}
 		// NCCL's own choice of verbs library wins: then its RDMA state stays
-		// as before, and a capture of the pod is refused. A choice an envFrom
-		// source may make wins over the default, not over the annotation.
+		// as before, and a capture of the pod is refused. So does one the
+		// image sets, which admission cannot see: an unannotated pod gets
+		// the path in gpushareIBVLibEnv, never in NCCL_IBVERBS_LIB. A choice an envFrom
+		// source may make wins when the pod is not annotated, not over the
+		// annotation "true".
 		// The path goes only where the bundle that has it is mounted.
-		if ibv && !hasEnv(c, ncclIBVerbsLibEnv) && (ibvExplicit || !envFromMaySet(c, ncclIBVerbsLibEnv)) {
+		// A value the operator configured for the pod (webhook.debugEnv) also
+		// wins: debugEnvPatches sets it after this.
+		if ibv && !hasEnv(c, ncclIBVerbsLibEnv) && !m.debugEnvSets(pod, ncclIBVerbsLibEnv) &&
+			(ibvExplicit || !envFromMaySet(c, ncclIBVerbsLibEnv)) {
 			if libMountedAt[i] && !m.mountsBundle(pod, c) {
 				m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).WithField("container", c.Name).
 					Warn("gpushare: the container mounts something other than the node bundle at " + nvsnapToolsMountPath +
 						"; not pointing NCCL at " + GPUShareIBVLibPath + ", so a capture of it is refused if NCCL uses RDMA")
-			} else {
+			} else if ibvExplicit {
+				// The pod owner asked for it: over the image's too.
 				vars = append(vars, corev1.EnvVar{Name: ncclIBVerbsLibEnv, Value: GPUShareIBVLibPath})
+			} else {
+				// The image's own NCCL_IBVERBS_LIB, if it sets one, wins.
+				vars = append(vars, corev1.EnvVar{Name: gpushareIBVLibEnv, Value: GPUShareIBVLibPath})
 			}
 		}
 		if nixlPause {

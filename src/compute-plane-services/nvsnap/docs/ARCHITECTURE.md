@@ -215,6 +215,10 @@ checkpoint and re-creates it at the same virtual addresses after restore, so
 pointers and captured CUDA graphs stay valid. `nvsnap-gpu-suspend` drives it.
 Across nodes, the members' tools vote on the quiesce and exchange fabric
 handles through the agents (`internal/agent/gpushare_fabric.go`).
+When the source resumes, including after a failed move, `fabricOpener`
+sends `open` only once every GPU member has reported resumed. A missed
+poll cannot exclude a member from this wait.
+
 The shim never hides fabric support: the workload sees
 `CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED` as the driver reports it,
 and its fabric creates reach the driver. What cannot be checkpointed is
@@ -237,7 +241,8 @@ would not fit the container's memory (`plan_guard` in
 
 RDMA devices block a capture (the preflight's `rdma` check), with one
 exception: a process that maps `libnvsnap_ibv.so`, the verbs library the
-webhook gives NCCL (`webhook.gpushareIBV` or `nvsnap.io/gpushare-ibv`),
+webhook gives NCCL by default in pods under the library (the exceptions, including the opt-out annotation, are in
+[design/GPUSHARE.md](design/GPUSHARE.md), "NCCL over InfiniBand or RoCE"),
 only warns. That library releases NCCL's RDMA state at `release` and
 creates it again at `load`. At `remap`, `nvsnap_ibv_connect` reconnects
 NCCL's queue pairs with their peers' new numbers. When it has queue pairs
@@ -263,6 +268,21 @@ other devices before anything stops, and the workload runs on
 uncaptured. A mapping of a device NCCL also has open, left without a file
 of its own, cannot be told from NCCL's and is not refused: the dump fails
 on it, and the capture rolls back.
+
+At `load`, the library opens each RDMA device NCCL used again: by name
+when every one is there, otherwise by its position in PCI order, and only
+with proof that the position is the same NIC (`reopen_name` in
+`nvsnap_ibv.c`). Two of NCCL's devices never end on one NIC: a name another
+rail still holds is refused before it opens, and the devices opened are
+compared by name and node GUID (`nvsnap_ibv_restore`). A device the
+`release` could not close stays open. When the attempt creates objects on
+it again, it gets the same port and GID checks as a device the attempt
+opened, but not the positional port-count check, since it did not move.
+Each attempt is atomic: one that fails or refuses destroys what it created
+and closes what it opened (`undo_attempt`). If that cleanup itself fails,
+every later `load` of the process refuses, and the pod starts from the
+cache directory. See
+[design/GPUSHARE.md](design/GPUSHARE.md#nccl-over-infiniband-or-roce).
 
 The full description, limits and validation are in
 [design/GPUSHARE.md](design/GPUSHARE.md); the sources are under

@@ -119,11 +119,8 @@ func compatFixture(t *testing.T, release, name string) []byte {
 //     recorded, has no gpushareSyncOpen) does not hold its resume, even
 //     with a tool that has --sync-open: that driver never answers;
 //   - an omitted or false field is the same; only true holds;
-//   - this driver's request for a dump that does not resume in place is
-//     the released request, byte for byte in its fields (the field is
-//     omitted), so a released member is asked nothing new; for an in-place
-//     one, the only new field is gpushareSyncOpen, which a released member
-//     ignores (its decoder takes unknown fields; checked in that tree).
+//   - the only new field on either kind of dump is gpushareSyncOpen,
+//     which a released member ignores.
 func TestSyncOpen_ReleasedDriverAndRollback(t *testing.T) {
 	log := logrus.NewEntry(logrus.New())
 	tool := "--sync-open MS: (suspend, with --fabric-map) ..."
@@ -158,7 +155,7 @@ func TestSyncOpen_ReleasedDriverAndRollback(t *testing.T) {
 	}
 	for _, leaveRunning := range []bool{false, true} {
 		m := CheckpointRequest{Namespace: "ns", PodName: "a", LeaveRunning: leaveRunning,
-			GPUShareFabricSession: "s1", GPUShareGroupSize: 2, GroupFreeze: true, GPUShareSyncOpen: leaveRunning}
+			GPUShareFabricSession: "s1", GPUShareGroupSize: 2, GroupFreeze: true, GPUShareSyncOpen: true}
 		b, err := json.Marshal(m)
 		if err != nil {
 			t.Fatal(err)
@@ -168,15 +165,14 @@ func TestSyncOpen_ReleasedDriverAndRollback(t *testing.T) {
 			t.Fatal(err)
 		}
 		for k := range now {
-			if _, ok := rel[k]; !ok && !(k == "gpushareSyncOpen" && leaveRunning) {
+			if _, ok := rel[k]; !ok && k != "gpushareSyncOpen" {
 				t.Errorf("leaveRunning=%v: field %q is new to a released member", leaveRunning, k)
 			}
 		}
 	}
 }
 
-// A suspend holds the in-place resume's GPU launches (--sync-open) only in
-// place, across nodes, when the driver runs the open phase, with a tool that
+// The source holds GPU launches on resume or rollback across nodes when the driver runs the open phase, with a tool that
 // has the option, and then declares it to the driver before the suspend.
 // Rolling upgrade: an older driver omits the request field, so a newer
 // member resumes at once; an older member ignores the field and never
@@ -196,7 +192,8 @@ func TestSyncOpenFor(t *testing.T) {
 		{"older driver, new tool", true, false, true, tool, 0},
 		{"new driver, older tool", true, true, true, "--hold-gate --fabric-map DIR", 0},
 		{"older driver and tool", true, false, true, "--hold-gate --fabric-map DIR", 0},
-		{"dump for a move", false, true, true, tool, 0},
+		{"dump for a move", false, true, true, tool, gpushareSyncOpenWait},
+		{"move with old driver", false, false, true, tool, 0},
 		{"one node", true, true, false, tool, 0},
 	} {
 		var f *fabricSessionDir

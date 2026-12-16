@@ -1179,6 +1179,71 @@ class ResultLine(unittest.TestCase):
                 self.assertTrue(self.marker(d))
         self.result(self.run_tool(tool, "resume", str(self.pid), str(other)), "resume", "ok", "resumed", "none")
 
+    def test_interrupted_holder_lock_keeps_the_holder_available(self):
+        tool, d = self.own_state_dir_tool(hook=True)
+        pid = str(self.pid)
+        self.addCleanup(self.run_tool, tool, "resume", pid)
+        self.result(self.run_tool(tool, "suspend", pid), "suspend", "ok", "suspended", "none")
+        for verb in ("resume", "stop"):
+            p = self.env_run(tool, verb, pid, HOOK_FLOCK_EINTR="50")
+            self.result(p, verb, "refused", "unknown", "internal")
+            self.assertTrue(self.marker(d))
+        p = self.env_run(tool, "resume", pid, HOOK_FLOCK_EINTR="1")
+        self.result(p, "resume", "ok", "resumed", "none")
+        self.assertFalse(self.marker(d))
+
+    def test_one_signal_at_a_time_for_a_held_group(self):
+        # SIGUSR1 is a standard signal. Two sends can succeed while the
+        # holder receives only one request id. Exercise both sides of
+        # the send, including callers naming the group in reverse order.
+        other = self.good_rank()
+        tool, d = self.own_state_dir_tool(hook=True)
+        pids = [str(self.pid), str(other)]
+        ready, send, acting, finish, duplicate = [os.path.join(d, "..", name)
+                                                for name in ("ready", "send", "acting", "finish", "duplicate")]
+        s = self.env_run(tool, "suspend", *pids, HOOK_TOUCH_AT="unlink", HOOK_TOUCH_FILE=acting,
+                         HOOK_WAIT_AT="unlink", HOOK_WAIT_FILE=finish)
+        self.result(s, "suspend", "ok", "suspended", "none")
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE="0",
+                   HOOK_TOUCH_AT="send", HOOK_TOUCH_FILE=ready, HOOK_WAIT_AT="send", HOOK_WAIT_FILE=send)
+        with subprocess.Popen([tool, "resume", *pids], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) as first:
+            try:
+                for phase in (ready, acting):
+                    self.wait_for(phase)
+                    for verb in ("resume", "stop"):
+                        try:
+                            second = self.env_run(tool, verb, *reversed(pids), timeout=3,
+                                                  HOOK_TOUCH_AT="sent", HOOK_TOUCH_FILE=duplicate)
+                        finally:
+                            self.assertFalse(os.path.exists(duplicate), "a second caller signalled a busy holder")
+                        self.result(second, verb, "refused", "unknown", "busy")
+                    open(send, "w").close()
+                open(finish, "w").close()
+                out, err = first.communicate(timeout=20)
+                self.result(subprocess.CompletedProcess(first.args, first.returncode, out, err), "resume",
+                            "ok", "resumed", "none")
+            finally:
+                if first.poll() is None:
+                    first.kill()
+                open(finish, "w").close()
+        self.assertFalse(self.marker(d))
+        self.assertEqual([name for name in os.listdir(d) if ".reply" in name], [])
+
+    def test_a_killed_caller_before_send_does_not_block_a_retry(self):
+        tool, d = self.own_state_dir_tool(hook=True)
+        self.result(self.run_tool(tool, "suspend", str(self.pid)), "suspend", "ok", "suspended", "none")
+        ready = os.path.join(d, "..", "ready")
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE="0", HOOK_TOUCH_AT="send",
+                   HOOK_TOUCH_FILE=ready, HOOK_WAIT_AT="send", HOOK_WAIT_FILE=ready + ".go")
+        with subprocess.Popen([tool, "stop", str(self.pid)], env=env, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as first:
+            try:
+                self.wait_for(ready)
+            finally:
+                first.kill()
+        self.result(self.run_tool(tool, "resume", str(self.pid)), "resume", "ok", "resumed", "none")
+
     def test_group_named_in_another_order_gets_its_reply(self):
         # CodeRabbit (#4189, T5): after "suspend A B", "resume B A" was
         # carried out, but the caller waited for B's result while the

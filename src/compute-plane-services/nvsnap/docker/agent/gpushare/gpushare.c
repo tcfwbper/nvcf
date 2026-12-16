@@ -71,6 +71,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <unistd.h>
 
 #include "gpushare.h"
+#include "nvsnap_ucx.h"
 #include "nocancel.h"
 
 #define MAX_ACC 8
@@ -118,6 +119,38 @@ static void logf_(const char *fmt, ...)
 
 typedef void *(*dlsym_fn)(void *, const char *);
 static dlsym_fn real_dlsym_fn;
+/* Device memory lists live, plus creates under way: one count, so one load
+ * sees a create and the list it makes. See ucp_device_local_mem_list_create. */
+static int ucx_dev_live;
+/* A child cannot pass a parent's stand-in or request through to UCX.
+ * Sticky across further forks, even after the tables have been detached. */
+static int ux_inherited;
+/* Lists this process has made, ever (released ones included): after a
+ * rebuild every create fails before it reaches UCX, so none is made then. */
+static int ucx_dev_made;
+
+/* UCX's GPU-device API (see ucp_device_local_mem_list_create): GPU kernels
+ * hold NIC handles that no release can take back. 1 (reply set) while a
+ * device memory list is live, or once the process has made one, for
+ * good (a capture needs a quiesce that passes, so no rebuild follows):
+ * after a rebuild every create fails (its parameters hold handles this library
+ * does not map), so a process that makes its lists again after a restore
+ * (as it made them before) would be restored "ok" and then break. It is
+ * not captured. */
+static int ucx_dev_refused(char *reply, size_t n)
+{
+    int dl = __atomic_load_n(&ucx_dev_live, __ATOMIC_SEQ_CST);
+    int made = __atomic_load_n(&ucx_dev_made, __ATOMIC_SEQ_CST);
+    if (dl <= 0 && !made) return 0;
+    if (dl > 0)
+        snprintf(reply, n, "err UCX's GPU-device API is in use (%d device memory list(s)): GPU kernels hold NIC "
+                 "handles that no release can take back", dl);
+    else
+        snprintf(reply, n, "err UCX's GPU-device API was used (%d device memory list(s) made, none live): a list "
+                 "made again after a restore could not be (its parameters hold UCX handles this library does not "
+                 "map)", made);
+    return 1;
+}
 
 /* glibc's dlsym (ours is exported over it), read atomically by every
  * caller. No lock and no pthread_once: a caller that waited on another
@@ -1041,7 +1074,11 @@ struct xdrop {
 };
 VEC(struct xdrop, xdrops);
 static unsigned long long next_id = 1;
-static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+/* Recursive: UCX's release and rebuild (nvsnap_ucx.c) run with it held, and
+ * UCX's memory detection calls CUDA functions this library wraps (e.g.
+ * cuMemRetainAllocationHandle) that take it. (The gated wrappers are handed
+ * out through cuGetProcAddress only; UCX's direct calls do not meet them.) */
+static pthread_mutex_t mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 
 /* Registry id for the allocation mapped at va (mu held); 0 (no id: ids
  * start at 1) if out of memory, and the process is marked. */
@@ -1816,6 +1853,37 @@ static void do_numa(char *reply, size_t n, const char *arg)
     } else {
         gnumas[i] = g;
         if (i == n_gnumas) n_gnumas++;
+        snprintf(reply, n, "ok");
+    }
+    pthread_mutex_unlock(&mu);
+}
+
+/* PCI bus ID by GPU UUID, from nvsnap-gpu-suspend ("gpubus"), for the
+ * same reason as the NUMA node: libnvsnap_ibv matches RDMA devices by
+ * their PCIe place relative to the GPUs (see ibv_gpus). */
+struct gbus { CUuuid u; char bus[32]; };
+static struct gbus gbuses[4 * MAX_DEV];
+static int n_gbuses;
+
+/* "gpubus <uuid hex> <PCI bus id>". */
+static void do_gpubus(char *reply, size_t n, const char *arg)
+{
+    struct gbus g;
+    const char *b = arg + 2 * sizeof(g.u.bytes);
+    if (strlen(arg) < 2 * sizeof(g.u.bytes) + 2 || hex_decode(arg, (unsigned char *)g.u.bytes, sizeof(g.u.bytes)) ||
+        *b != ' ' || !b[1] || strlen(b + 1) >= sizeof(g.bus) || strspn(b + 1, "0123456789abcdefABCDEF:.") != strlen(b + 1)) {
+        snprintf(reply, n, "err usage: gpubus <uuid hex> <PCI bus id>");
+        return;
+    }
+    snprintf(g.bus, sizeof(g.bus), "%s", b + 1);
+    if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
+    int i = 0;
+    while (i < n_gbuses && memcmp(gbuses[i].u.bytes, g.u.bytes, sizeof(g.u.bytes))) i++;
+    if (i == n_gbuses && n_gbuses == (int)(sizeof(gbuses) / sizeof(gbuses[0]))) {
+        snprintf(reply, n, "err gpubus: table full");
+    } else {
+        gbuses[i] = g;
+        if (i == n_gbuses) n_gbuses++;
         snprintf(reply, n, "ok");
     }
     pthread_mutex_unlock(&mu);
@@ -2942,8 +3010,9 @@ __attribute__((visibility("default"))) void nvsnap_gpushare_rdma_fd(int fd, int 
     slock(&rmu);
     for (int i = 0; i < n_rrefs; i++)
         if (rrefs[i].fd == fd) { old = rrefs[i].slot, ogen = rrefs[i].gen; DEL(rrefs, i); break; }
-    if (open) PUSH(rrefs, ((struct rref){ fd, slot < 0 ? -1 : slot, gen, slot == -3 ? ue : 0 }));
+    int lost = open && TRY_PUSH(rrefs, ((struct rref){ fd, slot < 0 ? -1 : slot, gen, slot == -3 ? ue : 0 }));
     pthread_mutex_unlock(&rmu);
+    if (lost) keep_drop(slot, gen);
     keep_drop(old, ogen);
 }
 
@@ -3157,7 +3226,10 @@ static int each_entry(const char *path, void (*fn)(const char *, int, void *), v
             o += e->reclen;
             if (e->name[0] != '.') fn(e->name, d, arg);
         }
+    /* rdma_task_one distinguishes a vanished task from a failed scan. */
+    int err = errno;
     close(d);
+    if (n < 0) errno = err;
     return n < 0 ? -1 : 0;
 }
 
@@ -3242,6 +3314,7 @@ static void void_one(const char *name, int dirfd, void *arg)
  * keeper drops every reference and exits. Takes neither mu nor kmu: a
  * frozen app thread may hold them. */
 static void refuse_unkept(char *reply, size_t n);
+static int rdma_fence_frozen(char *reply, size_t n);
 static void do_void(char *reply, size_t n, const char *arg)
 {
     /* void_all freezes every rank, even one whose release refused before
@@ -3316,8 +3389,15 @@ static void do_void(char *reply, size_t n, const char *arg)
         __atomic_store_n(&keep_tid, 0, __ATOMIC_SEQ_CST);
         __atomic_store_n(&kcmp_state, 0, __ATOMIC_SEQ_CST);
     }
+    /* Last, frozen: no RDMA file or mapping may be left for the dump (R2).
+     * What "void" is for is done (the copies voided, the keeper gone), so
+     * it disarms either way; RDMA left answers "err rdma-left: ...", on
+     * which the tool rolls the capture back (load, remap, resume), as after
+     * a failed release, instead of checkpointing. */
+    int left = rdma_fence_frozen(reply, n);
     __atomic_store_n(&void_armed, 0, __ATOMIC_SEQ_CST);
     kset(KS_NONE, kt ? "dropped by \"void\"" : NULL);
+    if (left) return;
     int k = snprintf(reply, n, "ok %d fd(s) the app kept of its exports pointed at /dev/null", v.nv);
     if (kt && state == -1 && k > 0 && (size_t)k < n)
         snprintf(reply + k, n - k, "; fd-identity-unverified (kcmp: %s): none voided, as before", strerror(kcmp_errno));
@@ -3408,6 +3488,7 @@ static void gate_open(void)
     pthread_cond_broadcast(&gate_cv);
     pthread_mutex_unlock(&gate_mu);
     ibv_unfence();
+    nvsnap_ucx_open();  /* UCX work held by a quiesce that went no further */
 }
 
 static int held;  /* "resume hold" left the gates closed for "open" */
@@ -3768,6 +3849,10 @@ static void hold_launches(void)
     pthread_cond_broadcast(&gate_cv);
     pthread_mutex_unlock(&gate_mu);
     ibv_unfence();  /* the kernels let through by "step" need NCCL's sends */
+    /* Launches only: UCX work a quiesce held runs again (NIXL's transfers
+     * through the tool's later rounds), unless "release" took UCX down or
+     * a rebuild holds it until its remap. */
+    nvsnap_ucx_unquiesce();
 }
 
 static void do_hold(char *reply, size_t n)
@@ -3845,10 +3930,72 @@ static struct {
     int (*connect)(const char *, char *, size_t), (*count)(void), (*fds)(int *, int);
     void (*open)(void);
     int (*doomed)(void), (*doom_if_fenced)(void);
+    void (*gpus)(int, const char (*)[32]);
 } ibv;
 
 /* NCCL's RDMA devices open through libnvsnap_ibv (0: none, or not loaded). */
 static int ibv_devices(void);
+
+/* Which open file an fd is, not only its number, is told with kcmp
+ * (KCMP_FILE): NCCL's RDMA files (nvsnap_ibv_fds) and the fds this process
+ * exported (exps). A seccomp profile can deny kcmp (RuntimeDefault does,
+ * without CAP_SYS_PTRACE): then nothing here can be told apart, and every
+ * check that needs it refuses, named (FD_IDENTITY_TEXT), instead of taking
+ * a file on its number alone. kcmp_deny_errno: the first denial, kept (the
+ * keeper's kcmp_errno is its own probe). */
+#define FD_IDENTITY_TEXT "fd-identity-unavailable"
+static int kcmp_deny_errno;
+
+/* 1: a and b are the same open file; 0: not (or one is closed); -1: kcmp
+ * was denied (kcmp_deny_errno set). */
+static int same_open_file(int a, int b)
+{
+    pid_t me = getpid();
+    long r = syscall(SYS_kcmp, me, me, KCMP_FILE, a, b);
+    if (r >= 0) return r == 0;
+    if (errno == EBADF) return 0;
+    int e = errno, was = 0;
+    if (__atomic_compare_exchange_n(&kcmp_deny_errno, &was, e, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        logf_(FD_IDENTITY_TEXT ": kcmp: %s: open files cannot be told apart; a capture of this process is refused",
+              strerror(e));
+    errno = e;
+    return -1;
+}
+
+/* libnvsnap_ibv lost proof of NCCL's RDMA files once (its list is -1):
+ * no capture of this process goes ahead, for its life, even once NCCL has
+ * closed every device. */
+static int ibv_tainted(void) { return ibv_devices() >= 0 && ibv.fds && ibv.fds(NULL, 0) < 0; }
+
+/* A capture check that needs kcmp, when it cannot be made, or after
+ * libnvsnap_ibv lost proof (ibv_tainted): 1 and the named refusal in
+ * reply. */
+static int fd_identity_refusal(char *reply, size_t n)
+{
+    if (ibv_tainted()) {
+        snprintf(reply, n, "err " FD_IDENTITY_TEXT " (NCCL's RDMA files were replaced behind its verbs library "
+                 "once): this process is never captured");
+        return 1;
+    }
+    /* kcmp denied when the keeper started: the approved fd-identity design
+     * (invariant 9) keeps main's behaviour there, recorded as
+     * fd-identity-unverified (the keeper's log, "void"'s reply), so a
+     * RuntimeDefault pod that captured before still captures. NCCL's
+     * files are told by number then (rref_ok), and release's fence counts
+     * every RDMA file with nothing left out, kcmp or not. kcmp that worked
+     * at the keeper's start and fails now refuses (fd-identity-unproven). */
+    if (__atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) == -1) return 0;
+    int e = __atomic_load_n(&kcmp_deny_errno, __ATOMIC_SEQ_CST);
+    if (!e) {
+        int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0 && same_open_file(fd, fd) < 0) e = errno;
+        if (fd >= 0) close(fd);
+    }
+    if (!e) return 0;
+    snprintf(reply, n, "err " FD_IDENTITY_TEXT " (kcmp denied: %s; a seccomp profile without it?): NCCL's RDMA files "
+             "and exported memory fds cannot be told from other files at the same numbers", strerror(e));
+    return 1;
+}
 
 /* A "quiesce" leaves NCCL's verbs calls held until "release" (see
  * nvsnap_ibv_fence): every path that lets the app run again without a
@@ -3859,6 +4006,29 @@ static void ibv_unfence(void)
     if (ibv_doomed_here) return;
     ibv_fenced_here = 0;
     if (ibv_devices() > 0) ibv.open();
+}
+
+/* Pass libnvsnap_ibv each device's PCI bus ID now, by ordinal, from
+ * "gpubus" (by the UUID the driver reports, the captured GPU's after a
+ * restore onto other GPUs): none when the tool sent none, -1 when any
+ * device has none (an incomplete list must not stand for the GPUs). */
+static void ibv_gpus(void)
+{
+    static char ids[MAX_DEV][32];
+    int nd = 0;
+    if (!ibv.gpus) return;
+    if (!n_gbuses) { ibv.gpus(0, NULL); return; }
+    if (CU(cuDeviceGetCount, &nd) != CUDA_SUCCESS || nd < 1 || nd > MAX_DEV) { ibv.gpus(-1, NULL); return; }
+    for (int j = 0; j < nd; j++) {
+        CUdevice d;
+        CUuuid u;
+        int i = 0;
+        if (CU(cuDeviceGet, &d, j) != CUDA_SUCCESS || CU(cuDeviceGetUuid, &u, d) != CUDA_SUCCESS) { ibv.gpus(-1, NULL); return; }
+        while (i < n_gbuses && memcmp(gbuses[i].u.bytes, u.bytes, sizeof(u.bytes))) i++;
+        if (i == n_gbuses) { ibv.gpus(-1, NULL); return; }
+        snprintf(ids[j], sizeof(ids[j]), "%s", gbuses[i].bus);
+    }
+    ibv.gpus(nd, (const char (*)[32])ids);
 }
 
 static int ibv_devices(void)
@@ -3879,6 +4049,9 @@ static int ibv_devices(void)
          * come after the fence (an older library reopens NCCL's calls). */
         *(void **)&ibv.doomed = real_dlsym()(h, "nvsnap_ibv_doomed");
         *(void **)&ibv.doom_if_fenced = real_dlsym()(h, "nvsnap_ibv_doom_if_fenced");
+        /* Optional: without it, the library reads the GPUs' bus IDs from
+         * the driver (and an older one matches by position with them). */
+        *(void **)&ibv.gpus = real_dlsym()(h, "nvsnap_ibv_gpus");
         *(void **)&ibv.count = real_dlsym()(h, "nvsnap_ibv_count");
         if (!ibv.count) return 0;
     }
@@ -3910,7 +4083,9 @@ static int ibv_devices(void)
  * (devx, if not NULL). nccl: leave out NCCL's own,
  * which libnvsnap_ibv holds and "release" closes (nvsnap_ibv_fds): its open
  * files, and mappings of the devices they are, which cannot be told from
- * another user's. Another user's open file still counts, even on one of
+ * another user's. The library lists a number only while it is still the
+ * file NCCL opened there: a number reused by another file counts. Another
+ * user's open file still counts, even on one of
  * those devices. A mapping another user left of one of them after closing
  * its file (rdma-core unmaps at close) is not seen here: the dump fails on
  * it, and the capture rolls back as for any failed dump. */
@@ -3940,11 +4115,12 @@ static int nccl_rdma_fds(int **own)
  * the file table or the mappings could not be read through, or a listed
  * file could not be looked at (other than one closed meanwhile): the
  * counts then prove nothing. */
+static int rdma_task_tables(int *n_open, int *n_devx, pid_t skip);
 static int rdma_scan(int *open, int *mapped, int *devx, const int *own, int n_own)
 {
     static const size_t dl = sizeof(GPUSHARE_RDMA_DIR) - 1;
     int n_devs = 0, dx = 0;
-    char (*devs)[128] = NULL, p[300], l[256];
+    char (*devs)[128] = NULL, p[sizeof(GPUSHARE_PROC_SELF "/fd/") + NAME_MAX], l[256];
     *open = *mapped = 0;
     if (devx) *devx = 0;
     /* NCCL's devices: no more than its files. */
@@ -3981,6 +4157,12 @@ static int rdma_scan(int *open, int *mapped, int *devx, const int *own, int n_ow
     int e = errno;
     closedir(d);
     if (e) { free(devs); errno = e; return -1; }
+    /* And each thread's own file table, if one has one (the keeper's
+     * holds its references by design: left out). */
+    int to, tx;
+    if (rdma_task_tables(&to, &tx, __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST)) < 0) { free(devs); return -1; }
+    *open += to;
+    dx += tx;
     FILE *f = fopen(GPUSHARE_PROC_SELF "/maps", "re");
     if (!f) { free(devs); return -1; }
     while (fgets(p, sizeof(p), f)) {
@@ -3998,11 +4180,16 @@ static int rdma_scan(int *open, int *mapped, int *devx, const int *own, int n_ow
     return bad ? (errno = EIO, -1) : 0;
 }
 
-/* -1 (errno set) when the scan could not finish: see rdma_scan. */
+/* Advisory (design 4188-4189 R3): NCCL's own files are left out by
+ * identity (libnvsnap_ibv lists the numbers of the files its contexts hold,
+ * checked with kcmp), never by when they were opened. UCX's cannot be told
+ * that way and are counted: see rdma_ucx_unknown. -1 (errno set) when the
+ * scan could not finish: see rdma_scan. */
 static int rdma_files(int *open, int *mapped, int *devx, int nccl)
 {
     int *own = NULL, *again = NULL;
-    int n = nccl ? nccl_rdma_fds(&own) : 0, r = rdma_scan(open, mapped, devx, own, n);
+    int n = nccl ? nccl_rdma_fds(&own) : 0;
+    int r = rdma_scan(open, mapped, devx, own, n);
     /* NCCL opened or closed a device meanwhile: a number in the list may
      * have gone to another user. Count them all. */
     if (!r && n && (nccl_rdma_fds(&again) != n || memcmp(own, again, n * sizeof(int))))
@@ -4010,6 +4197,190 @@ static int rdma_files(int *open, int *mapped, int *devx, int nccl)
     free(own);
     free(again);
     return r;
+}
+
+/* Every RDMA device file open and every mapping of a device, with nothing
+ * left out: the only scan whose result may let a step go on (design
+ * 4188-4189 R3). NCCL's list (rdma_files with nccl set) is advisory: it may
+ * only refuse early. -1 (errno set) as rdma_scan. */
+static int rdma_all(int *open, int *mapped, int *devx) { return rdma_scan(open, mapped, devx, NULL, 0); }
+
+/* UCX contexts are held: their RDMA files cannot be told from another
+ * user's before "release" destroys them (nvsnap_ucx.c keeps no list), so
+ * an RDMA count taken now proves nothing either way and refuses nothing:
+ * the release's fence decides. */
+static int rdma_ucx_unknown(void) { return nvsnap_ucx_in_use() > 0; }
+
+/* The fence: release's check of what CRIU cannot dump, for every rank,
+ * whatever it uses (NCCL, UCX, both or neither), once the transports have
+ * released theirs (external review 2026-12-13 pm). Every open file whose
+ * device is an RDMA one (under GPUSHARE_RDMA_DIR, uverbs and rdma_cm; a
+ * verbs event file) and every mapping of one, nothing left out (rdma_all):
+ * any left was not gpushare's to release, and the release fails. Only
+ * those device classes count: any other file (a regular file, a socket, a
+ * pipe, /dev/null) is no reason to refuse. GPU device files are not
+ * counted: the driver's checkpoint takes them (log_left_to_driver), and
+ * the shim's own (import events, exports) are closed above it. Reply set,
+ * 1. early: the fence before any memory goes, which refuses only on what it
+ * finds; one that cannot look (a full fd table: the scan needs a file)
+ * leaves it to the last fence, which fails closed (and runs once the
+ * import events, which need none, are retired). */
+static int rdma_fence(char *reply, size_t n, int early)
+{
+    int lo = 0, lm = 0, r = rdma_all(&lo, &lm, NULL);
+    if (r < 0 && early) {
+        logf_("release: the early fence could not read this process's open files (%s): the last one decides",
+              strerror(errno));
+        return 0;
+    }
+    if (r < 0)
+        snprintf(reply, n, "err cannot read this process's open files (%s): RDMA left after the release was not "
+                 "looked for", strerror(errno));
+    else if (lo || lm)
+        snprintf(reply, n, "err %d RDMA device file(s) open, %d mapped after the release: not gpushare's to "
+                 "release (the app's, or a file taken for NCCL's that was not); CRIU cannot dump them", lo, lm);
+    else
+        return 0;
+    return 1;
+}
+
+/* The fence once more, as the last step of "void" (R2, a merge condition
+ * of #4188 with #4189): the app's threads are frozen, so what it finds
+ * stays as the dump will see it. It closes the gap release's fence leaves
+ * open: a verbs device first opened between "quiesce" and the freeze (an
+ * NCCL that had none open at "quiesce", so nothing fenced its verbs; the
+ * #4189 residual R1), or any RDMA file or mapping made after "release"
+ * answered. Such a file is never success: "void" fails, and the capture
+ * with it. Frozen threads may hold the allocator's lock, stdio's or the
+ * shim's: no malloc, no stdio, no lock, no log. The directory is walked
+ * with getdents (each_entry), links read with readlinkat, and the mappings
+ * read with read(2) into a buffer on the stack. What the release's fence
+ * counts (rdma_all) is counted the same way: device files under
+ * GPUSHARE_RDMA_DIR and verbs event files open, mappings of the devices;
+ * and DEVX channel files, which release's fence leaves (UCX drops them with
+ * its contexts): none may be left for the dump either. */
+struct rfz { int open, devx, err, base; pid_t skip; };
+#define RDMA_EINTR_TRIES 64
+static void rdma_frozen_one(const char *name, int dirfd, void *arg)
+{
+    struct rfz *z = arg;
+    char l[256], b[256];
+    ssize_t k;
+    int t = 0;  /* EINTR retries, bounded: past RDMA_EINTR_TRIES the file was not looked at */
+    while ((k = readlinkat(dirfd, name, l, sizeof(l) - 1)) < 0 && errno == EINTR && ++t < RDMA_EINTR_TRIES) {}
+    if (k < 0 && errno == ENOENT) return;  /* closed since it was listed (the control thread's own) */
+    if (k <= 0) {
+        if (!z->err) z->err = k < 0 ? errno : EIO;
+        return;
+    }
+    l[k] = 0;
+    int dx = !strcmp(l, GPUSHARE_DEVX_EVENT) || !strcmp(l, GPUSHARE_DEVX_CMD);
+    if (!dx && strncmp(l, GPUSHARE_RDMA_DIR, sizeof(GPUSHARE_RDMA_DIR) - 1) && strcmp(l, GPUSHARE_RDMA_EVENT)) return;
+    if (z->base >= 0) {
+        /* A thread's own table (rdma_task_tables): what the process table
+         * holds at the same number, the same, is counted there (or left
+         * out there, as NCCL's). */
+        ssize_t m;
+        t = 0;  /* unread, it is counted here */
+        while ((m = readlinkat(z->base, name, b, sizeof(b) - 1)) < 0 && errno == EINTR && ++t < RDMA_EINTR_TRIES) {}
+        if (m == k && !memcmp(b, l, (size_t)k)) return;
+    }
+    if (dx) z->devx++;
+    else z->open++;
+}
+
+/* A thread may have a file table of its own (unshare(CLONE_FILES),
+ * close_range(CLOSE_RANGE_UNSHARE)): GPUSHARE_PROC_SELF/fd is only the
+ * process's (its first thread's). Each other thread's table, by
+ * GPUSHARE_PROC_SELF/task/<tid>/fd, counted as rdma_frozen_one does into
+ * z (base: the process table, open; skip: a tid left out, the keeper,
+ * whose references are its own and accounted). Frozen-safe: getdents,
+ * readlinkat, a path on the stack. A thread gone meanwhile is skipped. */
+static void rdma_task_one(const char *name, int dirfd, void *arg)
+{
+    struct rfz *z = arg;
+    char p[sizeof(GPUSHARE_PROC_SELF "/task//fd") + 20];
+    (void)dirfd;
+    if (z->err || atoi(name) <= 0 || atoi(name) == (int)z->skip) return;
+    snprintf(p, sizeof(p), GPUSHARE_PROC_SELF "/task/%.20s/fd", name);
+    errno = 0;
+    if (each_entry(p, rdma_frozen_one, z) < 0 && errno != ENOENT && errno != ESRCH && !z->err)
+        z->err = errno ? errno : EIO;
+}
+static int rdma_task_tables(int *n_open, int *n_devx, pid_t skip)
+{
+    struct rfz z = { 0, 0, 0, open(GPUSHARE_PROC_SELF "/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC), skip };
+    if (z.base < 0) return -1;
+    errno = 0;
+    if (each_entry(GPUSHARE_PROC_SELF "/task", rdma_task_one, &z) < 0 && !z.err) z.err = errno ? errno : EIO;
+    close(z.base);
+    *n_open = z.open;
+    *n_devx = z.devx;
+    if (z.err) { errno = z.err; return -1; }
+    return 0;
+}
+
+/* Mappings of RDMA devices in GPUSHARE_PROC_SELF/maps: their count, or -1
+ * (errno set). A line longer than the buffer cannot be told: -1. */
+static int rdma_frozen_maps(void)
+{
+    int fd = open(GPUSHARE_PROC_SELF "/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char b[8192];
+    size_t have = 0;
+    int mapped = 0, err = 0, t = 0;
+    for (;;) {
+        ssize_t k = read(fd, b + have, sizeof(b) - 1 - have);
+        if (k < 0 && errno == EINTR && ++t < RDMA_EINTR_TRIES) continue;
+        if (k < 0) { err = errno; break; }
+        have += (size_t)k;
+        b[have] = 0;
+        char *s = b, *nl;
+        while ((nl = memchr(s, '\n', (size_t)(b + have - s)))) {
+            *nl = 0;
+            mapped += strstr(s, " " GPUSHARE_RDMA_DIR) != NULL;
+            s = nl + 1;
+        }
+        size_t rest = (size_t)(b + have - s);
+        if (k == 0) {  /* the end: a last line without a newline counts too */
+            if (rest) mapped += strstr(s, " " GPUSHARE_RDMA_DIR) != NULL;
+            break;
+        }
+        if (rest == sizeof(b) - 1) { err = EIO; break; }
+        memmove(b, s, rest);
+        have = rest;
+    }
+    close(fd);
+    if (err) { errno = err; return -1; }
+    return mapped;
+}
+
+/* Reply set, 1: an RDMA file or mapping is left, or the scan could not
+ * finish. With NCCL's verbs fenced at "quiesce" and released, this process
+ * never runs again (see release_fenced_out; set without its log). */
+static int rdma_fence_frozen(char *reply, size_t n)
+{
+    struct rfz z = { 0, 0, 0, -1, 0 };
+    int lm = 0, to, tx;
+    errno = 0;
+    if (each_entry(GPUSHARE_PROC_SELF "/fd", rdma_frozen_one, &z) < 0 && !z.err) z.err = errno ? errno : EIO;
+    if (!z.err && rdma_task_tables(&to, &tx, 0) < 0) z.err = errno ? errno : EIO;
+    else if (!z.err) z.open += to, z.devx += tx;
+    if (!z.err && (lm = rdma_frozen_maps()) < 0) z.err = errno ? errno : EIO;
+    if (z.err)
+        snprintf(reply, n, GPUSHARE_RDMA_LEFT "cannot read this process's open files (errno %d): RDMA left at \"void\" was not "
+                 "looked for", z.err);  /* no strerror: its message catalog may lock */
+    else if (z.open || lm || z.devx)
+        snprintf(reply, n, GPUSHARE_RDMA_LEFT "%d RDMA device file(s) open, %d mapped, %d DEVX channel file(s) at \"void\" (opened "
+                 "or mapped after \"release\" answered, or a verbs device first opened between \"quiesce\" and the "
+                 "freeze); CRIU cannot dump them", z.open, lm, z.devx);
+    else
+        return 0;
+    /* Not a doom, even with NCCL's verbs fenced at quiesce: "release"
+     * succeeded, so NCCL's queue pairs were destroyed cleanly and the
+     * tool's rollback ("load") re-creates them (#4188 review, P2-1). A
+     * release refused after the fence still dooms (do_release). */
+    return 1;
 }
 
 /* nvsnap_rdma_users.c: the objects that link libibverbs; NCCL GIN or RMA
@@ -4244,9 +4615,18 @@ static void do_quiesce(char *reply, size_t n)
      * once quiesce has drained (one already let through counts as
      * inflight, and gate_close waits for it). */
     slock(&gate_mu);
-    lgate.closed = 1;
+    __atomic_store_n(&lgate.closed, 1, __ATOMIC_SEQ_CST); /* pairs with ucx_dev_enter */
     lgate.pass = mgate.pass = 0;
     pthread_mutex_unlock(&gate_mu);
+    /* UCX device lists: checked once the launch gate is closed, which is
+     * also what holds new creates (ucx_dev_enter), so a create counts
+     * either here or after "resume". */
+    if (ucx_dev_refused(reply, n)) {
+        if (holding) hold_launches();
+        else gate_open();
+        pthread_mutex_unlock(&mu);
+        return;
+    }
     /* Drain without the state lock: a call already past the memory gate
      * (w_map, w_alloc, ...) takes it, and gate_close waits for that call.
      * Only this thread runs commands, so nothing else opens the gates or
@@ -4425,13 +4805,28 @@ static void do_quiesce(char *reply, size_t n)
         verify_log("quiesce");
         refuse_untracked(reply, n);
     }
+    /* NCCL's RDMA files and this process's exports are told apart by
+     * kcmp: without it, refuse, named, before anything stops. */
+    if (!reply[0] && (ibv_devices() > 0 || n_exps > 0 || __atomic_load_n(&kcmp_deny_errno, __ATOMIC_SEQ_CST) ||
+                      ibv_tainted()))
+        fd_identity_refusal(reply, n);
+    /* UCX (NIXL's KV transfers): refuse here what could not be released,
+     * hold new UCX work and drain it. Its RDMA files stay until "release",
+     * so a quiesce that goes no further leaves UCX as it was. */
+    char uq[320] = "";
+    if (!reply[0] && nvsnap_ucx_quiesce(uq, sizeof(uq), 2000) < 0) snprintf(reply, n, "%s", uq);
     /* RDMA left in the process but NCCL's (which "release" closes) fails
      * the dump after the workload has stopped: refuse here instead, while
-     * it can still run on. The pauses (mx, nixl) have dropped theirs. */
+     * it can still run on. The pauses (mx, nixl) have dropped theirs. With
+     * UCX contexts held, UCX's cannot be told from others' (rdma_ucx_unknown):
+     * nothing is refused on the count, and release's fence decides. */
     int ro, rm, rx;
     if (!reply[0] && rdma_files(&ro, &rm, &rx, 1) < 0)
         snprintf(reply, n, "err cannot read this process's open files (%s): RDMA a dump cannot save was not "
                  "looked for", strerror(errno));
+    else if (!reply[0] && (ro || rm) && rdma_ucx_unknown())
+        logf_("quiesce: %d RDMA device file(s) open, %d mapped, outside NCCL's verbs library, with UCX contexts "
+              "held: UCX's cannot be told from others' before it is released; release's fence decides", ro, rm);
     else if (!reply[0] && (ro || rm)) {
         char dx[48] = "";
         if (rx) snprintf(dx, sizeof(dx), ", %d DEVX event file(s)", rx);
@@ -4446,7 +4841,10 @@ static void do_quiesce(char *reply, size_t n)
         else
             snprintf(reply, n, "err busy (NCCL verbs: %s)", fq + (strncmp(fq, "err ", 4) ? 0 : 4));
     }
-    if (reply[0]) gate_open();
+    if (reply[0]) {
+        if (holding) hold_launches();  /* as found: launches "hold" held stay held; UCX work runs */
+        else gate_open();
+    }
     else {
         snprintf(reply, n, "ok quiesced");
         ibv_fenced_here = ibv_devices() > 0;
@@ -4465,6 +4863,18 @@ static double secs(void)
  * verbs or any memory), as "err not quiesced" does: its lease stands (see
  * serve; invariant 7). */
 static int release_untouched;
+
+/* rdma_fence refused a release (reply set): logged; with NCCL's verbs
+ * released, this process never runs again (see ibv_doomed_here). */
+static void release_fenced_out(int nccl, char *reply, size_t n)
+{
+    if (nccl) {
+        ibv_doomed_here = 1;
+        size_t k = strlen(reply);
+        snprintf(reply + k, n - k, "; NCCL's verbs are released: this process cannot run again (replace it)");
+    }
+    logf_("release: %s", reply + 4);
+}
 
 /* args "<store> <ckpt-dir> [cache]": save the cuMemAlloc allocations to a
  * chunk store (see valloc_drop), with a copy in the node cache; NULL: to
@@ -4545,16 +4955,12 @@ static void do_release(char *reply, size_t n, const char *args)
      * process is quiesced, and one under way refused the "quiesce"; checked
      * again before anything goes. First: it names what no release can take
      * back, also after a "hold", which closes the launch gate only. */
-    if (gin_refuse(reply, n)) {
-        pthread_mutex_unlock(&mu);
-        return;
-    }
     /* As at "quiesce", on the layout this release would save: nothing is
      * changed yet, and the tool's rollback runs "load" (see do_load). It
      * only reads, as "quiesce" does before any gate closes, so it goes
      * before the gate check: its reason says more than "not quiesced". */
     reply[0] = 0;
-    shared_refusal(reply, n);
+    if (!gin_refuse(reply, n)) shared_refusal(reply, n);
     if (reply[0]) {
         /* After the fence, as for a busy state lock above. */
         if (ibv_fenced_here && !ibv_doomed_here) {
@@ -4572,9 +4978,28 @@ static void do_release(char *reply, size_t n, const char *args)
         pthread_mutex_unlock(&mu);
         return;
     }
+    /* The GPUs' bus IDs are sent again before every "load" (the tool's
+     * remap_all): one from an earlier cycle may name a GPU this process
+     * left since, under a UUID the tool no longer sends. */
+    n_gbuses = 0;
     release_untouched = 0;  /* past every refusal that changes nothing */
     /* Before any memory goes: NCCL's registrations of it come first. */
-    if (ibv_devices() > 0 && ibv.suspend(reply, n) < 0) {
+    int nccl = ibv_devices() > 0;
+    /* UCX's registrations of memory come first too; UCX drained at
+     * "quiesce": its release cannot be refused. */
+    char uq[320] = "";
+    int ucx_had = nvsnap_ucx_in_use() > 0;  /* contexts to release: a refusal after it is not untouched */
+    int ur = nvsnap_ucx_release(uq, sizeof(uq));
+    if (ur < 0) {
+        /* -1: refused before UCX destroyed anything (its stand-in eventfds
+         * are made first): the lease stands. -2: UCX is half released and
+         * broken for good: the lease ends, as after any change. */
+        release_untouched = ur == -1;
+        snprintf(reply, n, "%s", uq);
+        pthread_mutex_unlock(&mu);
+        return;
+    }
+    if (nccl && ibv.suspend(reply, n) < 0) {
         if (ibv.doomed && ibv.doomed()) {
             ibv_doomed_here = 1;
             logf_("release: NCCL's verbs refused after the fence (%s): this process cannot run again", reply);
@@ -4588,7 +5013,20 @@ static void do_release(char *reply, size_t n, const char *args)
      * tool's rollback ("load", "remap", "resume") brings them back, as
      * after any failed release; nothing else was dropped. */
     if (refuse_untracked(reply, n)) {
-        release_untouched = ibv_devices() <= 0;  /* no verbs suspended: nothing changed */
+        release_untouched = !nccl && !ucx_had;  /* no verbs suspended, no UCX released: nothing changed */
+        pthread_mutex_unlock(&mu);
+        return;
+    }
+    /* UCX and NCCL closed theirs. The fence, early, before any memory
+     * goes: RDMA left now is the app's (opened at any time, by any thread,
+     * a mapping left after its file closed), or a file the library took for
+     * NCCL's (another's open file at both its number and the library's
+     * copy, received close-on-exec) was closed in its place. Without NCCL
+     * the tool rolls back ("load" makes UCX again). With NCCL, its verbs
+     * are gone and cannot run again: fail closed, for good (invariant 5;
+     * see ibv_doomed_here). */
+    if (rdma_fence(reply, n, 1)) {
+        release_fenced_out(nccl, reply, n);
         pthread_mutex_unlock(&mu);
         return;
     }
@@ -4754,9 +5192,14 @@ static void do_release(char *reply, size_t n, const char *args)
     if (r == CUDA_SUCCESS && ev_bad != -1)
         snprintf(reply, n, "err release: import event (slot %d) is in use and its number could not be given the wake (%s): "
                  "the GPU device file stays open there until the call using it returns", ev_bad, strerror(ev_err));
+    /* The fence again, last: what was opened or mapped while the memory
+     * went. "ok" only with nothing left that CRIU cannot dump. "void"
+     * runs it once more with the app's threads frozen (R2). */
+    else if (r == CUDA_SUCCESS && rdma_fence(reply, n, 0))
+        release_fenced_out(nccl, reply, n);
     else if (r == CUDA_SUCCESS) {
         /* Only a completed release leaves mappings to the checkpoint.
-         * A failed event wake still rolls back with the originals live. */
+         * A failed event wake or RDMA fence leaves the originals live. */
         for (int i = 0; i < n_lmaps; i++) lmaps[i].ckpt = 1;
         snprintf(reply, n, "ok released %d mapping(s), %d multicast object(s), %d host buffer(s), "
                  "saved %d allocation(s) (%zu MiB) to %s in %.1fs: %zu MiB written, %zu MiB already stored, "
@@ -4949,9 +5392,17 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
         for (int j = i; j < n_fexps; j++)
             if (!memcmp(fexps[j].fh.data, old.data, sizeof(old.data))) fexps[j].fh = nf;
     }
-    char rq[160] = "";
+    char rq[512] = "";
+    if (r == CUDA_SUCCESS && ibv_devices() > 0) ibv_gpus();
     if (r == CUDA_SUCCESS && ibv_devices() > 0 && ibv.restore(rq, sizeof(rq)) < 0) {
         snprintf(reply, n, "%s", rq);  /* GPU memory is back: NCCL's registrations of it now */
+        r = CUDA_ERROR_UNKNOWN;
+    }
+    char uq[320];
+    /* And UCX's, holding UCX work until "remap" has its peers' new
+     * addresses and keys (or "resume"). */
+    if (r == CUDA_SUCCESS && nvsnap_ucx_rebuild(uq, sizeof(uq), 1) < 0) {
+        snprintf(reply, n, "%s", uq);
         r = CUDA_ERROR_UNKNOWN;
     }
     if (r == CUDA_SUCCESS)
@@ -4973,8 +5424,13 @@ static void do_fabmap(char *reply, size_t n, const char *path)
         fprintf(fp, "%s %s\n", a, b);
     }
     int nv = fp && ibv_devices() > 0 ? ibv.map(fp) : 0;  /* NCCL's queue pairs, keys and ports */
-    if (!fp || fclose(fp)) snprintf(reply, n, "err write %.200s: %s", path, strerror(errno));
-    else snprintf(reply, n, "ok %d fabric handle(s), %d verbs line(s)", n_pubs, nv);
+    int nu = fp ? nvsnap_ucx_map(fp) : 0;                 /* UCX's addresses and keys */
+    /* An earlier write can fail even when the final flush succeeds. */
+    int failed = fp && ferror(fp);
+    if (!fp || fclose(fp) || failed) snprintf(reply, n, "err write %.200s: %s", path, strerror(failed ? EIO : errno));
+    else if (nv == -ENOMEM) snprintf(reply, n, "err out of memory building the verbs exchange");
+    else if (nv < 0) snprintf(reply, n, "err the verbs exchange has no single address for a GID NCCL used (see the log)");
+    else snprintf(reply, n, "ok %d fabric handle(s), %d verbs line(s), %d UCX line(s)", n_pubs, nv, nu);
     pthread_mutex_unlock(&mu);
 }
 
@@ -4982,21 +5438,43 @@ static void do_fabmap(char *reply, size_t n, const char *path)
 static int read_fabmap(const char *path, char *reply, size_t n)
 {
     FILE *fp = fopen(path, "re");
-    char a[2 * sizeof(((CUmemFabricHandle *)0)->data) + 1], b[sizeof(a)];
-    if (!fp) { snprintf(reply, n, "err read %.200s: %s", path, strerror(errno)); return -1; }
+    char a[2 * sizeof(((CUmemFabricHandle *)0)->data) + 1], b[sizeof(a)], *line = NULL;
+    size_t cap = 0;
+    int oerr = fp ? 0 : errno;
     n_fmap = 0;
-    while (fscanf(fp, "%128s %128s", a, b) == 2) {
+    nvsnap_ucx_rebind_begin();  /* this exchange's peers only (none when it cannot be read) */
+    if (!fp) { snprintf(reply, n, "err read %.200s: %s", path, strerror(oerr)); return -1; }
+    /* A line each: fabric handles here, UCX's addresses and keys (long)
+     * to nvsnap_ucx.c; NCCL's verbs rows are libnvsnap_ibv's. */
+    int bad = 0;
+    while (!bad && getline(&line, &cap, fp) > 0) {
+        int u = nvsnap_ucx_rebind_line(line);
         struct fabmap m;
+        if (u < 0) { bad = 1; continue; }
+        if (u || sscanf(line, "%128s %128s", a, b) != 2) continue;
         if (hex_decode(a, m.old.data, sizeof(m.old.data)) || hex_decode(b, m.cur.data, sizeof(m.cur.data))) continue;
-        if (RESERVE(fmap, 1)) {  /* a handle left out would fail its import later, less clearly */
-            snprintf(reply, n, "err read %.200s: out of memory", path);
-            fclose(fp);
-            n_fmap = 0;
-            return -1;
-        }
+        if (RESERVE(fmap, 1)) { bad = 2; continue; }  /* a handle left out would fail its import later, less clearly */
         fmap[n_fmap++] = m;
     }
+    /* getline may fail to grow its buffer without setting the stream error. */
+    int rerr = !bad && (ferror(fp) || !feof(fp)) ? (errno ? errno : EIO) : 0;
+    free(line);
     fclose(fp);
+    if (rerr || bad) {
+        /* Half an exchange is none: no row of it may rebind a peer later
+         * (an endpoint the app makes after a resume). */
+        n_fmap = 0;
+        nvsnap_ucx_rebind_begin();
+        if (rerr) snprintf(reply, n, "err read %.200s: %s", path, strerror(rerr));
+        else if (bad == 2) snprintf(reply, n, "err read %.200s: out of memory", path);
+        else snprintf(reply, n, "err %.200s: a malformed UCX line", path);
+        return -1;
+    }
+    nvsnap_ucx_rebind_commit();  /* the whole exchange parsed: its rows are the table now */
+    /* Peers' UCX addresses and keys are in: endpoints to them work again.
+     * One that cannot fails the remap, with UCX work still held. UCX work
+     * runs again only once every remap step has succeeded (do_remap). */
+    if (nvsnap_ucx_revive(reply, n) < 0) return -1;
     return 0;
 }
 
@@ -5192,6 +5670,11 @@ static void do_remap(char *reply, size_t n, const char *fabmap_path)
              hb >> 20, tpr, tpf, tl, tr, tm, tmc);
     if (ibv_devices() > 0 && ibv.connect(fabmap_path, rep, sizeof(rep)) < 0)
         snprintf(reply, n, "%.*s", (int)n - 1, rep);
+    /* UCX's endpoints were revived from the map (read_fabmap); its work
+     * runs again only now, with the GPU memory, host registrations,
+     * imports and NCCL's connections back. On any failure it stays held,
+     * as the rest of the process, and the remap reports it. */
+    else if (fabmap_path) nvsnap_ucx_open();
 out:
     stage_put();
     pop_ctx(dev);
@@ -5235,6 +5718,11 @@ static void do_resume(char *reply, size_t n, int hold)
             snprintf(reply, n, "err map multicast %#llx+%zu: %s", (unsigned long long)m->va, m->size, errstr(r));
         else m->down = 0;
         nm++;
+    }
+    char uq[320];
+    if (r == CUDA_SUCCESS && nvsnap_ucx_rebuild(uq, sizeof(uq), 0) < 0) {  /* no "load" since a release */
+        snprintf(reply, n, "%s", uq);
+        r = CUDA_ERROR_UNKNOWN;
     }
     if (r == CUDA_SUCCESS) {
         verify_log("resume");
@@ -5801,6 +6289,9 @@ static void do_py(char *reply, size_t n, const char *src, size_t srclen, const c
                                                     "ABCDEFGHIJKLMNOPQRSTUVWXYZ.:-")])) {
         snprintf(reply, n, "err unknown command"); return;
     }
+    /* NCCL's RDMA, left to "release", is told from other RDMA by kcmp:
+     * without it, refuse before anything is paused. */
+    if (!strcmp(op, "pause") && (ibv_devices() > 0 || ibv_tainted()) && fd_identity_refusal(reply, n)) return;
     if (!is_init || !ensure || !release || !run || !is_init()) {
         snprintf(out, sizeof(out), "ok no Python");
     } else if (__atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST)) {
@@ -5827,8 +6318,15 @@ static void do_py(char *reply, size_t n, const char *src, size_t srclen, const c
     }
     int scanned = rdma_files(&fds, &maps, NULL, 1) == 0;
     /* RDMA left after a pause (UCX outside ModelExpress, say) fails the
-     * dump: fail the pause instead. NCCL's is left to "release". A scan
-     * that could not finish proves nothing: that fails it too. */
+     * dump: fail the pause instead. NCCL's is left to "release"; so is
+     * all of it while UCX contexts are held (rdma_ucx_unknown: release's
+     * fence decides). A scan that could not finish proves nothing: that
+     * fails it too. */
+    if (*op == 'p' && scanned && (fds || maps) && rdma_ucx_unknown()) {
+        snprintf(reply, n, "%s; %d RDMA device file(s) open, %d mapped, with UCX contexts held (release's fence decides)", out,
+                 fds, maps);
+        return;
+    }
     if (*op == 'p' && !scanned && !strncmp(out, "ok ", 3))
         snprintf(reply, n, "err cannot read this process's open files (%s): RDMA device files were not looked "
                  "for (%s)", strerror(errno), out + 3);
@@ -5910,21 +6408,34 @@ static const char nixl_py[] =
     "            c._nvsnap_state = 'released'\n"
     "        return 1\n"
     "\n"
+    "    # NCCL's files through libnvsnap_ibv, however many devices; None when the\n"
+    "    # library cannot list them (it lost proof of one once).\n"
+    "    def nccl_fds():\n"
+    "        import ctypes\n"
+    "        try:\n"
+    "            f = ctypes.CDLL('libnvsnap_ibv.so', mode=os.RTLD_NOLOAD).nvsnap_ibv_fds\n"
+    "        except (OSError, AttributeError):\n"
+    "            return []\n"
+    "        size = 64\n"
+    "        for _ in range(4):\n"
+    "            a = (ctypes.c_int * size)()\n"
+    "            k = f(a, size)\n"
+    "            if k < 0:\n"
+    "                return None\n"
+    "            if k <= size:\n"
+    "                return list(a[:k])\n"
+    "            size = k + 8\n"
+    "        return None\n"
+    "\n"
+    "    def w_listed(_w):\n"
+    "        return nccl_fds() is not None\n"
+    "\n"
     "    def w_rdma(_w, skip=True):\n"
     "        # As rdma_files: NCCL's own, through libnvsnap_ibv, are left to\n"
     "        # \"release\", which closes them.\n"
-    "        import ctypes\n"
     "        d, own, devs, n, m = '" GPUSHARE_RDMA_DIR "', set(), set(), 0, 0\n"
-    "        def nccl_fds():\n"
-    "            try:\n"
-    "                f = ctypes.CDLL('libnvsnap_ibv.so', mode=os.RTLD_NOLOAD).nvsnap_ibv_fds\n"
-    "                a = (ctypes.c_int * (2 * max(f(None, 0), 32)))()\n"
-    "                k = f(a, len(a))\n"
-    "                return list(a[:k]) if 0 <= k <= len(a) else []\n"
-    "            except (OSError, AttributeError):\n"
-    "                return []\n"
     "        first = nccl_fds() if skip else []\n"
-    "        own = set(first)\n"
+    "        own = set(first or [])\n"
     "        for f in os.listdir('/proc/self/fd'):\n"
     "            try:\n"
     "                t = os.readlink('/proc/self/fd/' + f)\n"
@@ -6100,6 +6611,11 @@ static const char nixl_py[] =
     "            e.scheduler.set_pause_state(PauseState.PAUSED_NEW)\n"
     "\n"
     "        def step(e):\n"
+    "            # The check after the release needs NCCL's files listed: without\n"
+    "            # the list, refuse before anything stops (the engine id stays).\n"
+    "            if not all(e.model_executor.collective_rpc(w_listed)):\n"
+    "                raise RuntimeError('fd-identity-unavailable: NCCL\\'s RDMA files cannot be listed in a '\n"
+    "                                   'worker: nothing released')\n"
     "            busy = e.model_executor.collective_rpc(w_busy)\n"
     "            if any(busy):\n"
     "                return False, busy\n"
@@ -6157,6 +6673,7 @@ static void serve(int s)
     }
     else if (!strncmp(buf, "release ", 8)) { do_release(rep, sizeof(rep), buf + 8); msg_send(s, rep, -1); }
     else if (!strncmp(buf, "numa ", 5)) { do_numa(rep, sizeof(rep), buf + 5); msg_send(s, rep, -1); }
+    else if (!strncmp(buf, "gpubus ", 7)) { do_gpubus(rep, sizeof(rep), buf + 7); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "load")) { do_load(rep, sizeof(rep), NULL); msg_send(s, rep, -1); }
     else if (!strncmp(buf, "load ", 5)) { do_load(rep, sizeof(rep), buf + 5); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "remap")) { do_remap(rep, sizeof(rep), NULL); msg_send(s, rep, -1); }
@@ -6164,6 +6681,7 @@ static void serve(int s)
     else if (!strncmp(buf, "fabmap ", 7)) { do_fabmap(rep, sizeof(rep), buf + 7); msg_send(s, rep, -1); }
     else if (!strncmp(buf, "touch ", 6)) { do_touch(rep, sizeof(rep), buf + 6); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "resume")) { do_resume(rep, sizeof(rep), 0); msg_send(s, rep, -1); }
+    else if (!strcmp(buf, "ucx")) { snprintf(rep, sizeof(rep), "ok ucx %d", nvsnap_ucx_in_use()); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "resume hold")) { do_resume(rep, sizeof(rep), 1); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "resume hold lease")) {
         /* The lease first: the sender's death after the reply still opens. */
@@ -6195,10 +6713,10 @@ static void serve(int s)
     else if (!strncmp(buf, "ids ", 4)) do_ids(buf + 4, s);
     else { snprintf(rep, sizeof(rep), "err unknown command"); msg_send(s, rep, -1); }
     /* "release" ends the lease unless it refused before changing anything
-     * (busy state lock, not quiesced, a GIN or RMA context, shim_oom with no
-     * verbs to suspend, an export it cannot save: release_untouched):
-     * reopening the gates over memory that may be partly released could
-     * corrupt it. "resume" ends it once it
+     * (busy state lock, not quiesced, a GIN or RMA context, UCX refused
+     * before it destroyed anything, shim_oom with no verbs to suspend, an
+     * export it cannot save: release_untouched): reopening the gates over
+     * memory that may be partly released could corrupt it. "resume" ends it once it
      * reopened the gates, or ("resume hold") left them for "open"; "open"
      * only once it opened them ("ok not held" opened nothing). If one fails
      * (a busy state lock), the holder's exit still reopens them. "hold",
@@ -6574,6 +7092,248 @@ static int rt_len(const struct sockaddr *sa, int oif, int type, int *dev, int *a
     if (q.best >= 0) *dev = q.dev;
     if (all) *all = q.all;
     return q.best;
+}
+
+/* ── UCX's GPU-device API ──────────────────────────────────────────────
+ *
+ * ucp_device_{local,remote}_mem_list_create hand GPU kernels NIC handles:
+ * the GPU posts work to the NIC itself. No release can take those back from
+ * kernels that may run, so a process with a list live is refused at
+ * "quiesce", with this reason. (Its RDMA files would fail the RDMA check
+ * there anyway, but not say why.) vLLM uses the API with
+ * --all2all-backend nixl_ep. The lists are counted, not wrapped: a create
+ * goes on to the caller's own UCX (NIXL bundles one and loads it
+ * RTLD_LOCAL; see ucx_dev_real), and a release to the copy that made the
+ * list. Prototypes as in
+ * UCX's ucp/api/device/ucp_host.h, with the handle types opaque. */
+/* Every loaded libucp that exports name, but this library: how many
+ * (up to 2), the first in *one. */
+struct ucx_copies { const char *name; void *self, *one; int n; };
+
+static int ucx_copies_cb(struct dl_phdr_info *info, size_t size, void *arg)
+{
+    struct ucx_copies *c = arg;
+    const char *b = strrchr(info->dlpi_name, '/');
+    void *h, *p;
+    (void)size;
+    b = b ? b + 1 : info->dlpi_name;
+    if (strncmp(b, "libucp", 6) || (b[6] != '-' && b[6] != '.')) return 0;
+    if (!(h = dlopen(info->dlpi_name, RTLD_LAZY | RTLD_NOLOAD))) return 0;
+    p = real_dlsym()(h, c->name);
+    dlclose(h);
+    if (p && p != c->self && p != c->one) {
+        if (!c->n) c->one = p;
+        c->n++;
+    }
+    return c->n > 1;
+}
+
+/* The UCX function name that a call from caller means: in the caller's
+ * scope (NIXL's UCX plugin, which loads its own UCX copy RTLD_LOCAL), else
+ * the loaded libucp's when only one copy exports it. A tail call shows the
+ * plugin's caller instead; with two copies loaded that cannot be told, and
+ * no copy is guessed (NULL). */
+static void *ucx_dev_real(void *caller, const char *name, void *self)
+{
+    Dl_info di;
+    void *h, *p = NULL;
+    if (dladdr(caller, &di) && di.dli_fname && (h = dlopen(di.dli_fname, RTLD_LAZY | RTLD_NOLOAD))) {
+        p = real_dlsym()(h, name);
+        dlclose(h);
+    }
+    if (p && p != self) return p;
+    struct ucx_copies c = { name, self, NULL, 0 };
+    dl_iterate_phdr(ucx_copies_cb, &c);
+    if (c.n == 1) return c.one;
+    if (c.n > 1) logf_("%s: called from outside any UCX copy's scope with %d+ loaded: not guessing which", name, c.n);
+    return NULL;
+}
+
+/* The release of the UCX copy that defines fn (one of its functions). */
+static void *ucx_dev_owner_release(void *fn)
+{
+    Dl_info di;
+    void *h, *p = NULL;
+    if (dladdr(fn, &di) && di.dli_fname && (h = dlopen(di.dli_fname, RTLD_LAZY | RTLD_NOLOAD))) {
+        p = real_dlsym()(h, "ucp_device_mem_list_release");
+        dlclose(h);
+    }
+    return p;
+}
+
+/* The lists counted: each handle with the release of the copy that made
+ * it, so that its release reaches that copy and only then counts. */
+struct ucx_dev_list { void *h; void (*release)(void *); };
+VEC(struct ucx_dev_list, ucx_dev_tab);
+static pthread_mutex_t ucx_dev_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t ucx_slot_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* A create counts as live from its start (a "quiesce" that runs meanwhile
+ * refuses), and waits while launches are held: a list made after a
+ * "quiesce" passed would be live through the checkpoint. Not through the
+ * launch gate's own entry, whose "step" permits pace the catch-up. */
+static void ucx_dev_enter(void)
+{
+    for (;;) {
+        __atomic_add_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST)) return;
+        __atomic_sub_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST);
+        pthread_mutex_lock(&gate_mu);
+        while (lgate.closed) pthread_cond_wait(&gate_cv, &gate_mu);
+        pthread_mutex_unlock(&gate_mu);
+    }
+}
+
+/* A list made at h by the copy whose release is rel. An entry already at
+ * h is stale: two live lists never share an address, so that list was
+ * released where this library did not see it (its copy's release reached
+ * another way) and h was handed out again, by any copy. It is dropped and
+ * stops counting; kept, a release of the new list would reach the old
+ * list's copy, and both copies' counts go wrong. */
+static void ucx_dev_record(void *h, void (*rel)(void *))
+{
+    int stale = 0;
+    pthread_mutex_lock(&ucx_dev_mu);
+    for (int i = 0; i < n_ucx_dev_tab; i++)
+        if (ucx_dev_tab[i].h == h) DEL(ucx_dev_tab, i), i--, stale++;
+    PUSH(ucx_dev_tab, ((struct ucx_dev_list){ h, rel }));
+    pthread_mutex_unlock(&ucx_dev_mu);
+    __atomic_add_fetch(&ucx_dev_made, 1, __ATOMIC_SEQ_CST);
+    if (stale) {
+        __atomic_sub_fetch(&ucx_dev_live, stale, __ATOMIC_SEQ_CST);
+        logf_("UCX device memory list %p made again: %d earlier list(s) there were released unseen", h, stale);
+    }
+}
+
+/* Only from an application call. A UCX-only child must have a control
+ * socket on which to refuse quiesce, even when its first call fails. */
+static int ucx_child_refused(void)
+{
+    shim_image();
+    if (!ux_inherited) return 0;
+    start_ctl();
+    return 1;
+}
+
+/* ucs_status_t is a packed enum: one byte, UCS_OK 0, UCS_ERR_NO_ELEM -12. */
+static int8_t ucx_dev_create(int8_t (*real)(const void *, void *), const void *params, void *mem_list_h)
+{
+    NOCANCEL;
+    if (ucx_child_refused()) return -22;
+    if (!real) return -12;
+    if (nvsnap_ucx_generation()) return -22; /* UNSUPPORTED: its params hold unmapped handles */
+    start_ctl(); /* "quiesce" must reach it to refuse */
+    ucx_dev_enter();
+    if (nvsnap_ucx_generation()) { /* a rebuild ran while it waited at the gate */
+        __atomic_sub_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST);
+        return -22;
+    }
+    int8_t r = real(params, mem_list_h);
+    if (r == 0 && mem_list_h) ucx_dev_record(*(void **)mem_list_h, (void (*)(void *))ucx_dev_owner_release((void *)real));
+    else __atomic_sub_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST); /* no list: not live */
+    return r;
+}
+
+#define UCX_DEV_CREATE(fn)                                                                        \
+    int8_t fn(const void *params, void *mem_list_h) __attribute__((visibility("default")));       \
+    int8_t fn(const void *params, void *mem_list_h)                                               \
+    {                                                                                             \
+        NOCANCEL;                                                                                 \
+        if (ucx_child_refused()) return -22;                                                       \
+        return ucx_dev_create((int8_t (*)(const void *, void *))ucx_dev_real(__builtin_return_address(0), #fn, \
+                                                                             (void *)fn), params, mem_list_h); \
+    }
+UCX_DEV_CREATE(ucp_device_local_mem_list_create)
+UCX_DEV_CREATE(ucp_device_remote_mem_list_create)
+
+/* A counted list goes to the copy that made it, and stops counting only
+ * once that release has returned (a "quiesce" meanwhile refuses). One whose
+ * copy is unknown is not passed anywhere: it stays counted, and the capture
+ * keeps being refused. Any other goes to dflt (the caller's copy), as
+ * without this library. */
+static void ucx_dev_release(void (*dflt)(void *), void *mem_list_h)
+{
+    NOCANCEL;
+    if (ucx_child_refused()) return;
+    void (*owner)(void *) = NULL;
+    int counted = 0;
+    pthread_mutex_lock(&ucx_dev_mu);
+    for (int i = 0; mem_list_h && !counted && i < n_ucx_dev_tab; i++)
+        if (ucx_dev_tab[i].h == mem_list_h) {
+            counted = 1, owner = ucx_dev_tab[i].release;
+            if (owner) DEL(ucx_dev_tab, i); /* gone before its handle can be reused; still counted */
+        }
+    pthread_mutex_unlock(&ucx_dev_mu);
+    if (counted && !owner) {
+        logf_("ucp_device_mem_list_release(%p): the UCX copy that made it is unknown: not released", mem_list_h);
+        return;
+    }
+    if (!counted) owner = dflt;
+    if (owner) owner(mem_list_h);
+    if (!counted) return;
+    __atomic_sub_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST);
+}
+
+void ucp_device_mem_list_release(void *mem_list_h) __attribute__((visibility("default")));
+void ucp_device_mem_list_release(void *mem_list_h)
+{
+    NOCANCEL;
+    if (ucx_child_refused()) return;
+    pthread_mutex_lock(&ucx_dev_mu);
+    int known = 0;
+    for (int i = 0; mem_list_h && !known && i < n_ucx_dev_tab; i++) known = ucx_dev_tab[i].h == mem_list_h;
+    pthread_mutex_unlock(&ucx_dev_mu);
+    /* The caller's copy is looked up only for a list this library does not count. */
+    ucx_dev_release(known ? NULL : (void (*)(void *))ucx_dev_real(__builtin_return_address(0), "ucp_device_mem_list_release",
+                                                                   (void *)ucp_device_mem_list_release), mem_list_h);
+}
+
+/* The device API looked up by a plugin in its own UCX copy (dlsym on a
+ * handle: NIXL's plugin may, and the call then never reaches the exports
+ * above): the calls of one copy, bound to it, so that its lists are
+ * counted and its releases drop them. A copy per slot, up to UCX_DEV_SLOTS. */
+#define UCX_DEV_SLOTS 8
+static struct { void *base; int8_t (*lc)(const void *, void *), (*rc)(const void *, void *); void (*rel)(void *); }
+    ucx_dev_slot[UCX_DEV_SLOTS];
+#define UCX_DEV_SLOT(n)                                                                                         \
+    static int8_t ucx_dev_lc_##n(const void *p, void *h) { return ucx_dev_create(ucx_dev_slot[n].lc, p, h); }    \
+    static int8_t ucx_dev_rc_##n(const void *p, void *h) { return ucx_dev_create(ucx_dev_slot[n].rc, p, h); }    \
+    static void ucx_dev_rel_##n(void *h) { NOCANCEL; ucx_dev_release(ucx_dev_slot[n].rel, h); }
+UCX_DEV_SLOT(0) UCX_DEV_SLOT(1) UCX_DEV_SLOT(2) UCX_DEV_SLOT(3)
+UCX_DEV_SLOT(4) UCX_DEV_SLOT(5) UCX_DEV_SLOT(6) UCX_DEV_SLOT(7)
+#define UCX_DEV_FNS(n) { (void *)ucx_dev_lc_##n, (void *)ucx_dev_rc_##n, (void *)ucx_dev_rel_##n }
+static void *const ucx_dev_fns[UCX_DEV_SLOTS][3] = { UCX_DEV_FNS(0), UCX_DEV_FNS(1), UCX_DEV_FNS(2), UCX_DEV_FNS(3),
+                                                    UCX_DEV_FNS(4), UCX_DEV_FNS(5), UCX_DEV_FNS(6), UCX_DEV_FNS(7) };
+static int8_t ucx_dev_no_slot(const void *p, void *h) { (void)p; (void)h; return -12; }
+
+/* What dlsym hands out for name (one of the three) found at real. A
+ * create with no slot left fails (UCS_ERR_NO_ELEM) rather than make a list
+ * no "quiesce" sees; a release then goes to the copy as it is. */
+static void *ucx_dev_sym(const char *name, void *real)
+{
+    NOCANCEL;
+    int k = !strcmp(name, "ucp_device_local_mem_list_create") ? 0 :
+            !strcmp(name, "ucp_device_remote_mem_list_create") ? 1 :
+            !strcmp(name, "ucp_device_mem_list_release") ? 2 : -1;
+    Dl_info di;
+    if (k < 0 || real == (void *)ucp_device_local_mem_list_create || real == (void *)ucp_device_remote_mem_list_create ||
+        real == (void *)ucp_device_mem_list_release)
+        return real;
+    void *base = dladdr(real, &di) ? di.dli_fbase : real;
+    shim_image();
+    pthread_mutex_lock(&ucx_slot_mu);
+    int n = 0;
+    while (n < UCX_DEV_SLOTS && ucx_dev_slot[n].base && ucx_dev_slot[n].base != base) n++;
+    if (n < UCX_DEV_SLOTS) {
+        ucx_dev_slot[n].base = base;
+        if (k == 0) ucx_dev_slot[n].lc = (int8_t (*)(const void *, void *))real;
+        else if (k == 1) ucx_dev_slot[n].rc = (int8_t (*)(const void *, void *))real;
+        else ucx_dev_slot[n].rel = (void (*)(void *))real;
+    }
+    pthread_mutex_unlock(&ucx_slot_mu);
+    if (n < UCX_DEV_SLOTS) return ucx_dev_fns[n][k];
+    logf_("%s: more than %d UCX copies: %s", name, UCX_DEV_SLOTS, k < 2 ? "its lists are refused" : "not counted");
+    return k < 2 ? (void *)ucx_dev_no_slot : real;
 }
 
 int ucs_netlink_route_exists(int if_index, const struct sockaddr *sa_remote, int *netmask_len_p)
@@ -6981,6 +7741,7 @@ static void imps_trim(void)
 
 static CUresult mem_unmap(CUdeviceptr va, size_t size)
 {
+    NOCANCEL;
     __typeof__(r_release) rel = REAL(r_release, "cuMemRelease");  /* before mu, as mem_release */
     slock(&mu);
     vop_begin(va, size);
@@ -8156,9 +8917,8 @@ static CUresult w_ipc_get(CUipcMemHandle *out, CUdeviceptr p)
     return CUDA_SUCCESS;
 }
 
-static CUresult w_ipc_open(CUdeviceptr *out, CUipcMemHandle hd, unsigned flags)
+static CUresult ipc_open(CUdeviceptr *out, CUipcMemHandle hd, unsigned flags)
 {
-    NOCANCEL;
     struct wc_ipc w;
     memcpy(&w, &hd, sizeof(w));
     if (w.magic != IPC_MAGIC) {
@@ -8229,6 +8989,17 @@ free_va:
     CU(cuMemAddressFree, va, w.size);
 release:
     REAL(r_release, "cuMemRelease")(h);
+    return r;
+}
+
+/* Cover the import through publication, including the legacy path's
+ * count. Quiesce must see the whole open or wait for it to finish. */
+static CUresult w_ipc_open(CUdeviceptr *out, CUipcMemHandle hd, unsigned flags)
+{
+    NOCANCEL;
+    gate_enter(&mgate);
+    CUresult r = ipc_open(out, hd, flags);
+    gate_exit(&mgate);
     return r;
 }
 
@@ -8976,6 +9747,11 @@ void *dlsym(void *handle, const char *name)
     /* NCCL's plugin tables, and the DEVX functions its DOCA layer looks up
      * in libmlx5 (nvsnap_rdma_users.c). Only from a handle: the default
      * scope is the caller's. */
+    /* UCX's GPU-device API from a plugin's own UCX copy (see ucx_dev_sym). */
+    if (handle != RTLD_NEXT && handle != RTLD_DEFAULT && !strncmp(name, "ucp_device_", 11)) {
+        void *real = next(handle, name);
+        return real ? ucx_dev_sym(name, real) : NULL;
+    }
     if (handle != RTLD_NEXT && handle != RTLD_DEFAULT &&
         (!strncmp(name, "nccl", 4) || !strncmp(name, "mlx5dv_devx_obj_", 16)))
         return dlsym_nccl(handle, name, next);
@@ -8985,13 +9761,16 @@ void *dlsym(void *handle, const char *name)
     return next(handle, name);
 }
 
-/* ── NCCL's verbs library, for an NCCL without NCCL_IBVERBS_LIB ────────
- * NCCL reads NCCL_IBVERBS_LIB from 2.30.7 (src/misc/ibvsymbols.cc); an
- * older one dlopens "libibverbs.so", then "libibverbs.so.1", and its RDMA
- * devices stay outside libnvsnap_ibv, so "quiesce" refuses the capture.
- * With the variable naming libnvsnap_ibv.so (the webhook's
- * webhook.gpushareIBV), NCCL's own dlopen of either name gets that
- * library, as a newer NCCL would load it.
+/* ── NCCL's verbs library ─────────────────────────────────────────────
+ * NCCL dlopens "libibverbs.so", then "libibverbs.so.1", by name, unless
+ * NCCL_IBVERBS_LIB (2.30.7 and later: from the env, else from
+ * NCCL_CONF_FILE) names a library it loads first. The shim never sets that
+ * variable: which verbs NCCL loads is NCCL's choice. The webhook names
+ * libnvsnap_ibv.so in NVSNAP_IBV_LIB; NCCL's dlopen of either default name
+ * then gets that library, wrapping the copy NCCL's own search path finds
+ * (load_as), as NCCL would have loaded it. Any other library NCCL loads (a
+ * vendor provider, by any name or path) is left alone: its RDMA devices
+ * stay outside libnvsnap_ibv, and "quiesce" refuses the capture.
  *
  * Only NCCL's: the dlopen comes from code in an object that defines
  * ncclGetVersion. libnvsnap_ibv exports only the verbs NCCL looks up, at
@@ -9099,8 +9878,12 @@ static __attribute__((noinline)) void *ibv_redirect(const char *file, int mode, 
         (mode & (RTLD_NOLOAD | RTLD_GLOBAL)))
         return NULL;
     /* A path only (the webhook sets one): a bare name would be searched
-     * from this library's RUNPATH, not NCCL's, and could load another file. */
-    const char *lib = getenv("NCCL_IBVERBS_LIB"), *base = lib ? strrchr(lib, '/') : NULL;
+     * from this library's RUNPATH, not NCCL's, and could load another file.
+     * NCCL_IBVERBS_LIB naming it (the annotation "true", for an NCCL
+     * before 2.30.7) counts too. */
+    const char *lib = getenv("NVSNAP_IBV_LIB");
+    if (!lib || !*lib) lib = getenv("NCCL_IBVERBS_LIB");
+    const char *base = lib ? strrchr(lib, '/') : NULL;
     if (!base || strcmp(base + 1, "libnvsnap_ibv.so")) return NULL;
     void *nccl = nccl_object(caller);
     dlopen_fn next = next_dlopen(), g = glibc_dlopen();
@@ -9113,10 +9896,14 @@ static __attribute__((noinline)) void *ibv_redirect(const char *file, int mode, 
      * loaded first: a loaded soname is matched before any path is searched,
      * so libnvsnap_ibv gets it; kept for libnvsnap_ibv when it loads,
      * released when it does not, so NCCL's own call then finds what it
-     * would have. */
+     * would have. By the name NCCL asked for (file), never another: an
+     * earlier directory may hold only libibverbs.so.1, and loading that
+     * name would hand NCCL, and every later caller of the soname, another
+     * provider than without this library. */
     const char *real = getenv("NVSNAP_IBV_REAL_LIB");
-    if (!real || !*real) real = "libibverbs.so.1";
-    void *backend = load_as(nccl, real);
+    int named = real && *real;
+    if (!named) real = "libibverbs.so.1";
+    void *backend = load_as(nccl, named ? real : file);
     const char *err = backend ? NULL : dlerror();
     if (!backend) {
         logf_("NCCL's dlopen of %s: %s cannot load the real verbs (%s); NCCL keeps the system's verbs", file, lib,
@@ -9138,7 +9925,7 @@ static __attribute__((noinline)) void *ibv_redirect(const char *file, int mode, 
     }
     void *h = next(lib, mode);
     if (h) {
-        logf_("NCCL's dlopen of %s: loaded %s (NCCL_IBVERBS_LIB)", file, lib);
+        logf_("NCCL's dlopen of %s: loaded %s", file, lib);
         return h;
     }
     logf_("NCCL's dlopen of %s: cannot load %s (%s); NCCL keeps the system's verbs", file, lib, dlerror());
@@ -9161,6 +9948,9 @@ void *dlopen(const char *file, int mode)
 /* What holds RDMA outside libnvsnap_ibv, and NCCL's GIN and net plugins
  * (one translation unit with this file). */
 #include "nvsnap_rdma_users.c"
+
+/* UCX release and rebuild (one translation unit with this file). */
+#include "nvsnap_ucx.c"
 
 /* RESERVE can have moved a table without publishing its new address
  * when another thread forks. Even a vector of length zero can then
@@ -9206,10 +9996,18 @@ static void shim_reset(void)
     sync_running = sync_done = 0;
     sync_tid = 0;
     keep_reset();
-    pthread_mutex_t *locks[] = { &imex_mu, &untracked_mu, &mu, &sync_mu, &gate_mu, &kmu, &klmu, &ksmu,
-                                 &kqmu, &kdmu, &khand_mu, &rmu, &smu, &nccl_mu };
+    /* A parent could be growing the vector at fork. Keep the loaded
+     * copies' function slots, discard the parent's device lists. */
+    ux_child_reset();
+    ucx_dev_tab = NULL;
+    cap_ucx_dev_tab = n_ucx_dev_tab = ucx_dev_live = ucx_dev_made = 0;
+    /* UCX can call CUDA with mu already held during release and load. */
+    mu = (pthread_mutex_t)PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_mutex_t *locks[] = { &imex_mu, &untracked_mu, &sync_mu, &gate_mu, &kmu, &klmu, &ksmu,
+                                 &kqmu, &kdmu, &khand_mu, &rmu, &smu, &nccl_mu, &ucx_dev_mu, &ucx_slot_mu,
+                                 &ux_mu, &ux_gate_mu, &ux_holder_mu, &ux_lib_mu };
     for (size_t i = 0; i < sizeof(locks) / sizeof(locks[0]); i++) pthread_mutex_init(locks[i], NULL);
-    pthread_cond_t *cvs[] = { &vop_cv, &sync_cv, &gate_cv, &bind_cv };
+    pthread_cond_t *cvs[] = { &vop_cv, &sync_cv, &gate_cv, &bind_cv, &ux_gate_cv };
     for (size_t i = 0; i < sizeof(cvs) / sizeof(cvs[0]); i++) pthread_cond_init(cvs[i], NULL);
     kq_init();
     kq_once = (pthread_once_t)PTHREAD_ONCE_INIT;
@@ -9224,5 +10022,6 @@ static void shim_atfork_child(void)
 __attribute__((constructor)) static void shim_load(void)
 {
     img_init();
+    ux_close_init();  /* nvsnap_ucx.c's close: resolved before any app thread */
     pthread_atfork(NULL, NULL, shim_atfork_child);
 }

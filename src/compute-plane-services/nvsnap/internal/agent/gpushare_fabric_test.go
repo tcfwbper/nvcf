@@ -378,14 +378,15 @@ func TestFabricSessionNames(t *testing.T) {
 }
 
 func TestGPUShareArgs_FabricMap(t *testing.T) {
-	got := gpushareSuspendArgs("/nvsnap-gpushare", "/nvsnap-gpushare/.fabric-s1", []int{7, 8})
+	got := gpushareSuspendArgs("/nvsnap-gpushare", "/nvsnap-gpushare/.fabric-s1", 0, []int{7, 8})
 	want := []string{"--timeout-ms", "120000", "--store", "/nvsnap-gpushare", "--ckpt-dir", "/nvsnap-gpushare",
 		"--fabric-map", "/nvsnap-gpushare/.fabric-s1", "suspend", "7", "8"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("suspend args = %v, want %v", got, want)
 	}
-	if single := gpushareSuspendArgs("/s", "", []int{7}); strings.Contains(strings.Join(single, " "), "fabric") {
-		t.Errorf("single-node suspend carries --fabric-map: %v", single)
+	if single := gpushareSuspendArgs("/s", "", gpushareSyncOpenWait, []int{7}); strings.Contains(strings.Join(single, " "), "fabric") ||
+		slices.Contains(single, "--sync-open") {
+		t.Errorf("single-node suspend carries --fabric-map or --sync-open: %v", single)
 	}
 	got = gpushareResumeArgs("/s/gpus", "/f", false, 0, 0, []int{7})
 	want = []string{"--gpu-map", "/s/gpus", "--fabric-map", "/f", "resume", "7"}
@@ -1097,25 +1098,24 @@ func TestDriveFabric_OpenAbortsWhenAMemberEndsWithoutResuming(t *testing.T) {
 	}
 }
 
-// A member whose tool does not hold its launches (one from before
-// --sync-open) takes no part: the others do not wait for it.
-func TestDriveFabric_OpenLeavesOutMembersThatDoNotHold(t *testing.T) {
-	a, b := &fakeFabricMember{name: "a"}, &fakeFabricMember{name: "b"}
-	b.vote(0, true) // registered, but no HoldsOpen
-	ds, res, cancel := openDrive([]fabricMember{a, b}, time.Minute)
+// Both members omit HoldsOpen. A's token starts the deadline and b's
+// missing token must still prevent an open.
+func TestDriveFabric_OpenWaitsWithoutHoldReports(t *testing.T) {
+	a := &fakeFabricMember{name: "a", reg: true, st: fabricState{Resumed: "11-0"}}
+	b := &fakeFabricMember{name: "b", reg: true}
+	ds, res, cancel := openDrive([]fabricMember{a, b}, 2*fabricPollInterval)
 	defer cancel()
-	a.resumed("11-0")
-	eventually(t, "open reaches a", func() bool { return len(a.opened()) == 1 })
-	if o := a.opened(); !reflect.DeepEqual(o, []string{"11-0 open"}) {
-		t.Errorf("a got %v", o)
+	eventually(t, "abort reaches a", func() bool { return len(a.opened()) == 1 })
+	if o := a.opened(); !reflect.DeepEqual(o, []string{"11-0 abort"}) {
+		t.Errorf("a got %v, want abort", o)
 	}
 	ds.set(1)
 	ds.set(0)
-	if out := <-res; !out.Opened {
-		t.Errorf("outcome = %+v", out)
+	if out := <-res; out.Opened || !strings.HasSuffix(out.OpenAborted, ": b") {
+		t.Errorf("outcome = %+v, want aborted naming b", out)
 	}
 	if o := b.opened(); len(o) != 0 {
-		t.Errorf("b, which does not hold, got %v", o)
+		t.Errorf("b got %v without a token", o)
 	}
 }
 
@@ -1238,10 +1238,9 @@ func (h *markerWarnings) sessions() []string {
 	return slices.Clone(h.seen)
 }
 
-// The open verdict is decided once: a member first seen holding after it
-// was decided (its agent was not reachable before) does not turn the
-// "open" still on its way to another member into an "abort".
-func TestDriveFabric_OpenVerdictIsDecidedOnce(t *testing.T) {
+// A late resume cannot turn an abort still on its way to another member
+// into an open.
+func TestDriveFabric_AbortInFlightIsNotOvertakenByOpen(t *testing.T) {
 	a, c := &fakeFabricMember{name: "a"}, &fakeFabricMember{name: "c"}
 	b := &openBlockedMember{fakeFabricMember: &fakeFabricMember{name: "b"}}
 	b.block.Store(true)
@@ -1249,18 +1248,22 @@ func TestDriveFabric_OpenVerdictIsDecidedOnce(t *testing.T) {
 	defer cancel()
 	a.resumed("11-0")
 	b.resumed("22-0")
-	eventually(t, "open reaches a", func() bool { return len(a.opened()) == 1 })
-	c.holds()
-	time.Sleep(600 * time.Millisecond) // past the deadline
+	eventually(t, "abort reaches a", func() bool { return len(a.opened()) == 1 })
+	c.resumed("33-0")
+	eventually(t, "abort reaches c", func() bool { return len(c.opened()) == 1 })
 	b.block.Store(false)
 	eventually(t, "a verdict reaches b", func() bool { return len(b.opened()) == 1 })
-	if o := b.opened(); !reflect.DeepEqual(o, []string{"22-0 open"}) {
-		t.Errorf("b got %v, want the open a got", o)
+	for m, want := range map[*fakeFabricMember]string{a: "11-0 abort", b.fakeFabricMember: "22-0 abort", c: "33-0 abort"} {
+		if o := m.opened(); !reflect.DeepEqual(o, []string{want}) {
+			t.Errorf("%s got %v, want %s", m.name, o, want)
+		}
 	}
 	ds.set(0)
 	ds.set(1)
 	ds.set(2)
-	<-res
+	if out := <-res; out.Opened || !strings.HasSuffix(out.OpenAborted, ": c") {
+		t.Errorf("outcome = %+v, want aborted naming c", out)
+	}
 }
 
 // The session's GPU member count lands in DIR/members (a number and a
@@ -1284,5 +1287,22 @@ func TestWriteFabricMembers(t *testing.T) {
 		if err != nil || string(got) != fmt.Sprintf("%d\n", n) {
 			t.Errorf("members = %q (%v), want %q", got, err, fmt.Sprintf("%d\n", n))
 		}
+	}
+}
+
+// A successful move leaves the sources stopped. The first member to
+// finish has no resumed marker and must not cause an abort.
+func TestDriveFabric_MoveNeedsNoVerdictWithoutResume(t *testing.T) {
+	a, b := &fakeFabricMember{name: "a"}, &fakeFabricMember{name: "b"}
+	a.holds()
+	b.holds()
+	ds, res, cancel := openDrive([]fabricMember{a, b}, time.Minute)
+	defer cancel()
+	time.Sleep(3 * fabricPollInterval)
+	ds.set(1)
+	time.Sleep(3 * fabricPollInterval)
+	ds.set(0)
+	if out := <-res; out.Opened || out.OpenAborted != "" {
+		t.Fatalf("unexpected open verdict %+v", out)
 	}
 }

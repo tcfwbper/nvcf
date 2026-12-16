@@ -32,6 +32,16 @@ func (d DebugEnv) matches(pod *corev1.Pod) bool {
 	return false
 }
 
+// debugEnvSets reports whether a DebugEnv entry matching pod sets name.
+func (m *Mutator) debugEnvSets(pod *corev1.Pod, name string) bool {
+	for _, d := range m.DebugEnv {
+		if _, ok := d.Env[name]; ok && d.matches(pod) {
+			return true
+		}
+	}
+	return false
+}
+
 // debugEnvPatches sets the matching DebugEnv variables on the pod's GPU
 // containers.
 func (m *Mutator) debugEnvPatches(pod *corev1.Pod) []PatchOp {

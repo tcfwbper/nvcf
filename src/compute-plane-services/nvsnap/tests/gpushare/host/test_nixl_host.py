@@ -51,7 +51,8 @@ from test_rdma_nccl import SHIM, rdma_defines  # noqa: E402
 # re-created connectors fail to register; "late": the engine reaches its
 # first idle point 59 s after the pause asks, and the shutdown takes 2 s.
 # Env: WORKERS (TP workers, all in this process), LEASE, HELD, UCX_LIB (a
-# stub libucp to load, as NIXL loads UCX; its version is 1.<UCX_MINOR>.0).
+# stub libucp to load, as NIXL loads UCX; its version is 1.<UCX_MINOR>.0),
+# PRE (Python run once the RDMA libraries are loaded).
 WORKER = r"""
 import ctypes, enum, os, queue, sys, threading, time, types
 LOG, MODE = sys.argv[1], sys.argv[2]
@@ -222,6 +223,8 @@ if os.environ.get("SHIM"):  # NCCL's verbs over RDMA, loaded as NCCL loads them
     ctypes.CDLL(os.environ["SHIM"], mode=os.RTLD_LOCAL)
 if os.environ.get("FOREIGN"):  # a device file NIXL's shutdown left open
     keep = os.open(os.path.join(os.environ["IBDIR"], "uverbs0"), os.O_RDWR)
+if os.environ.get("PRE"):  # more of NCCL's setup, as a test needs it (test_rdma_fd_reuse.py)
+    exec(os.environ["PRE"])
 h = ctypes.c_ulonglong()
 fd = os.open(os.devnull, os.O_RDONLY)
 imp = ctypes.CDLL("libcuda.so.1").cuMemImportFromShareableHandle

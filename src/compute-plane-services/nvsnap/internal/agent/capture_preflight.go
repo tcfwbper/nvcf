@@ -393,8 +393,8 @@ func rdmaDevices(procBase string, pid int) []string {
 	return devs
 }
 
-// ibvLibName is the verbs library a pod annotated nvsnap.io/gpushare-ibv
-// gives NCCL (webhook GPUShareIBVLibPath).
+// ibvLibName is the verbs library the webhook gives NCCL in pods under the
+// gpushare library (webhook GPUShareIBVLibPath).
 const ibvLibName = "libnvsnap_ibv.so"
 
 // mapsIBVLib reports whether process pid has libnvsnap_ibv.so loaded.
@@ -424,6 +424,61 @@ func netPlugin(procBase string, pid int) string {
 		}
 	}
 	return ""
+}
+
+// maxEnvironBytes bounds the read of a process's environment.
+const maxEnvironBytes = 1 << 20
+
+// ownIBVerbsLib returns the NCCL_IBVERBS_LIB process pid started with when
+// it names a library other than libnvsnap_ibv.so: the workload's own (its
+// image set it; the preloaded library never sets it, gpushare.c
+// ibv_redirect). "" when it names none or the environment cannot be
+// read. /proc/<pid>/environ is the environment the process was started
+// with, as the image and the pod gave it.
+func ownIBVerbsLib(procBase string, pid int) string {
+	f, err := os.Open(filepath.Join(procBase, strconv.Itoa(pid), "environ"))
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, maxEnvironBytes))
+	if err != nil {
+		return ""
+	}
+	// A read that stopped at the limit may end inside an entry: only
+	// NUL-terminated entries are whole (a cut value would name a library
+	// that is not the one the process uses).
+	if len(b) == maxEnvironBytes {
+		if i := strings.LastIndexByte(string(b), 0); i >= 0 {
+			b = b[:i+1]
+		} else {
+			b = nil
+		}
+	}
+	const key = "NCCL_IBVERBS_LIB="
+	for _, kv := range strings.Split(string(b), "\x00") {
+		if v, ok := strings.CutPrefix(kv, key); ok {
+			if filepath.Base(v) == ibvLibName {
+				return ""
+			}
+			return v
+		}
+	}
+	return ""
+}
+
+// maxDetailLibBytes bounds a library path quoted in a finding's detail:
+// the host's response for a container is read with a limit, and an exec
+// string may be 128 KiB.
+const maxDetailLibBytes = 256
+
+// detailLib is lib as a finding quotes it: whole up to maxDetailLibBytes,
+// else its first bytes and how long it is.
+func detailLib(lib string) string {
+	if len(lib) <= maxDetailLibBytes {
+		return lib
+	}
+	return fmt.Sprintf("%s... (%d bytes)", strings.ToValidUTF8(lib[:maxDetailLibBytes], ""), len(lib))
 }
 
 // rdmaFindings blocks the capture of a container whose processes hold
@@ -457,9 +512,13 @@ func rdmaFindings(procBase, pod, container string, rdma map[int][]string) []Pref
 					pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "), ibvLibName, plugin)})
 			continue
 		}
+		detail := fmt.Sprintf("process %d (%s) holds RDMA devices %s: a checkpoint cannot save RDMA state (checkpoint-restore/criu#267); the workload has to release them before it is captured",
+			pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "))
+		if lib := ownIBVerbsLib(procBase, pid); lib != "" {
+			detail += fmt.Sprintf("; its NCCL_IBVERBS_LIB names %s, the workload's own verbs library, which nvsnap does not replace with %s", detailLib(lib), ibvLibName)
+		}
 		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "rdma", PID: pid,
-			Detail: fmt.Sprintf("process %d (%s) holds RDMA devices %s: a checkpoint cannot save RDMA state (checkpoint-restore/criu#267); the workload has to release them before it is captured",
-				pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "))})
+			Detail: detail})
 	}
 	return fs
 }

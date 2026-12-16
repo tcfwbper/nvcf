@@ -6,6 +6,7 @@ go_library(
         "capture_write.go",
         "main.go",
         "pidns_exec.go",
+        "removed_flags.go",
     ],
     importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/cmd/agent",
     visibility = ["//visibility:private"],
@@ -34,11 +35,13 @@ go_test(
         "data_fs_env_test.go",
         "describe_exec_test.go",
         "pidns_exec_test.go",
+        "removed_flags_test.go",
     ],
     embed = [":agent_lib"],
     deps = [
         "//src/compute-plane-services/nvsnap/internal/agent",
         "@com_github_sirupsen_logrus//:logrus",
+        "@com_github_sirupsen_logrus//hooks/test",
         "@org_golang_x_sys//unix",
     ],
 )

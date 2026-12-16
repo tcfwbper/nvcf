@@ -27,7 +27,7 @@ assume the chart's default namespace, `nvsnap-system`.
 - [NvsnapNoCapture24h](#nvsnapnocapture24h)
 - [NvsnapRecordsMissing](#nvsnaprecordsmissing)
 - [Group restores that skip setup](#group-restores-that-skip-setup)
-- [NCCL over RDMA (`webhook.gpushareIBV`)](#nccl-over-rdma-webhookgpushareibv)
+- [NCCL over RDMA (`libnvsnap_ibv.so`)](#nccl-over-rdma-libnvsnap_ibvso)
 - [Checkpoint disk (`agent.captureDiskKeepPercent`)](#checkpoint-disk-agentcapturediskkeeppercent)
   - [Record retirement](#record-retirement)
 - [Agent not ready: data on the image filesystem](#agent-not-ready-data-on-the-image-filesystem)
@@ -132,6 +132,13 @@ until its record is retired, 7 days after its last use. Failures of the workload
    `kubectl -n nvsnap-system exec <agent> -c agent -- ls /var/lib/nvsnap/checkpoints/.failed-logs`
 3. `gpushare-failed`: the record's `gpushareFailure` (last termination) and `gpushareEvidence` (times, probes, last 20
    events). The end of the failed run's log is in the agent's log: search "the end of the failed run's log".
+4. `fd_identity` (`err fd-identity-unavailable (kcmp denied: …)`): the workload's pod runs under a seccomp profile
+   that denies `kcmp` (RuntimeDefault without `CAP_SYS_PTRACE`, or kubelet `seccompDefault: true`). The tool refused
+   before anything was released; the workload runs on, uncaptured. Check the pod's `securityContext.seccompProfile`
+   and the node's kubelet `seccompDefault`. A seccomp filter cannot be loosened in a running process: after changing
+   the profile, recreate the workload's pods before the next capture. If `kcmp` is allowed and the error still names
+   `fd-identity-unavailable`, the process is tainted (the app replaced or closed one of NCCL's RDMA files; see
+   GPUSHARE.md "Taint"): only a new process clears it, so recreate the workload.
 
 ### Leave-running capture failures
 
@@ -235,14 +242,42 @@ then skip the inits that only fill them.
   `nvsnap.io/keep-inits: "true"`. Verification checks that pods stay Ready, not that they serve, so it does not catch
   this.
 
-## NCCL over RDMA (`webhook.gpushareIBV`)
+## NCCL over RDMA (`libnvsnap_ibv.so`)
 
 A checkpoint cannot save RDMA state, so a pod whose NCCL uses InfiniBand or RoCE is refused ("holds RDMA devices").
 
-- **On:** `webhook.gpushareIBV: true`. Pods admitted afterwards get `NCCL_IBVERBS_LIB=/nvsnap/libnvsnap_ibv.so`, which
-  releases NCCL's RDMA state around the capture; NCCL keeps its transport. Not when the container sets
-  `NCCL_IBVERBS_LIB` itself or has an `envFrom` that could (the annotation `nvsnap.io/gpushare-ibv: "true"` overrides
-  that).
+- **Always on** (no switch): pods under the gpushare library get `NVSNAP_IBV_LIB=/nvsnap/libnvsnap_ibv.so`. When
+  NCCL loads its verbs by the default name (`libibverbs.so`, `libibverbs.so.1`), the preloaded library hands it
+  `libnvsnap_ibv.so` over the copy NCCL's own search path finds; it never sets `NCCL_IBVERBS_LIB`. `libnvsnap_ibv.so`
+  releases NCCL's RDMA state around the capture; NCCL keeps its transport. Not when the image, the container or
+  NCCL's `NCCL_CONF_FILE` names another verbs library (a vendor provider): NCCL keeps it and a capture is refused;
+  nor when the container sets `NCCL_IBVERBS_LIB`
+  itself, `webhook.debugEnv` sets it for the pod, the container mounts something else at `/nvsnap`, or it has an
+  `envFrom` that could set it. The annotation `nvsnap.io/gpushare-ibv: "true"` sets `NCCL_IBVERBS_LIB` in the pod's
+  env, over the image's value and over `envFrom`.
+- **Image sets its own:** with NCCL 2.30.7 or later (the first that reads `NCCL_IBVERBS_LIB`), a process whose image
+  sets it to a library other than a default verbs name (`libibverbs.so`, `libibverbs.so.1`) keeps that library, and
+  a capture of it is refused when its NCCL holds RDMA devices; the preflight finding names the library ("its
+  NCCL_IBVERBS_LIB names ..."). A default name, or an older NCCL (which ignores the variable and loads a default
+  name), is wrapped only where admission set `NVSNAP_IBV_LIB` (not, for example, when an unprefixed `envFrom` could
+  set the variable): then the image's value refuses nothing. To capture it, annotate the pod
+  `nvsnap.io/gpushare-ibv: "true"` (the workload owner's choice: NCCL then loads `libnvsnap_ibv.so` over the
+  system's verbs, not the image's library). The annotation does not override a `NCCL_IBVERBS_LIB` the container's
+  `env` sets or `webhook.debugEnv` sets for the pod: remove or change that value too.
+- **Admission time only:** the webhook sets this when a pod is created. Pods already running when the agent is
+  upgraded or rolled back keep what they had: recreate them to get it, or, after a rollback, to drop it. A version
+  before this one injects it again for a pod annotated `nvsnap.io/gpushare-ibv: "true"`, or for every pod when its
+  values set `webhook.gpushareIBV: true`: remove those before recreating pods. Recreate them from the workload's own
+  template (its controller does), not from an exported spec of an admitted pod, which keeps the injected
+  `NCCL_IBVERBS_LIB` (annotated `"true"`); a version before this one ignores the `NVSNAP_IBV_LIB` an unannotated
+  pod's spec carries. Annotating a running pod `"false"` does not remove it either.
+- **Restored pods keep it:** a pod restored from a capture taken while the library was loaded runs with it, whatever
+  the webhook sets now: the restored processes keep their environment and mappings. To drop it after a rollback, start
+  those workloads cold: first turn off their group-capture opt-in (`nvsnap.io/criu-capture: "true"` or
+  `agent.criuCaptureOptIn`), so their pods are not captured again with the library loaded; then delete every capture
+  record of their configuration (the group record alone does not stop every rank's restore; a deleted capture is gone);
+  then recreate their pods, and turn the opt-in back on once the replacements run. A pod restored before the records
+  were deleted keeps the library until it is recreated again.
 - **Check a pod:** the library is loaded when an NCCL process maps it:
   `kubectl exec <pod> -c <container> -- sh -c 'grep -l libnvsnap_ibv.so /proc/[0-9]*/maps'`.
 - **One workload out:** annotate it `nvsnap.io/gpushare-ibv: "false"`.

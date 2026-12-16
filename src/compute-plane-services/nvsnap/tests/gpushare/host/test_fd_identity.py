@@ -40,6 +40,7 @@ Run: python3 -I tests/gpushare/host/test_fd_identity.py
 """
 
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -188,6 +189,21 @@ static volatile int slow_fd = -1, slow_hold, slow_blocked;
 /* closefail: a thread cannot close its own table (close_range(0, ~0, 0)
  * and the /proc/thread-self/fd listing fail). */
 static volatile int close_fail, close_failed;  /* close_failed: own-table closes refused */
+/* Fail getdents64 on this thread's fd directory, then change errno on
+ * the successful close of that same directory. */
+#include <stdio.h>
+#include <string.h>
+static int task_scan_error, task_close_error, task_scan_fd = -1, task_closed;
+static int probe_close(int fd)
+{
+    int r = close(fd);
+    if (r == 0 && fd == task_scan_fd) {
+        task_scan_fd = -1;
+        task_closed++;
+        errno = task_close_error;
+    }
+    return r;
+}
 static long probe_syscall(long nr, ...)
 {
     va_list ap;
@@ -195,6 +211,17 @@ static long probe_syscall(long nr, ...)
     va_start(ap, nr);
     for (int i = 0; i < 6; i++) a[i] = va_arg(ap, long);
     va_end(ap);
+    if (nr == SYS_getdents64 && task_scan_error) {
+        char link[64], path[96], target[96];
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", (int)a[0]);
+        snprintf(path, sizeof(path), "/proc/%d/task/%ld/fd", getpid(), syscall(SYS_gettid));
+        ssize_t n = readlink(link, target, sizeof(target));
+        if (n == (ssize_t)strlen(path) && !memcmp(target, path, n)) {
+            task_scan_fd = (int)a[0];
+            errno = task_scan_error;
+            return -1;
+        }
+    }
     if (close_fail && ((nr == SYS_close_range && a[0] == 0 && a[2] == 0) || nr == SYS_getdents64)) {
         if (nr == SYS_getdents64) __atomic_add_fetch(&close_failed, 1, __ATOMIC_SEQ_CST);  /* its last try */
         errno = EPERM;
@@ -214,7 +241,9 @@ static long probe_syscall(long nr, ...)
 #define syscall(...) probe_syscall(__VA_ARGS__, 0L, 0L, 0L, 0L, 0L, 0L)
 #define sendmsg race_sendmsg
 #define socket race_socket
+#define close(fd) probe_close(fd)
 #include "gpushare.c"
+#undef close
 #undef sendmsg
 #undef socket
 #undef syscall
@@ -222,6 +251,7 @@ static long probe_syscall(long nr, ...)
 #include <linux/seccomp.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
+#include <sys/timerfd.h>
 #include <sys/wait.h>
 
 #ifndef GPUSHARE_KEEPER_THREAD
@@ -418,6 +448,23 @@ static void void_now(char *rep, size_t n)
 #endif
 }
 static void sp(char *s) { for (; *s; s++) if (*s == ' ') *s = '_'; }
+
+/* An app thread with a file table of its own ("private": unshare;
+ * "closerange": close_range(CLOSE_RANGE_UNSHARE) over no open number),
+ * that opens IBDIR/uverbs0 there and stays. private_up: 1 once open, -1
+ * on failure. */
+static int private_up, private_fd = -1;
+static void *private_main(void *x)
+{
+    char p[512];
+    snprintf(p, sizeof(p), "%s/uverbs0", getenv("IBDIR"));
+    int r = !strcmp((const char *)x, "private") ? unshare(CLONE_FILES)
+            : (int)syscall(SYS_close_range, 1000000U, 1000000U, 2U /* CLOSE_RANGE_UNSHARE */);
+    private_fd = r ? -1 : open(p, O_RDWR | O_CLOEXEC);
+    __atomic_store_n(&private_up, private_fd >= 0 ? 1 : -1, __ATOMIC_SEQ_CST);
+    for (;;) usleep(1000);
+    return x;
+}
 
 /* An app thread, running (skip_tid: its tid). */
 static void *plain_main(void *x)
@@ -657,6 +704,16 @@ int main(int argc, char **argv)
 {
     const char *c = argc > 1 ? argv[1] : "";
     char rep[512] = "", r2[512] = "";
+    if (!strcmp(c, "taskgone") || !strcmp(c, "taskio")) {
+        int gone = !strcmp(c, "taskgone");
+        task_scan_error = gone ? ESRCH : EIO;
+        task_close_error = gone ? EPERM : ENOENT;
+        int files, maps, channels;
+        int rc = rdma_all(&files, &maps, &channels);
+        int err = errno;
+        printf("closed=%d rc=%d io_error=%d\n", task_closed, rc, err == EIO);
+        return 0;
+    }
     start_ctl();
     if (!strcmp(c, "first") || !strcmp(c, "second") || !strcmp(c, "both")) {
         extern int stub_map_ok, (*stub_full)(void);
@@ -766,6 +823,63 @@ int main(int argc, char **argv)
         void_now(rep, sizeof(rep));
         sp(rep); sp(r2);
         printf("copy_voided=%d whose=%s key=%llu void=%s\n", is(a, "/dev/null"), r2, key, rep);
+        return 0;
+    }
+    if (!strcmp(c, "r1") && (!strcmp(getenv("R1"), "private") || !strcmp(getenv("R1"), "closerange"))) {
+        /* External review 2026-12-14: a thread with a file table of its
+         * own (unshare(CLONE_FILES), or close_range(CLOSE_RANGE_UNSHARE)
+         * closing nothing) opens a verbs file after "release" answered,
+         * and stays (frozen with the others). "void" must fail on it. */
+        if (exp_fd(7) < 0) return 3;
+        pthread_t pt;
+        if (pthread_create(&pt, NULL, private_main, (void *)getenv("R1"))) return 3;
+        while (!__atomic_load_n(&private_up, __ATOMIC_SEQ_CST)) usleep(1000);
+        if (private_up < 0) return 3;
+        void_now(rep, sizeof(rep));
+        sp(rep);
+        char lp[64], l[512], want[512];
+        snprintf(lp, sizeof(lp), "/proc/self/fd/%d", private_fd);
+        snprintf(want, sizeof(want), "%s/uverbs0", getenv("IBDIR"));
+        ssize_t k = readlink(lp, l, sizeof(l) - 1);
+        printf("void=%s armed_after=%d doomed=%d main_sees=%d\n", rep, __atomic_load_n(&void_armed, __ATOMIC_SEQ_CST),
+               ibv_doomed_here, k > 0 && (l[k] = 0, !strcmp(l, want)));
+        return 0;
+    }
+    if (!strcmp(c, "r1")) {
+        /* R2 (#4188 with #4189): after "release" answered ("void" armed),
+         * before the freeze, a verbs file is opened (R1=open: by the app,
+         * no keeper copy; handed: by libnvsnap_ibv, handed over with the
+         * memory gate closed, as after "quiesce": unkept (KU_GATED) or
+         * kept, by the keeper's mode; nccl: with NCCL's verbs fenced and
+         * released), or a device is mapped and its file closed (map). "void"
+         * must answer "err rdma-left: ...", never ok, and disarm (its
+         * voiding is done; the tool rolls back). none: nothing of RDMA. */
+        const char *how = getenv("R1") ? getenv("R1") : "none";
+        char p[512];
+        snprintf(p, sizeof(p), "%s/uverbs0", getenv("IBDIR"));
+        if (exp_fd(7) < 0) return 3;
+        int fd = strcmp(how, "none") ? open(p, O_RDWR | O_CLOEXEC) : -2;
+        if (fd == -1) return 3;
+        if (!strcmp(how, "map")) {
+            if (mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED) return 3;
+            close(fd);
+        }
+        if (!strcmp(how, "nccl")) __atomic_store_n(&ibv_fenced_here, 1, __ATOMIC_SEQ_CST);
+        if (!strcmp(how, "handed")) {
+            __atomic_store_n(&mgate.closed, 1, __ATOMIC_SEQ_CST);
+            nvsnap_gpushare_rdma_fd(fd, 1);
+            __atomic_store_n(&mgate.closed, 0, __ATOMIC_SEQ_CST);
+        }
+        if (!strcmp(how, "devx")) {  /* a DEVX channel left (the probe names timerfds so) */
+            close(fd);
+            if (timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC) < 0) return 3;
+        }
+        void_now(rep, sizeof(rep));
+        sp(rep);
+        int armed = __atomic_load_n(&void_armed, __ATOMIC_SEQ_CST);
+        if (frozen_request("void 0", r2, sizeof(r2))) snprintf(r2, sizeof(r2), "err frozen request failed");
+        sp(r2);
+        printf("void=%s armed_after=%d again=%s doomed=%d\n", rep, armed, r2, ibv_doomed_here);
         return 0;
     }
     if (!strcmp(c, "t8")) {
@@ -1957,6 +2071,9 @@ def serve():
                 rep = "ok not released"
             elif frozen:
                 released = False
+                if "rdmaleft" in opts:  # R2: RDMA the dump cannot take is left at the armed "void"
+                    rep = ('err rdma-left: 1 RDMA device file(s) open, 0 mapped, 0 DEVX channel file(s) at "void" '
+                           '(opened or mapped after "release" answered); CRIU cannot dump them')
         elif cmd == "quiesce":
             rep = "ok quiesced"
         elif cmd == "poll":
@@ -2033,9 +2150,16 @@ class FdIdentity(unittest.TestCase):
                 f.write(text)
         subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(t, "libcuda.so.1"), os.path.join(t, "stub.c")],
                        check=True)
-        subprocess.run(["gcc", "-O2", "-rdynamic", "-I", SRC, "-I", CUDA_INC, "-o", os.path.join(t, "probe"),
-                        os.path.join(t, "probe.c"), os.path.join(t, "libcuda.so.1"), "-Wl,-rpath," + t, "-ldl",
-                        "-lpthread"], check=True)
+        # R2: the fence in "void" counts files under ib/ as RDMA devices.
+        os.mkdir(os.path.join(t, "ib"))
+        with open(os.path.join(t, "ib", "uverbs0"), "wb") as f:
+            f.write(b"\0" * 4096)
+        for name, extra in (("probe", []), ("probe-noproc", ['-DGPUSHARE_PROC_SELF="%s/noproc"' % t])):
+            subprocess.run(["gcc", "-O2", "-rdynamic", "-I", SRC, "-I", CUDA_INC,
+                            '-DGPUSHARE_RDMA_DIR="%s/"' % os.path.join(t, "ib"),
+                            '-DGPUSHARE_DEVX_EVENT="anon_inode:[timerfd]"'] + extra + ["-o", os.path.join(t, name),
+                           os.path.join(t, "probe.c"), os.path.join(t, "libcuda.so.1"), "-Wl,-rpath," + t, "-ldl",
+                           "-lpthread"], check=True)
         subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(t, "libslow.so"), os.path.join(t, "slow.c"),
                         "-ldl"], check=True)
         os.mkdir(os.path.join(t, "tool"))
@@ -2049,8 +2173,8 @@ class FdIdentity(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def probe(self, case, **env):
-        p = subprocess.run([os.path.join(self.tmp, "probe"), case], capture_output=True, text=True, timeout=60,
+    def probe(self, case, binary="probe", **env):
+        p = subprocess.run([os.path.join(self.tmp, binary), case], capture_output=True, text=True, timeout=60,
                            env=dict(os.environ, **env))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         out = dict(kv.split("=", 1) for kv in p.stdout.split() if "=" in kv)
@@ -2100,6 +2224,101 @@ class FdIdentity(unittest.TestCase):
                         out["void"].startswith("err_keeper_broken"), out)
         self.assertEqual(out["whose"], "err_unproven", out)
         self.assertEqual(out["key"], "0", out)
+
+    # R2, a merge condition of #4188 with #4189: release's fence runs again
+    # as the last step of "void", with the app's threads frozen. A verbs
+    # file opened after "release" (with no keeper copy, or handed over with
+    # the gates closed), a verbs device first opened between "quiesce" and
+    # the freeze (#4189's residual R1), or any RDMA file or mapping left,
+    # fails "void" as "err rdma-left: ...": never success. "void" disarms
+    # (its voiding is done), and the tool rolls the capture back
+    # (test_r2_tool_rolls_back_on_rdma_left_at_void).
+    def r1(self, how, binary="probe"):
+        return self.probe("r1", binary=binary, R1=how, IBDIR=os.path.join(self.tmp, "ib"))
+
+    def test_r2_void_with_nothing_of_rdma_left_passes(self):
+        out = self.r1("none")
+        self.assertTrue(out["void"].startswith("ok"), out)
+        self.assertEqual(out["armed_after"], "0", out)
+
+    def test_r2_verbs_fd_opened_after_release_with_no_keeper_copy_fails_void(self):
+        out = self.r1("open")
+        self.assertTrue(out["void"].startswith("err_rdma-left:_1_RDMA_device_file(s)_open,_0_mapped,_0_DEVX_channel_"
+                                               "file(s)_at_\"void\""), out)
+        self.assertEqual(out["armed_after"], "0", out)  # voided: the rollback needs no second "void"
+        self.assertEqual(out["doomed"], "0", out)  # NCCL's verbs were not fenced: they run again
+
+    def test_r2_verbs_fd_in_a_threads_own_file_table_fails_void(self):
+        # External review 2026-12-14 (P2): the fence read only the
+        # process's table (/proc/self/fd); a thread's own table
+        # (/proc/self/task/<tid>/fd) holding a verbs file passed "void".
+        for how in ("private", "closerange"):
+            with self.subTest(how=how):
+                out = self.r1(how)
+                self.assertEqual(out["main_sees"], "0", out)  # only the thread's table holds it
+                self.assertTrue(out["void"].startswith("err_rdma-left:_1_RDMA_device_file(s)_open"), out)
+                self.assertEqual(out["armed_after"], "0", out)
+
+    def test_r2_verbs_fd_handed_over_with_the_gates_closed_fails_void(self):
+        # #4189's J2 fix: libnvsnap_ibv's handover of a verbs file opened
+        # once "quiesce" closed the gates starts no sender (KU_GATED, unkept)
+        # where pidfd_getfd is denied; with it, the keeper takes a copy.
+        # Either way the file is open at "void": a failure, never ok.
+        out = self.r1("handed")
+        self.assertTrue(out["void"].startswith("err_rdma-left:_1_RDMA_device_file(s)_open"), out)
+
+    def test_rdma_scan_ignores_a_vanished_task_even_if_close_sets_eperm(self):
+        out = self.probe("taskgone")
+        self.assertEqual((out["closed"], out["rc"]), ("1", "0"), out)
+
+    def test_rdma_scan_refuses_an_io_failure_even_if_close_sets_enoent(self):
+        out = self.probe("taskio")
+        self.assertEqual((out["closed"], out["rc"], out["io_error"]), ("1", "-1", "1"), out)
+
+    def test_r2_rdma_mapping_left_after_its_file_closed_fails_void(self):
+        out = self.r1("map")
+        self.assertTrue(out["void"].startswith("err_rdma-left:_0_RDMA_device_file(s)_open,_1_mapped,_0_DEVX_channel_"
+                                               "file(s)_at_\"void\""), out)
+
+    def test_r2_devx_channel_left_fails_void(self):
+        # Release's fence counts DEVX channel files but does not refuse on
+        # them (UCX drops them with its contexts); none may be left for the
+        # dump: "void" fails on one.
+        out = self.r1("devx")
+        self.assertTrue(out["void"].startswith("err_rdma-left:_0_RDMA_device_file(s)_open,_0_mapped,_1_DEVX_channel_"
+                                               "file(s)"), out)
+
+    def test_r2_late_rdma_with_nccls_verbs_released_fails_void_without_a_doom(self):
+        # #4188 review P2-1: "release" succeeded, so the tool's rollback
+        # ("load") re-creates NCCL's queue pairs; the fence fails the
+        # capture and condemns nothing (test_ibv.py runs the rank again).
+        out = self.r1("nccl")
+        self.assertTrue(out["void"].startswith("err_rdma-left:_1_RDMA_device_file(s)_open"), out)
+        self.assertNotIn("cannot_run_again", out["void"], out)
+        self.assertEqual(out["doomed"], "0", out)
+
+    def test_r2_fence_that_cannot_read_the_fd_table_fails_void(self):
+        # The scan cannot look (no such /proc: probe-noproc): RDMA left is
+        # not known to be none, so never ok.
+        out = self.r1("none", binary="probe-noproc")
+        self.assertTrue(out["void"].startswith("err_rdma-left:_cannot_read_this_process's_open_files"), out)
+
+    def test_r2_frozen_fence_takes_no_lock_and_allocates_nothing(self):
+        # Frozen app threads may hold the allocator's lock, stdio's or the
+        # shim's: the fence in "void" and what it calls use none of them.
+        with open(os.path.join(SRC, "gpushare.c")) as f:
+            src = f.read()
+        bad = re.compile(r"\b(malloc|calloc|realloc|free|fopen|fclose|fgets|opendir|readdir|closedir|strerror|logf_|"
+                         r"slock|lock_ctl|pthread_mutex_lock|pthread_cond_wait|PUSH|RESERVE|rdma_all|rdma_scan)\s*\(")
+        for fn in ("rdma_frozen_one", "rdma_frozen_maps", "rdma_fence_frozen", "each_entry"):
+            m = re.search(r"\n(?:static )?[^\n;]*\b%s\([^\n]*\)\n\{\n(.*?)\n\}\n" % fn, src, re.S)
+            self.assertIsNotNone(m, fn)
+            self.assertIsNone(bad.search(m.group(1)), "%s: %s" % (fn, bad.search(m.group(1))))
+        # and it is the last step of the armed "void", after the keeper exits
+        body = re.search(r"\nstatic void do_void\(char \*reply, size_t n, const char \*arg\)\n\{\n(.*?)\n\}\n", src,
+                         re.S).group(1)
+        i, k, d = body.find("rdma_fence_frozen("), body.find("KQ_EXIT"), body.find("void_armed, 0")
+        self.assertTrue(0 <= k < i < d, (k, i, d))
 
     def test_t8_void_with_app_threads_running_is_refused(self):
         out = self.probe("t8")
@@ -2707,6 +2926,25 @@ class FdIdentity(unittest.TestCase):
         self.assertTrue([c for c in cmds if c.startswith("resume")], cmds)
         self.assertNotIn("suspended; holder pid=", out)
         self.assertNotIn("suspend failed and so did the rollback", out)
+
+    def test_r2_tool_rolls_back_on_rdma_left_at_void(self):
+        # R2: "void" voided the copies and let the keeper go, but RDMA the
+        # dump cannot take is left ("err rdma-left: ..."): the tool does not
+        # checkpoint, and rolls back (load, remap, resume) as after a failed
+        # release: the workload runs on, never "suspended", never a failed
+        # rollback.
+        pid, log = self.rank("rdmaleft")
+        p = self.suspend(pid)
+        out = p.stdout + p.stderr
+        self.assertNotEqual(p.returncode, 0, out)
+        self.assertIn('pid=%d: RDMA left at "void" (above): not checkpointed, rolling back' % pid, out)
+        self.assertNotIn("suspend failed and so did the rollback", out)
+        self.assertNotIn("suspended; holder pid=", out)
+        self.assertIn("suspend failed; rolled back, the workload runs as before", out)
+        self.assertIn('"outcome":"failed","source":"resumed","class":"release"', out)
+        cmds = self.cmds(log)
+        after = cmds[[i for i, c in enumerate(cmds) if c.startswith("void") and "frozen=1" in c][-1]:]
+        self.assertTrue([c for c in after if c.startswith("resume")], cmds)
 
     def test_t10_unfit_keeper_is_refused_before_the_guard_vote_and_release(self):
         # Review of #4181: "void 0" asks the shim whether its keeper is fit;

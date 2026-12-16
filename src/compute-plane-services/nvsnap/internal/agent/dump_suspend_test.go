@@ -86,7 +86,7 @@ func (s *dumpSteps) source(base string, pids []int, leaveRunning bool, dumpRuns 
 	return sourceDump{
 		on: true, nixlOptIn: true, leaveRunning: leaveRunning, procBase: base, hostPID: 5000, targetHostPID: 5000, pids: pids,
 		toolText: nixlToolText, checkpointDir: base,
-		suspend: func(context.Context, int, []int, string, *logrus.Entry) (string, bool, error) {
+		suspend: func(context.Context, int, []int, string, time.Duration, *logrus.Entry) (string, bool, error) {
 			if err := s.step("suspend"); err != nil {
 				return "", false, err
 			}
@@ -375,5 +375,57 @@ func TestDumpAroundSuspend_RefusesNIXLPauseWithModelExpress(t *testing.T) {
 	}
 	if want := []string{"mx-pause", "mx-resume"}; !slices.Equal(s.calls, want) {
 		t.Errorf("steps = %v, want %v", s.calls, want)
+	}
+}
+
+// Across nodes, the suspend gets the same --sync-open as the
+// resume: a suspend that released and then failed rolls back with its GPU
+// launches held until every node has resumed (review of #4188, pass 22: a
+// rollback resumed before the other nodes had rebound). A successful move needs no resume.
+func TestDumpAroundSuspend_SuspendRollbackHoldsAsTheResume(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		leaveRunning bool
+		fabric       bool
+		want         time.Duration
+		resumeOnly   bool
+	}{
+		{"in place across nodes", true, true, gpushareSyncOpenWait, false},
+		{"dump for a move across nodes", false, true, gpushareSyncOpenWait, false},
+		{"in place, one node", true, false, 0, false},
+		{"resume-only tool", true, true, gpushareSyncOpenWait, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, pids := fakeDumpSource(t)
+			s := &dumpSteps{fail: map[string]bool{"dump": true}}
+			s.install(t)
+			d := s.source(base, pids, tc.leaveRunning, true)
+			d.toolText += "  --sync-open MS ...\n--sync-open goes with resume or suspend\n"
+			if tc.resumeOnly {
+				d.toolText = "--sync-open goes with resume\n"
+			}
+			d.syncOpenAsked = true
+			if tc.fabric {
+				d.fabric, d.fabricDir = &fabricSessionDir{}, "/f"
+			}
+			suspendSync, resumeSync := time.Duration(-1), time.Duration(-1)
+			d.suspend = func(_ context.Context, _ int, _ []int, _ string, sync time.Duration, _ *logrus.Entry) (string, bool, error) {
+				suspendSync = sync
+				return "GPU-0", true, s.step("suspend")
+			}
+			d.resume = func(_ context.Context, _ int, _ []int, _ string, sync time.Duration, _ *logrus.Entry) error {
+				resumeSync = sync
+				return s.step("gpu-resume")
+			}
+			a := &Agent{config: Config{Webhook: WebhookConfig{NIXLPause: true}}}
+			_, _ = a.dumpAroundSuspend(context.Background(), d, testLog())
+			wantSuspend := tc.want
+			if tc.resumeOnly {
+				wantSuspend = 0
+			}
+			if suspendSync != wantSuspend || resumeSync != tc.want {
+				t.Errorf("suspend --sync-open %s, resume %s; want %s and %s", suspendSync, resumeSync, wantSuspend, tc.want)
+			}
+		})
 	}
 }

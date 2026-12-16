@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/sirupsen/logrus"
 )
@@ -302,9 +303,31 @@ func TestGPUShareSuspendReadsTheResultLine(t *testing.T) {
 			}
 			return "", toolErr
 		})
-		_, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", log)
+		_, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", 0, log)
 		if suspended || err == nil || sourceMustBeReplaced(err) != c.replace {
 			t.Errorf("%s: suspended=%v replace=%v (%v), want replace=%v", c.name, suspended, sourceMustBeReplaced(err), err, c.replace)
 		}
+	}
+}
+
+// A pipe failure after Start can hide a successful suspend. Inject the
+// error through a copy goroutine so Wait reports it without a 10 s sleep.
+func TestToolResult_FailedWait(t *testing.T) {
+	for _, line := range []string{"", `nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class":"lock"}`} {
+		cmd := exec.CommandContext(t.Context(), "sh", "-c", `printf '%s' "$1" >&2; exit 0`, "tool", line) //nolint:gosec // fixed script and test inputs
+		cmd.Stdin = iotest.ErrReader(exec.ErrWaitDelay)
+		_, err := runTool(cmd, []string{"suspend", "7"})
+		if !errors.Is(err, exec.ErrWaitDelay) || cmd.ProcessState == nil || !cmd.ProcessState.Success() {
+			t.Fatalf("want a pipe error after exit 0, got %v (%v)", err, cmd.ProcessState)
+		}
+		if !sourceMustBeReplaced(suspendFailure(err)) {
+			t.Errorf("unverified source spared after a wait failure with stderr %q", line)
+		}
+	}
+	cmd := exec.CommandContext(t.Context(), "./missing")
+	cmd.Dir = t.TempDir()
+	_, err := runTool(cmd, []string{"suspend", "7"})
+	if err == nil || cmd.Process != nil || sourceMustBeReplaced(suspendFailure(err)) {
+		t.Fatalf("a tool that never started cannot suspend the source, got %v", err)
 	}
 }

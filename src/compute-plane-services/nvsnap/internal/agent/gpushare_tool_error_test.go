@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/sirupsen/logrus"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 )
 
 // exitError is a real *exec.ExitError (status 1).
@@ -134,5 +136,22 @@ func TestWriteToolOutput_KeptWithTheFailedCapture(t *testing.T) {
 	writeToolOutput(other, errors.New("criu dump: exit status 1"))
 	if ents, _ := os.ReadDir(other); len(ents) != 0 {
 		t.Errorf("wrote %d files for an error that is not the tool's", len(ents))
+	}
+}
+
+// TestToolError_FDIdentityRefusalIsNamed: the GPU tool's refusal when kcmp
+// is denied (a seccomp profile) reaches the capture's error, a group
+// record's cut of it, and the capture metric as its own reason.
+func TestToolError_FDIdentityRefusalIsNamed(t *testing.T) {
+	out := "pid=1150 quiesce: err fd-identity-unavailable (kcmp denied: Operation not permitted; a seccomp profile " +
+		"without it?): NCCL's RDMA files and exported memory fds cannot be told from other files at the same numbers\n" +
+		"pid=1150 resume: ok resumed (0 multicast bind(s), 0 multicast mapping(s))\n"
+	err := &toolError{args: suspendArgs, err: exitError(t), out: out}
+	full := "500 Internal Server Error: checkpoint failed: CRIU dump failed (criu-v2): gpushare suspend: " + err.Error()
+	if got := metrics.Reason(full); got != "fd_identity" {
+		t.Errorf("reason %q, want fd_identity: %q", got, full)
+	}
+	if !strings.Contains(memberFailure("ns/rank-0", full), metrics.FDIdentityText) {
+		t.Error("a group record's cut of the member's error loses the named refusal")
 	}
 }

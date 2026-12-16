@@ -14,7 +14,7 @@ package agent
 //     every tool writes its new handles to DIR/out and waits for DIR/in,
 //     the out files of every pod concatenated.
 //
-// An in-place resume (leave-running) adds a third: no node's GPU launches
+// A source resume (leave-running or rollback) adds a third: no GPU launches
 // may run until every node has resumed. Each node binds its share of the
 // memory multicast across nodes (NCCL NVLS) at its resume; a node that
 // launched before another had bound its share would have its NVLink
@@ -161,8 +161,8 @@ type fabricSessionDir struct {
 	// container is the directory as the workload and the tool see it.
 	container string
 	// holdsOpen: this node's tool holds the GPU launches at its in-place
-	// resume until the driver's open verdict (--sync-open). The driver
-	// waits only for the members that do.
+	// resume until the driver's open verdict (--sync-open). Older drivers
+	// use this to decide which members to wait for.
 	holdsOpen atomic.Bool
 	// warnedMarker: a malformed DIR/resumed was logged. The driver reads
 	// the state every fabricPollInterval, and the workload writes the
@@ -610,10 +610,9 @@ type fabricDriveOpts struct {
 	// NoExchange: this drive does not exchange handle lists (another drive
 	// of the session does, over the members that have them).
 	NoExchange bool
-	// Open: an in-place resume. The members whose tools hold their GPU
-	// launches at the resume (HoldsOpen) get "open" once every one of
-	// them has reported resumed. OpenDeadline, from the first report,
-	// bounds the wait (zero: none).
+	// Open: every member was asked to hold its GPU launches at source
+	// resume. The first resumed token starts the wait for all members.
+	// OpenDeadline bounds that wait (zero: none).
 	Open         bool
 	OpenDeadline time.Duration
 }
@@ -651,7 +650,7 @@ func driveFabric(ctx context.Context, members []fabricMember, done func(i int) b
 	unlockDone, exchanged := false, false
 	var opener *fabricOpener
 	if opts.Open {
-		opener = &fabricOpener{deadline: opts.OpenDeadline, holds: map[int]bool{}, tokens: map[int]string{}, sent: map[int]string{}}
+		opener = &fabricOpener{deadline: opts.OpenDeadline, tokens: map[int]string{}, sent: map[int]string{}}
 	}
 	tick := time.NewTicker(fabricPollInterval)
 	defer tick.Stop()
@@ -762,17 +761,18 @@ func driveFabric(ctx context.Context, members []fabricMember, done func(i int) b
 	}
 }
 
-// fabricOpener runs the open phase of an in-place group resume. Each
-// member whose tool holds its GPU launches at the resume (HoldsOpen, seen
-// from the vote on) writes DIR/resumed with a token once resumed, and
-// waits for "<token> open" or "<token> abort" in DIR/o.
+// fabricOpener coordinates a source resume, including a failed move's
+// rollback. groupCheckpoint requests GPUShareSyncOpen from every fabric
+// member. A missed poll can hide a suspended member's HoldsOpen, so all
+// members count from the start. A tool holding launches writes DIR/resumed
+// with a token and waits for "<token> open" or "<token> abort" in DIR/o.
 //
-//   - Once every member that holds and still runs has reported resumed,
-//     each gets "open" for its own token. A member that reported resumed
+//   - Once every member has reported resumed, each running member
+//     gets "open" for its own token. A member that reported resumed
 //     and then ended counts as resumed: its share of the multicast memory
 //     was bound.
-//   - A member that holds and ends without reporting resumed (its resume
-//     failed), or one that has not reported by deadline after the first
+//   - A member that ends without reporting resumed, or one that has
+//     not reported by the deadline after the first
 //     report, ends the wait: every member that resumed gets "abort", now
 //     or when it reports. Its tool then lets the launches through anyway
 //     and its capture fails as stalled: a launch may hit memory a node
@@ -781,14 +781,12 @@ func driveFabric(ctx context.Context, members []fabricMember, done func(i int) b
 //
 // The verdict is decided once and never replaced: an "open" that some
 // members already have is delivered to the rest even if one of them ends
-// meanwhile. A member that does not hold (a tool from before --sync-open)
-// is not waited for. Tokens scope the verdicts: a tool reads only a verdict
+// meanwhile. Tokens scope the verdicts: a tool reads only a verdict
 // for the token it wrote, in a session directory made fresh for the
 // session. Durations are the driver's own; no clock is compared across
 // nodes.
 type fabricOpener struct {
 	deadline time.Duration
-	holds    map[int]bool   // members seen holding their launches
 	tokens   map[int]string // each member's latest resumed token
 	sent     map[int]string // the token each member has the verdict for
 	first    time.Time      // when the first resumed marker was seen
@@ -804,41 +802,34 @@ func (o *fabricOpener) drive(ctx context.Context, members []fabricMember, runnin
 	isRunning := make(map[int]bool, len(running))
 	for _, i := range running {
 		isRunning[i] = true
-		st, ok := states[i]
-		if !ok {
-			continue
-		}
-		if st.HoldsOpen {
-			o.holds[i] = true
-		}
-		if st.Resumed != "" {
-			o.tokens[i] = st.Resumed
+		if token := states[i].Resumed; token != "" {
+			o.tokens[i] = token
 			if o.first.IsZero() {
 				o.first = time.Now()
 			}
 		}
 	}
+	// A successful move leaves the source stopped. Only a resume or
+	// rollback starts the open phase, even if every member supports it.
+	if len(o.tokens) == 0 {
+		return
+	}
 	if o.verdict == "" {
 		var ended, missing []string
-		waiting := 0
 		for i := range members {
-			switch {
-			case !o.holds[i]:
-			case !isRunning[i]:
-				if o.tokens[i] == "" {
-					ended = append(ended, members[i].Name())
-				}
-			default:
-				waiting++
-				if o.tokens[i] == "" {
-					missing = append(missing, members[i].Name())
-				}
+			if o.tokens[i] != "" {
+				continue
+			}
+			if isRunning[i] {
+				missing = append(missing, members[i].Name())
+			} else {
+				ended = append(ended, members[i].Name())
 			}
 		}
 		switch {
 		case len(ended) > 0:
 			o.verdict, o.reason = fabricVerdictAbort, "member(s) ended before reporting resumed: "+strings.Join(ended, ", ")
-		case waiting > 0 && len(missing) == 0:
+		case len(missing) == 0:
 			o.verdict = fabricVerdictOpen
 		case o.deadline > 0 && !o.first.IsZero() && time.Since(o.first) > o.deadline:
 			o.verdict, o.reason = fabricVerdictAbort, fmt.Sprintf("member(s) did not report resumed within %s of the first: %s",
@@ -846,7 +837,7 @@ func (o *fabricOpener) drive(ctx context.Context, members []fabricMember, runnin
 		}
 		switch o.verdict {
 		case fabricVerdictOpen:
-			log.WithFields(logrus.Fields{"members": waiting, "spread": time.Since(o.first).Round(time.Millisecond).String()}).
+			log.WithFields(logrus.Fields{"members": len(members), "spread": time.Since(o.first).Round(time.Millisecond).String()}).
 				Info("gpushare fabric: every node resumed; opening the GPU launch gates")
 		case fabricVerdictAbort:
 			log.Warn("gpushare fabric: not every node resumed (" + o.reason + "); the nodes that did let their GPU launches through anyway")
@@ -857,9 +848,6 @@ func (o *fabricOpener) drive(ctx context.Context, members []fabricMember, runnin
 	}
 	all := true
 	for _, i := range running {
-		if !o.holds[i] {
-			continue
-		}
 		tok := o.tokens[i]
 		if tok == "" {
 			all = false // answered once it reports
@@ -1190,9 +1178,9 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 			m.GroupSession = session
 		} else {
 			m.GPUShareFabricSession = session
-			// In place, this driver answers the members' held resumes
-			// (driveFabric's open phase, Open below).
-			m.GPUShareSyncOpen = req.LeaveRunning
+			// A failed move may also resume the source. Answer any
+			// held resume in driveFabric's open phase.
+			m.GPUShareSyncOpen = true
 		}
 		m.GPUShareGroupIndex, m.GPUShareGroupSize = i, len(req.Members)
 		m.GPUShareRankNodes = rankNodes(rankPods)
@@ -1258,10 +1246,9 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 		}
 		return false
 	}
-	// In place, the members open their GPU launch gates only once every
-	// one has resumed (fabricOpener).
+	// A source resume or rollback waits for every GPU member in fabric.
 	res.Fabric = driveFabric(ctx, fabric, done, fabricDriveOpts{Vote: true, LostOther: lostCompanion, OnGo: hold.steps().onGo,
-		VoteDeadline: gpushareQuiesceTimeout, Open: req.LeaveRunning, OpenDeadline: fabricOpenDeadline}, log)
+		VoteDeadline: gpushareQuiesceTimeout, Open: true, OpenDeadline: fabricOpenDeadline}, log)
 	wg.Wait()
 	<-freezeDone
 

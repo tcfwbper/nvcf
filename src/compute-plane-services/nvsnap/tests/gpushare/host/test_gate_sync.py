@@ -420,6 +420,19 @@ int main(int argc, char **argv)
         printf("passed_after_open=%d\n", passed);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "ucxclose")) {
+        /* A UCX device-list create enters (ucx_dev_enter: counts, sees the
+         * gate open, goes on) just before quiesce closes the launch gate.
+         * The UCX check must come after the close: then it sees that
+         * create. Before the close, it would pass, and the list would be
+         * live through the checkpoint. */
+        on_gate_lock = ucx_dev_enter;
+        do_quiesce(rep, sizeof(rep));
+        printf("live=%d ucx_refused=%d\n", __atomic_load_n(&ucx_dev_live, __ATOMIC_SEQ_CST),
+               !strncmp(rep, "err UCX's GPU-device API is in use", 34));
+        printf("reply: %s\n", rep);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "permitrace")) {
         /* The held launch takes a "step" permit between the drain check's
          * read of the launches in flight and its read of the permit. */
@@ -1296,6 +1309,13 @@ class GateSync(unittest.TestCase):
                            env=dict(os.environ, SYNC_MS=str(sync_ms), **env))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         return dict(kv.split("=", 1) for line in p.stdout.split("\n") for kv in line.split() if "=" in kv)
+
+    def test_ucx_create_entering_as_the_gate_closes_refuses_quiesce(self):
+        # Fails if the UCX check runs before the gate closes (the create
+        # then counts after the check, and quiesce passes).
+        out = self.probe("ucxclose")
+        self.assertEqual(out["live"], "1", out)
+        self.assertEqual(out["ucx_refused"], "1", "quiesce passed with a UCX device-list create under way: %s" % out)
 
     def test_untaken_permit_is_busy_and_revoked(self):
         out = self.probe("permit")

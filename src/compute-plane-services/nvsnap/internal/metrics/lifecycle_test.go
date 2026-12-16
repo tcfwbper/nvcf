@@ -98,8 +98,9 @@ func TestGPU(t *testing.T) {
 func TestReason(t *testing.T) {
 	for text, want := range map[string]string{
 		"": "",
-		"preflight: mini-service-nats-5c4d577bb5-kv6rh: process 3438359 (nats-server) holds MPTCP sockets (fd 4, fd 7)": "mptcp",
-		"preflight: engine: /dev/infiniband/uverbs0 is open":                                                            "rdma",
+		"preflight: mini-service-nats-5c4d577bb5-kv6rh: process 3438359 (nats-server) holds MPTCP sockets (fd 4, fd 7)":                                          "mptcp",
+		"preflight: engine: /dev/infiniband/uverbs0 is open":                                                                                                     "rdma",
+		"gpushare quiesce: pid=12 quiesce: err fd-identity-unavailable (kcmp denied: Operation not permitted; a seccomp profile without it?): NCCL's RDMA files": "fd_identity",
 		"gpushare suspend: CUDA_ERROR_UNKNOWN":                                                                          "gpushare",
 		"the checkpoint could not be brought to this node: ensure-local cascade failed":                                 "fetch",
 		"context deadline exceeded":                                                                                     "timeout",

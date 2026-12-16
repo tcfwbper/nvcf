@@ -333,7 +333,7 @@ type CheckpointRequest struct {
 	// suspend and resume coordinate with the workload's other pods.
 	GPUShareFabricSession string `json:"gpushareFabricSession,omitempty"`
 	// GPUShareSyncOpen is set by a session's driver that runs the open
-	// phase (fabricOpener): only then does a member's in-place resume hold
+	// phase (fabricOpener): only then does a member's source resume hold
 	// its GPU launches until every node has resumed (syncOpenFor). A
 	// driver from before it never answers the hold, and omits the field.
 	GPUShareSyncOpen bool `json:"gpushareSyncOpen,omitempty"`

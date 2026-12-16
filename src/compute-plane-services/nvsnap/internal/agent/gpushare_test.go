@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -386,8 +387,16 @@ func TestGpushareSyncOpen_ArgsAndSupport(t *testing.T) {
 	if got := gpushareResumeArgs("", "/f", false, 0, 0, []int{7}); slices.Contains(got, "--sync-open") {
 		t.Errorf("--sync-open when not asked: %v", got)
 	}
-	if slices.Contains(gpushareSuspendArgs("/s", "/f", []int{7}), "--sync-open") {
-		t.Error("the suspend carries --sync-open")
+	// The suspend's own rollback holds the launches as the resume would
+	// (review of #4188, pass 22: a rollback across nodes resumed before the
+	// other nodes had rebound).
+	if got, want := gpushareSuspendArgs("/s", "/f", gpushareSyncOpenWait, []int{7}),
+		[]string{"--timeout-ms", "120000", "--store", "/s", "--ckpt-dir", "/s", "--fabric-map", "/f",
+			"--sync-open", strconv.FormatInt(gpushareSyncOpenWait.Milliseconds(), 10), "suspend", "7"}; !slices.Equal(got, want) {
+		t.Errorf("suspend args = %v, want %v", got, want)
+	}
+	if slices.Contains(gpushareSuspendArgs("/s", "/f", 0, []int{7}), "--sync-open") {
+		t.Error("the suspend carries --sync-open when not asked")
 	}
 	if toolVerb(want) != "resume" {
 		t.Errorf("toolVerb = %q", toolVerb(want))

@@ -34,7 +34,9 @@ for platform in ${PLATFORMS:-linux/amd64 linux/arm64}; do
     docker rm "$cid" >/dev/null
     docker run --rm --platform "$platform" -e MAX_GLIBC="$max_glibc" \
         -v "$root:/src:ro" -v "$hdr:/cuda/include:ro" "$builder" bash -ceu '
-        dnf -q -y install gcc make rdma-core-devel >/dev/null
+        # The packages docker/agent/Dockerfile installs in gpushare-builder:
+        # rdma-core-devel (infiniband/verbs.h), ucx-devel (ucp/api/ucp.h, nvsnap_ucx.c).
+        dnf -q -y install gcc make rdma-core-devel ucx-devel >/dev/null
         # -B: copied-in local build outputs must not let make skip a compile.
         cp -r /src/docker/agent/gpushare /tmp/gpushare
         make -B -C /tmp/gpushare CUDA_INC=/cuda/include CFLAGS="-O2 -Wall -Wextra -Werror"

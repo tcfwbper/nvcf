@@ -7,12 +7,15 @@
 # libnvsnap_ibv.so: NCCL's verbs (NCCL_IBVERBS_LIB), destroyed before a
 # checkpoint and created again after it (nvsnap_ibv.c).
 # Needs CUDA >= 13 headers (cuda.h: CUcheckpointGpuPair for --gpu-map; nvml.h:
-# the memory guard) and
-# the rdma-core headers (infiniband/verbs.h).
+# the memory guard), the rdma-core headers (infiniband/verbs.h) and UCX's
+# (ucp/api/ucp.h: nvsnap_ucx.c, built into libnvsnap_gpushare.so).
+# libnvsnap_gpushare.so calls no UCX library of its own: it passes each
+# call on to the UCX copy the caller loaded.
 
 CC ?= gcc
 CUDA_INC ?= /usr/local/cuda/include
 IBV_INC ?= /usr/include
+UCX_INC ?= /usr/include
 CFLAGS ?= -O2 -Wall -Wextra
 
 all: libnvsnap_gpushare.so nvsnap-gpu-suspend libnvsnap_ibv.so
@@ -27,9 +30,10 @@ all: libnvsnap_gpushare.so nvsnap-gpu-suspend libnvsnap_ibv.so
 # relocates; it then hooks our entries another way. GCC 8 and later.
 GPUSHARE_ENTRY ?= -fpatchable-function-entry=4
 
-# nvsnap_rdma_users.c is part of gpushare.c (included).
-libnvsnap_gpushare.so: gpushare.c gpushare.h nocancel.h nvsnap_rdma_users.c
-	$(CC) $(CFLAGS) $(GPUSHARE_ENTRY) -fPIC -shared -I. -I$(CUDA_INC) -o $@ gpushare.c -ldl -lpthread
+# nvsnap_rdma_users.c and nvsnap_ucx.c are #included by gpushare.c (one
+# translation unit).
+libnvsnap_gpushare.so: gpushare.c gpushare.h nocancel.h nvsnap_rdma_users.c nvsnap_ucx.c nvsnap_ucx.h
+	$(CC) $(CFLAGS) $(GPUSHARE_ENTRY) -fPIC -shared -I. -I$(CUDA_INC) -I$(UCX_INC) -o $@ gpushare.c -ldl -lpthread
 
 # Only NCCL loads it (dlopen, local): its verbs symbols, at the versions
 # NCCL asks for, never reach the process's other users of verbs.

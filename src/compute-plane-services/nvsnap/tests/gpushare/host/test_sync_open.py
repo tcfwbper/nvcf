@@ -27,7 +27,10 @@ processes over stopped and exits), resume. The test checks that
     (no node is left with its launches held), and the resume says so ("GPU launches let through before every node
     resumed");
   * without --sync-open the resume is as before: plain "resume", no
-    marker, no wait.
+    marker, no wait;
+  * a "load" whose reply says the process must be replaced (a UCX rebuild
+    that failed part way, nvsnap_ucx.c) fails the resume, by itself or
+    through the holder, without asking for a re-run.
 
 The fake rank must let the holder ptrace it: it allows any tracer
 (PR_SET_PTRACER), which Yama's ptrace_scope 1 honours; under scope 2 or 3
@@ -85,6 +88,7 @@ CUresult cuCheckpointProcessGetRestoreThreadId(int pid, int *tid) { (void)pid; *
 RANK = r"""
 import ctypes, os, socket, sys, threading, time
 log = open(sys.argv[1], "a")
+mode = sys.argv[2] if len(sys.argv) > 2 else ""
 old_lib = len(sys.argv) > 2 and sys.argv[2] == "old"  # a library without "resume hold"
 # A library with "resume hold" and "lease", but not "resume hold lease".
 no_hold_lease = old_lib or (len(sys.argv) > 2 and sys.argv[2] == "nolease")
@@ -97,6 +101,10 @@ open_busy = len(sys.argv) > 2 and sys.argv[2] == "openbusy"
 doomed = len(sys.argv) > 2 and sys.argv[2] == "doomed"
 # A library whose "release" fails before the fence: it runs on as before.
 release_fails = len(sys.argv) > 2 and sys.argv[2] == "releasefails"
+# A library whose UCX rebuild failed part way: every "load" refuses (nvsnap_ucx.c).
+ucx_poisoned = len(sys.argv) > 2 and sys.argv[2] == "ucxpoisoned"
+UCX_POISONED = ("err UCX could not be made again (memory map: status -4): it is half made again and never rebuilt: "
+                "the process must be replaced")
 # A library whose NCCL opened its first verbs device after the quiesce
 # vote, with pidfd_getfd denied: the file is unkept (its handoff is not
 # started with the gates closed), so "release" refuses it and so do
@@ -111,6 +119,9 @@ DOOMED = "err this process refused its RDMA release after its peers were fenced;
 # answers "err busy (state lock)". N:H: also H MiB of host allocations
 # release saves (plan's second number).
 plans = sys.argv[2][5:].split(",") if len(sys.argv) > 2 and sys.argv[2].startswith("plan=") else None
+# A library whose final fence at "void" finds RDMA left (a verbs file
+# opened after "release"): the capture rolls back (gpushare.c, rdma_fence_frozen).
+rdma_left = len(sys.argv) > 2 and sys.argv[2] == "rdmaleft"
 # argv[3] "resumefails": every resume fails (the rank stays held).
 resume_fails = len(sys.argv) > 3 and sys.argv[3] == "resumefails"
 plan = plans[0] if plans else None
@@ -128,7 +139,7 @@ s.listen(16)
 def serve():
     global plan
     libc.prctl(15, b"nvsnap-gpushare", 0, 0, 0)  # PR_SET_NAME: the library's control thread
-    held = refused = late = False
+    held = refused = released = late = False
     while True:
         c, _ = s.accept()
         cmd = c.recv(4096).rstrip(b"\0").decode()
@@ -141,6 +152,8 @@ def serve():
         elif doomed and verb == "release":
             refused = True
             rep = "err NCCL has not acknowledged 1 async event(s) of a queue pair or completion queue"
+        elif ucx_poisoned and verb == "load":
+            rep = UCX_POISONED
         elif release_fails and verb == "release":
             rep = "err cannot save GPU memory (stub)"
         elif refused and verb in ("resume", "open", "hold", "quiesce"):
@@ -176,12 +189,34 @@ def serve():
         elif cmd == "open":
             rep = "ok opened" if held else "ok not held"
             held = False
+        elif rdma_left and released and verb == "void":
+            rep = "err rdma-left: 1 RDMA device file(s) open after the release (stub)"
         elif cmd == "void 0":
             rep = "ok not released"  # the shim's probe answer: unarmed, keeper fit
-        elif verb in ("release", "load", "fabmap", "remap", "void"):
+        elif verb in ("ibv", "ucx") and mode == verb + "busy":
+            rep = "err busy (state lock)"
+        elif verb == "fabmap":
+            path = cmd.split(" ", 1)[1]
+            if mode == "mapdir":
+                os.mkdir(path)  # open succeeds, reading fails
+            elif mode != "mapmissing":
+                with open(path, "w") as part:
+                    if mode == "maplong":
+                        part.write("u" * 9000 + "\n")
+                    elif mode in ("mapshort", "maptail", "mapverbs"):
+                        part.write("one\n")
+                        if mode == "maptail":
+                            part.write("unfinished")
+            rep = "ok 0 fabric handle(s)"
+            if mode in ("mapshort", "maptail", "mapverbs"):
+                rep += ", %d verbs line(s)" % (2 if mode == "mapshort" else 1)
+            if mode == "maplong":
+                rep += ", 0 verbs line(s), 1 UCX line(s)"
+        elif verb in ("release", "load", "remap", "void"):
             if plan is not None and verb in ("release", "load"):  # what a GPU stub reports now (test_memory_guard)
                 with open(sys.argv[1] + ".freed", "w") as f:
                     f.write(plan if verb == "release" else "0")
+            released = released or verb == "release"
             rep = "ok"
         else:
             rep = "err unknown command"
@@ -337,6 +372,39 @@ class SyncOpen(unittest.TestCase):
     def at(self, cmds, name):
         return [t for t, c in cmds if c == name]
 
+    def test_exchange_requires_each_acknowledged_part(self):
+        for mode in ("mapmissing", "mapdir", "mapshort", "maptail", "mapverbs", "maplong"):
+            with self.subTest(mode=mode):
+                self.start_rank(mode)
+                r, _, cmds = self.cycle(Driver(self.fabric, "open"), None)
+                out = r.stdout + r.stderr
+                self.assertTrue(any(c.startswith("fabmap ") for _, c in cmds), out)
+                if mode in ("mapverbs", "maplong"):
+                    self.assertEqual(r.returncode, 0, out)
+                    with open(os.path.join(self.fabric, "out")) as f:
+                        self.assertEqual(f.read(), "one\n" if mode == "mapverbs" else "u" * 9000 + "\n")
+                    continue
+                self.assertNotEqual(r.returncode, 0, out)
+                self.assertFalse(any(c.startswith(("remap", "resume")) for _, c in cmds), cmds)
+                for name in ("out.tmp", "out"):
+                    self.assertFalse(os.path.lexists(os.path.join(self.fabric, name)), out)
+
+    def test_local_exchange_requires_a_device_answer(self):
+        for kind in ("ibv", "ucx"):
+            with self.subTest(kind=kind):
+                self.start_rank(kind + "busy")
+                s = self.tool_run("--timeout-ms", "10000", "suspend", str(self.pid))
+                self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
+                self.addCleanup(self.kill_holder, int(s.stdout.split("holder pid=")[1].split()[0]))
+                st = self.tool_run("stop", str(self.pid))
+                self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
+                r = self.tool_run("resume", str(self.pid))
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                with open(self.log) as f:
+                    cmds = [line.split(" ", 1)[1].strip() for line in f]
+                self.assertIn(kind, cmds)
+                self.assertFalse(any(c.startswith(("remap", "resume")) for c in cmds), cmds)
+
     def test_open_waits_for_the_verdict(self):
         drv = Driver(self.fabric, "open", delay=1.5)
         r, _, cmds = self.cycle(drv, 30000)
@@ -482,10 +550,122 @@ class SyncOpen(unittest.TestCase):
         self.assertIn("suspend failed and so did the rollback", out)
         self.assertIn("cannot run again", out)
 
+    def test_a_process_that_must_be_replaced_is_not_resumed_again(self):
+        # Review of #4188: a load that leaves UCX half made again cannot be
+        # retried; the resume must not tell the agent to re-run it.
+        self.start_rank("ucxpoisoned")
+        s = self.tool_run("--timeout-ms", "10000", "suspend", str(self.pid))
+        self.assertEqual(s.returncode, 0, "suspend failed:\n" + s.stdout + s.stderr)
+        holder = int(s.stdout.split("holder pid=")[1].split()[0])
+        self.addCleanup(self.kill_holder, holder)
+        # Through the holder.
+        r = self.tool_run("resume", str(self.pid), timeout=120)
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        self.assertIn("holder reported failure; pids stay frozen: the restore failed for good (a "
+                      "process must be replaced, above): replace the workload, do not re-run resume", out)
+        self.assertNotIn("(retry)", out)
+        # And by itself, after the holder hands the process over stopped.
+        st = self.tool_run("stop", str(self.pid))
+        self.assertEqual(st.returncode, 0, "stop failed:\n" + st.stdout + st.stderr)
+        r = self.tool_run("resume", str(self.pid), timeout=120)
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        self.assertIn("remap failed; pids left SIGSTOPped: the restore failed for good (a process must be replaced, "
+                      "above): replace the workload, do not re-run resume", out)
+        self.assertNotIn("re-run resume)", out)
+
+    def test_rollback_across_nodes_opens_only_once_every_node_rebound(self):
+        # Review of #4188 (pass 22): both ranks find RDMA left at "void"
+        # and roll back. The agent hands the merged handle list to one
+        # node, then the other (sequential delivery). The node served first
+        # must not let its GPU launches through before the other has
+        # resumed (bound its share of the multicast memory again): its
+        # rollback holds them and opens on the driver's verdict, as an
+        # in-place resume with --sync-open does.
+        self.start_rank("rdmaleft")
+        b_log, b_fabric, b_pid = self.log, self.fabric, self.pid
+        self.start_rank("rdmaleft")
+        a_log, a_fabric, a_pid = self.log, self.fabric, self.pid
+        stagger = 3.0
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        seen = {}
+
+        def read(d, name):
+            try:
+                with open(os.path.join(d, name)) as f:
+                    return f.read()
+            except OSError:
+                return None
+
+        def driver():  # two nodes: vote go, merge the lists, deliver A then B, open once both resumed
+            voted, opened = set(), False
+            while not stop.is_set():
+                for d in (a_fabric, b_fabric):
+                    q = read(d, "q")
+                    if q and (d, q) not in voted:
+                        write_atomic(os.path.join(d, "d"), "%s go\n" % q.split()[0])
+                        voted.add((d, q))
+                outs = [read(d, "out") for d in (a_fabric, b_fabric)]
+                if None not in outs and "a_in" not in seen:
+                    merged = "".join(outs)
+                    seen["a_in"] = time.monotonic()
+                    write_atomic(os.path.join(a_fabric, "in"), merged)
+                    stop.wait(stagger)
+                    seen["b_in"] = time.monotonic()
+                    write_atomic(os.path.join(b_fabric, "in"), merged)
+                toks = [read(d, "resumed") for d in (a_fabric, b_fabric)]
+                if None not in toks and not opened:
+                    for d, t in zip((a_fabric, b_fabric), toks):
+                        write_atomic(os.path.join(d, "o"), "%s open\n" % t.strip())
+                    seen["open"] = time.monotonic()
+                    opened = True
+                time.sleep(0.02)
+
+        threading.Thread(target=driver, daemon=True).start()
+        res = {}
+
+        def suspend(name, fabric, pid):
+            res[name] = self.tool_run("--timeout-ms", "10000", "--fabric-map", fabric, "--sync-open", "30000",
+                                      "suspend", str(pid), timeout=120)
+
+        ts = [threading.Thread(target=suspend, args=a) for a in (("a", a_fabric, a_pid), ("b", b_fabric, b_pid))]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+
+        def cmds(log):
+            with open(log) as f:
+                return [(float(t), c) for t, c in (l.rstrip("\n").split(" ", 1) for l in f)]
+
+        a, b = cmds(a_log), cmds(b_log)
+        out = "A:\n%s%s\nB:\n%s%s\nA: %s\nB: %s" % (res["a"].stdout, res["a"].stderr, res["b"].stdout, res["b"].stderr,
+                                                 [c for _, c in a], [c for _, c in b])
+        for r in res.values():
+            self.assertIn("RDMA left at \"void\"", r.stdout, out)
+            self.assertIn("rolled back, the workload runs as before", r.stdout + r.stderr, out)
+            self.assertIn('"outcome":"failed","source":"resumed","class":"release"}', r.stderr.splitlines()[-1], out)
+        self.assertIn("b_in", seen, out)
+        # B binds its share again at its resume, after its handles came.
+        b_resume = [t for t, c in b if c.startswith("resume")]
+        self.assertTrue(b_resume, out)
+        self.assertGreaterEqual(b_resume[0], seen["b_in"], out)
+        # A lets its launches through ("open", or a plain "resume", which
+        # opens at once) only after B's resume.
+        a_go = [t for t, c in a if c in ("resume", "open")]
+        self.assertTrue(a_go, "A's launches were never let through:\n" + out)
+        self.assertGreaterEqual(a_go[0], b_resume[0],
+                                "A's launches were let through %.1f s before B rebound:\n%s" % (b_resume[0] - a_go[0], out))
+        for r in res.values():
+            self.assertIn("sync-open: every node resumed", r.stdout, out)
+            self.assertNotIn(UNSYNCED, r.stdout, out)
+
     def test_sync_open_usage_is_checked(self):
         for args, want in ((["--sync-open", "1000", "resume"], "--sync-open goes with --fabric-map"),
-                           (["--fabric-map", self.fabric, "--sync-open", "1000", "suspend"],
-                            "--sync-open goes with resume"),
+                           (["--fabric-map", self.fabric, "--sync-open", "1000", "stop"],
+                            "--sync-open goes with resume or suspend"),
                            (["--fabric-map", self.fabric, "--sync-open", "1000", "--hold-gate", "resume"],
                             "--sync-open does not go with --hold-gate"),
                            (["--fabric-map", self.fabric, "--sync-open", "12x", "resume"],
@@ -498,7 +678,7 @@ class SyncOpen(unittest.TestCase):
             # suspended, a suspend's is not known.
             self.assertEqual(r.returncode, 10, "%s: %s" % (args, r.stdout + r.stderr))
             self.assertIn(want, r.stderr, args)
-            src = "suspended" if args[-1] == "resume" else "unknown"
+            src = "suspended" if args[-1] in ("resume", "stop") else "unknown"
             self.assertIn('"outcome":"refused","source":"%s","class":"usage"}' % src, r.stderr.splitlines()[-1], args)
 
 

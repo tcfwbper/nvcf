@@ -39,7 +39,7 @@ caches are captured, and the engine starts again with them.
 | TensorRT-LLM disaggregated (its own KV transfer over UCX) | Refused when the transfer holds RDMA devices | |
 | SGLang | Not tested | |
 | ModelExpress | Not tested; refused in the same pod as NIXL | |
-| NCCL over InfiniBand or RoCE | On request | `webhook.gpushareIBV`, or `nvsnap.io/gpushare-ibv: "true"` per pod |
+| NCCL over InfiniBand or RoCE | Not tested | nothing: the webhook points NCCL at `libnvsnap_ibv.so` by default (`nvsnap.io/gpushare-ibv: "false"` opts a pod out) |
 | Any configuration checkpoint/restore cannot serve (a failed capture or restore, an engine that does not start under gpushare, drivers too old) | Works: falls back to cachedir, with the limits below | nothing |
 
 A StatefulSet of Dynamo workers with no multi-node flag is not one engine: each replica is its own instance.

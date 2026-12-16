@@ -12,8 +12,8 @@ import (
 	"strings"
 )
 
-// The result line of nvsnap-gpu-suspend (docs/design/GPUSHARE.md, "Result
-// line"): the last line of stderr of every run that exits on its own,
+// The v1 result from nvsnap-gpu-suspend is the last line of stderr
+// for every run that exits on its own.
 //
 //	nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class":"lock"}
 //
@@ -149,11 +149,14 @@ func parseToolResult(out string) (r toolResult, st resultState, why string) {
 	return r, resultValid, ""
 }
 
-// checkToolResult reads the result line of a run's stderr and checks it
-// against how the run ended (runErr): a line whose exit status is not the
-// run's is not trusted. A run that did not exit on its own (killed) keeps
-// its line as printed; suspendFailure decides on the kill first.
+// checkToolResult is called only after Start succeeded. A pipe error
+// (including exec.ErrWaitDelay) can follow exit 0. It does not prove a
+// rollback, even if the captured output ends in an apparent result.
 func checkToolResult(stderr string, runErr error, args ...string) (toolResult, resultState, string) {
+	var ee *exec.ExitError
+	if runErr != nil && !errors.As(runErr, &ee) {
+		return toolResult{}, resultMalformed, "could not verify GPU tool completion"
+	}
 	r, st, why := parseToolResult(stderr)
 	// The line must be this run's: one of another verb (a log the tool
 	// copied, a wrapper's) says nothing about where this run left the
@@ -164,8 +167,7 @@ func checkToolResult(stderr string, runErr error, args ...string) (toolResult, r
 	if st == resultAbsent {
 		// Only a tool that prints the line exits 10, 20 or 30: without the
 		// line, its outcome was lost, not left to the text.
-		var ee *exec.ExitError
-		if errors.As(runErr, &ee) && ee.Exited() && slices.Contains([]int{10, 20, 30}, ee.ExitCode()) {
+		if ee != nil && ee.Exited() && slices.Contains([]int{10, 20, 30}, ee.ExitCode()) {
 			return toolResult{}, resultMalformed, fmt.Sprintf("exit status %d without a result line", ee.ExitCode())
 		}
 	}
@@ -173,9 +175,8 @@ func checkToolResult(stderr string, runErr error, args ...string) (toolResult, r
 		return r, st, why
 	}
 	code := 0
-	if runErr != nil {
-		var ee *exec.ExitError
-		if !errors.As(runErr, &ee) || !ee.Exited() {
+	if ee != nil {
+		if !ee.Exited() {
 			return r, st, ""
 		}
 		code = ee.ExitCode()
@@ -199,20 +200,19 @@ func isToolResultLine(l string) bool {
 
 // sourceFromResult is suspendFailure's answer from a result line: nil when
 // the line leaves the decision to the text (there is none).
-func sourceFromResult(err error) (error, bool) {
+func sourceFromResult(err error) error {
 	var te *toolError
 	if !errors.As(err, &te) {
-		return nil, false
+		return nil
 	}
 	switch te.resultState {
 	case resultValid:
 		if te.result.Source == sourceResumed {
-			return err, true
+			return err
 		}
-		return fmt.Errorf("%w: the tool reports the source %s (%s %s): %w",
-			errSourceLeftSuspended, te.result.Source, te.result.Outcome, te.result.Class, err), true
+		return fmt.Errorf("%w: the tool reports the source %s: %w", errSourceLeftSuspended, te.result.Source, err)
 	case resultMalformed:
-		return fmt.Errorf("%w: the source's state is unknown (%s): %w", errSourceLeftSuspended, te.resultWhy, err), true
+		return fmt.Errorf("%w: invalid GPU tool result: %w", errSourceLeftSuspended, err)
 	}
-	return nil, false
+	return nil
 }

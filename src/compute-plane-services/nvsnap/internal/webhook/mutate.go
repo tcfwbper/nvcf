@@ -478,11 +478,6 @@ type Mutator struct {
 	// GPUShareByDefault puts every GPU pod under the gpushare library
 	// unless it is annotated nvsnap.io/gpushare: "false" (CRIU clusters).
 	GPUShareByDefault bool
-	// GPUShareIBVByDefault treats every pod under the gpushare library as
-	// annotated nvsnap.io/gpushare-ibv: "true" unless it is annotated
-	// "false", so that a workload whose NCCL uses RDMA can be captured
-	// without a change to its pods (chart webhook.gpushareIBV).
-	GPUShareIBVByDefault bool
 	// NIXLPause honors NIXLPauseAnnotation (the cluster's switch, chart
 	// webhook.nixlPause.enabled, off by default): an opted-in gpushare pod
 	// gets the env nixl-pause needs. Off, the annotation is ignored.
