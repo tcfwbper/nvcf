@@ -191,6 +191,15 @@ func (c K8sComputeBackend) setupRWXReadOnlyModelCachingForRequest(
 		if err := c.markSharedClaimPopulated(ctx, current.Name); err != nil {
 			return fail(modelcachetypes.ReasonPVCSetupFailed, err)
 		}
+		// The populated label is durable and readers gate on it, never on Job state, so the
+		// finished writer has no further use. Remove it now, as the legacy flow does when its
+		// read-only claim binds. A completed writer Pod still references the claim, and its
+		// pvc-protection finalizer would keep the reference sweep from deleting the claim. The
+		// sweep removes any writer left behind if this delete fails.
+		if err := c.deleteWriterJob(ctx, job); err != nil {
+			log.WithError(err).Warnf("failed to remove finished writer job %s for shared cache claim %s, "+
+				"the reference sweep will retry", job.Name, current.Name)
+		}
 		record(modelcachetypes.ResultSuccess, "")
 		c.bk8s.EmitICMSEventf(req, corev1.EventTypeNormal, string(types.EventCategoryModelCaching),
 			"shared cache claim %v populated", nil, current.Name)
@@ -324,6 +333,55 @@ func (c K8sComputeBackend) cleanupSharedClaimRequestArtifacts(ctx context.Contex
 	}
 	log.Debugf("leaving shared cache claim %v for the reference sweep", claimName)
 	return nil
+}
+
+// deleteWriterJob deletes a writer Job and, by background propagation, its Pods. A Job that is
+// already gone is not an error. The delete is conditional on the Job's UID, so a writer recreated
+// under the same name since the caller inspected it is not deleted.
+func (c K8sComputeBackend) deleteWriterJob(ctx context.Context, job *batchv1.Job) error {
+	background := metav1.DeletePropagationBackground
+	opts := metav1.DeleteOptions{PropagationPolicy: &background}
+	if job.UID != "" {
+		opts.Preconditions = metav1.NewUIDPreconditions(string(job.UID))
+	}
+	err := c.clients.K8s.BatchV1().Jobs(c.bk8s.podInstanceNamespace).Delete(ctx, job.Name, opts)
+	if err != nil && !errors.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+// removeFinishedWritersForClaim deletes the finished Jobs that mount claimName as the model
+// volume. A completed writer Pod still references its claim, so the claim's pvc-protection
+// finalizer holds the claim until that Pod is gone. Jobs still running or retrying are left alone.
+// The first error is returned after every matching Job has been attempted.
+func (c K8sComputeBackend) removeFinishedWritersForClaim(ctx context.Context, claimName string) error {
+	jobs, err := c.clients.K8s.BatchV1().Jobs(c.bk8s.podInstanceNamespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("list jobs to find writers of claim %s: %w", claimName, err)
+	}
+	var firstErr error
+	for i := range jobs.Items {
+		job := &jobs.Items[i]
+		if !jobMountsModelClaim(job, claimName) || !writerJobFinished(job) {
+			continue
+		}
+		core.GetLogger(ctx).Infof("removing finished writer job %s that still references cache claim %s", job.Name, claimName)
+		if err := c.deleteWriterJob(ctx, job); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("delete finished writer job %s: %w", job.Name, err)
+		}
+	}
+	return firstErr
+}
+
+// jobMountsModelClaim reports whether the Job's Pod template mounts claimName as the model volume.
+func jobMountsModelClaim(job *batchv1.Job, claimName string) bool {
+	for _, v := range job.Spec.Template.Spec.Volumes {
+		if v.Name == ModelVolumeName && v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == claimName {
+			return true
+		}
+	}
+	return false
 }
 
 // markSharedClaimPopulated sets the durable populated marker on the claim,

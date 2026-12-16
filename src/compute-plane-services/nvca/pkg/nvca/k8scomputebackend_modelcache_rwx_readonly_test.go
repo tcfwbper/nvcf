@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	fakek8sclient "k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	fakebartclient "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/fake"
@@ -143,6 +144,14 @@ func boundSharedClaim(populated bool) *corev1.PersistentVolumeClaim {
 	return pvc
 }
 
+// boundSharedClaimWithVolume is a populated shared claim bound to a PV, the shape the reference
+// sweep reclaims.
+func boundSharedClaimWithVolume() (*corev1.PersistentVolumeClaim, *corev1.PersistentVolume) {
+	claim := boundSharedClaim(true)
+	claim.Spec.VolumeName = "pv-shared"
+	return claim, &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv-shared"}}
+}
+
 // rootWriterSelection is the selection the resolver records for a driver whose
 // fsGroupPolicy skips ReadWriteMany claims, OCI FSS being the qualified case.
 func rootWriterSelection(t *testing.T) *nvcastorage.PersistedModelCacheStorageSelection {
@@ -252,6 +261,138 @@ func TestRWXReadOnly_CompletedWriterMarksClaimPopulated(t *testing.T) {
 	got, err := k8s.CoreV1().PersistentVolumeClaims(rwxTestNamespace).Get(ctx, pvc.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, nvcastorage.ModelCachePopulatedLabelValue, got.Labels[nvcastorage.ModelCachePopulatedLabelKey])
+
+	// The finished writer Pod would keep referencing the claim and pin it with pvc-protection, so
+	// the writer is removed as soon as the claim is populated.
+	_, err = k8s.BatchV1().Jobs(rwxTestNamespace).Get(ctx, job.Name, metav1.GetOptions{})
+	assert.True(t, errors.IsNotFound(err), "the finished writer must not outlive the populated claim")
+}
+
+func TestRWXReadOnly_FailedWriterJobDeleteDoesNotFailCaching(t *testing.T) {
+	ctx := rwxTestContext(t)
+	pvc, job := rwxArtifacts()
+	done := job.DeepCopy()
+	done.Status.Succeeded = 1
+	now := metav1.Now()
+	done.Status.CompletionTime = &now
+	done.Spec.Template.Annotations = map[string]string{nvcastorage.ModelCacheWriterPVCUIDAnnotationKey: rwxClaimUID}
+	c, k8s := rwxTestBackend(nil, boundSharedClaim(false), done)
+	k8s.PrependReactor("delete", "jobs", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.NewInternalError(assert.AnError)
+	})
+
+	state, claim := c.setupRWXReadOnlyModelCachingForRequest(ctx, rwxRequest(t, rwxSelection(t)), pvc, job, rwxSelection(t))
+	assert.Equal(t, ModelCachingCompleted, state, "the claim is populated; a leftover writer is the sweep's to remove")
+	assert.Equal(t, pvc.Name, claim)
+
+	got, err := k8s.CoreV1().PersistentVolumeClaims(rwxTestNamespace).Get(ctx, pvc.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, nvcastorage.ModelCachePopulatedLabelValue, got.Labels[nvcastorage.ModelCachePopulatedLabelKey])
+}
+
+func TestComputeCleanupCacheReferences_RemovesFinishedSharedWriters(t *testing.T) {
+	ctx := rwxTestContext(t)
+	pvc, job := rwxArtifacts()
+	finished := func(name string) *batchv1.Job {
+		j := job.DeepCopy()
+		j.Name = name
+		now := metav1.Now()
+		j.Status.Succeeded = 1
+		j.Status.CompletionTime = &now
+		j.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+		return j
+	}
+	otherClaimJob := finished("writer-for-another-claim")
+	otherClaimJob.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim.ClaimName = "rw-pvc-another"
+	running := job.DeepCopy()
+	running.Name = "writer-still-running"
+	running.Status.Active = 1
+
+	claim, pv := boundSharedClaimWithVolume()
+	c, k8s := rwxTestBackend(nil, claim, pv, finished(job.Name), running, otherClaimJob)
+
+	require.NoError(t, c.ComputeCleanupCacheReferences(ctx, []string{pvc.Name}))
+
+	jobs := k8s.BatchV1().Jobs(rwxTestNamespace)
+	_, err := jobs.Get(ctx, job.Name, metav1.GetOptions{})
+	assert.True(t, errors.IsNotFound(err), "a finished writer that still references the claim must be removed with it")
+	_, err = jobs.Get(ctx, running.Name, metav1.GetOptions{})
+	assert.NoError(t, err, "a writer that is still running is not the sweep's to remove")
+	_, err = jobs.Get(ctx, otherClaimJob.Name, metav1.GetOptions{})
+	assert.NoError(t, err, "a writer of another claim is untouched")
+	_, err = k8s.CoreV1().PersistentVolumeClaims(rwxTestNamespace).Get(ctx, pvc.Name, metav1.GetOptions{})
+	assert.True(t, errors.IsNotFound(err), "the idle claim is deleted")
+}
+
+func TestComputeCleanupCacheReferences_DeletesWritersByUID(t *testing.T) {
+	ctx := rwxTestContext(t)
+	pvc, job := rwxArtifacts()
+	done := job.DeepCopy()
+	done.UID = "writer-uid-1"
+	now := metav1.Now()
+	done.Status.Succeeded = 1
+	done.Status.CompletionTime = &now
+	claim, pv := boundSharedClaimWithVolume()
+	c, k8s := rwxTestBackend(nil, claim, pv, done)
+
+	// The fake clientset does not enforce preconditions, so capture what the delete asks for.
+	var sent *metav1.DeleteOptions
+	k8s.PrependReactor("delete", "jobs", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if del, ok := action.(ktesting.DeleteAction); ok {
+			opts := del.GetDeleteOptions()
+			sent = &opts
+		}
+		return false, nil, nil
+	})
+
+	require.NoError(t, c.ComputeCleanupCacheReferences(ctx, []string{pvc.Name}))
+
+	require.NotNil(t, sent, "the finished writer is deleted")
+	require.NotNil(t, sent.Preconditions, "a writer recreated under the same name must not be deleted")
+	require.NotNil(t, sent.Preconditions.UID)
+	assert.Equal(t, done.UID, *sent.Preconditions.UID)
+}
+
+func TestComputeCleanupCacheReferences_DeletesClaimWhenWriterCleanupFails(t *testing.T) {
+	ctx := rwxTestContext(t)
+	pvc, _ := rwxArtifacts()
+	claim, pv := boundSharedClaimWithVolume()
+	c, k8s := rwxTestBackend(nil, claim, pv)
+	k8s.PrependReactor("list", "jobs", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.NewInternalError(assert.AnError)
+	})
+
+	require.NoError(t, c.ComputeCleanupCacheReferences(ctx, []string{pvc.Name}))
+
+	_, err := k8s.CoreV1().PersistentVolumeClaims(rwxTestNamespace).Get(ctx, pvc.Name, metav1.GetOptions{})
+	assert.True(t, errors.IsNotFound(err), "failing to list writers must not block the claim's deletion")
+}
+
+func TestComputeCleanupCacheReferences_UnreadableClaimDoesNotStopTheSweep(t *testing.T) {
+	ctx := rwxTestContext(t)
+	pvc, _ := rwxArtifacts()
+
+	t.Run("a claim that is already gone", func(t *testing.T) {
+		claim, pv := boundSharedClaimWithVolume()
+		c, k8s := rwxTestBackend(nil, claim, pv)
+		require.NoError(t, c.ComputeCleanupCacheReferences(ctx, []string{"already-removed", pvc.Name}))
+		_, err := k8s.CoreV1().PersistentVolumeClaims(rwxTestNamespace).Get(ctx, pvc.Name, metav1.GetOptions{})
+		assert.True(t, errors.IsNotFound(err), "the next claim is still swept")
+	})
+
+	t.Run("a claim that cannot be read", func(t *testing.T) {
+		claim, pv := boundSharedClaimWithVolume()
+		c, k8s := rwxTestBackend(nil, claim, pv)
+		k8s.PrependReactor("get", "persistentvolumeclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+			if get, ok := action.(ktesting.GetAction); ok && get.GetName() == "unreadable" {
+				return true, nil, errors.NewInternalError(assert.AnError)
+			}
+			return false, nil, nil
+		})
+		require.NoError(t, c.ComputeCleanupCacheReferences(ctx, []string{"unreadable", pvc.Name}))
+		_, err := k8s.CoreV1().PersistentVolumeClaims(rwxTestNamespace).Get(ctx, pvc.Name, metav1.GetOptions{})
+		assert.True(t, errors.IsNotFound(err), "the next claim is still swept")
+	})
 }
 
 func TestRWXReadOnly_PopulatedClaimIsReusedWithoutAWriter(t *testing.T) {

@@ -558,12 +558,18 @@ func (c K8sComputeBackend) ComputeCleanupCacheReferences(ctx context.Context, ca
 		log.Infof("cleaning-up pvc %v, since it was last accessed more than 60 mins ago", pvc)
 		pvcObj, err := c.clients.K8s.CoreV1().PersistentVolumeClaims(c.bk8s.podInstanceNamespace).Get(ctx, pvc, metav1.GetOptions{})
 		if err != nil {
-			if !errors.IsNotFound(err) {
+			if errors.IsNotFound(err) {
 				log.Debugf("pvc %v already cleaned-up", pvc)
 				continue
 			}
 			log.WithError(err).Errorf("failed to cleanup PVC %v/%v and backing PV, needs manual cleanup", c.bk8s.podInstanceNamespace, pvc)
 			continue
+		}
+		// A finished shared-claim writer can outlive its request and keep the claim pinned by
+		// pvc-protection after it is deleted. Remove it first. A failure here only delays the
+		// claim's removal, so do not let it block the rest of the sweep.
+		if err := c.removeFinishedWritersForClaim(ctx, pvc); err != nil {
+			log.WithError(err).Warnf("failed to remove finished writer jobs for cache claim %v, its deletion may stay pending", pvc)
 		}
 		pvName := pvcObj.Spec.VolumeName
 		if pvName != "" {
