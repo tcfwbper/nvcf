@@ -1409,7 +1409,7 @@ nvctApi:
     NVCT_ESS_BASE_URL: {{ . | quote }}
     {{- end }}
     {{- with $essWorkerBaseURL }}
-    {{- /* Keep the legacy worker alias until all NVCT builds consume the base URL directly. */}}
+    {{- /* Worker-facing ESS URL: NVCT sends it to task workers as ESS_FQDN. */}}
     NVCT_ESS_WORKER_BASE_URL: {{ . | quote }}
     {{- end }}
     {{- with dig "nvctApi" "icmsBaseUrl" nil .Values }}

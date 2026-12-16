@@ -94,6 +94,11 @@ nvct:
     lock-consistency: LOCAL_QUORUM
   ess:
     base-url: http://ess-api.ess.svc.cluster.local:8080
+    # ESS_FQDN advertised to the task worker (worker-init pkg/ess reads it as
+    # Ess.Address). Defaults to the in-cluster ess.base-url for colocated; split or
+    # external compute planes override via NVCT_ESS_WORKER_BASE_URL with the public
+    # gateway address (e.g. https://ess.<domain>).
+    worker-base-url: ${nvct.ess.base-url}
     static:
       token: ${kv.tokens.ess}
   notary:
