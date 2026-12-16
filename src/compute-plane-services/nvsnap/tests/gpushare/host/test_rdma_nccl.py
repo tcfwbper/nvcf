@@ -65,6 +65,8 @@ CUresult cuCtxSynchronize(void) { return 0; }
 # closes them and "restore" opens them again. -DOLD leaves out
 # nvsnap_ibv_fds (a library from before it).
 SHIM = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,6 +77,14 @@ SHIM = r"""
 static int fd0 = -1, ev0 = -1;
 static void *map0;
 
+/* As libnvsnap_ibv: each context file is handed to gpushare's keeper when
+ * it opens, and dropped when it closes (if gpushare is there). */
+static void keep(int fd, int open)
+{
+    void (*h)(int, int) = (void (*)(int, int))dlsym(RTLD_DEFAULT, "nvsnap_gpushare_rdma_fd");
+    if (h && fd >= 0) h(fd, open);
+}
+
 static void up(void)
 {
     char p[512];
@@ -82,14 +92,25 @@ static void up(void)
     fd0 = open(p, O_RDWR | O_CLOEXEC);
     map0 = fd0 < 0 ? MAP_FAILED : mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd0, 0);
     ev0 = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
+    keep(fd0, 1);
+    keep(ev0, 1);
 }
 __attribute__((constructor)) static void init(void) { up(); }
 
-int nvsnap_ibv_fence(char *r, size_t n) { snprintf(r, n, "ok"); return 0; }
+/* FENCE_REFUSE: the fence refuses with that reply (a context it could not
+ * record, say: "err not capturable: shim_oom ..."). */
+int nvsnap_ibv_fence(char *r, size_t n)
+{
+    const char *e = getenv("FENCE_REFUSE");
+    snprintf(r, n, "%s", e ? e : "ok");
+    return e ? -1 : 0;
+}
 int nvsnap_ibv_suspend(char *r, size_t n)
 {
     if (getenv("REFUSE")) { snprintf(r, n, "err refused"); return -1; }
     if (map0 != MAP_FAILED) munmap(map0, 4096);
+    keep(fd0, 0);
+    keep(ev0, 0);
     if (fd0 >= 0) close(fd0);
     if (ev0 >= 0) close(ev0);
     fd0 = ev0 = -1;
@@ -136,7 +157,23 @@ int nvsnap_ibv_fds(int *fds, int max)
 # then prints the pause's count (pause_open, pause_mapped).
 PROBE = r"""
 #include "gpushare.c"
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <sys/timerfd.h>
+
+/* kcmp fails with EPERM from now on, in every thread. */
+static int deny_kcmp(void)
+{
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_kcmp, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p = { 4, f };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return -1;
+    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &p);
+}
 
 static int closed_gate(struct gate *g) { return __atomic_load_n(&g->closed, __ATOMIC_SEQ_CST); }
 /* "release" from another thread than the one holding the state lock. */
@@ -154,7 +191,20 @@ static void open_map(const char *dev, int keep)
 int main(int argc, char **argv)
 {
     const char *c = argc > 2 ? argv[1] : "";
+    if (getenv("DENY_KCMP") && !strcmp(getenv("DENY_KCMP"), "start") && deny_kcmp()) return 3;
     if (strcmp(c, "noshim") && !dlopen(argv[2], RTLD_NOW | RTLD_LOCAL)) { puts(dlerror()); return 3; }
+    if (getenv("DENY_KCMP") && !strcmp(getenv("DENY_KCMP"), "late") && deny_kcmp()) return 3;
+    if (!strcmp(c, "reused")) {
+        /* NCCL's command file is closed, and another RDMA file (another
+         * device) now has its number. */
+        int (*fds)(int *, int) = (int (*)(int *, int))dlsym(dlopen(argv[2], RTLD_NOW | RTLD_NOLOAD), "nvsnap_ibv_fds");
+        int own[2], n = fds ? fds(own, 2) : 0;
+        char p[512];
+        snprintf(p, sizeof(p), "%s/uverbs1", getenv("IBDIR"));
+        int other = open(p, O_RDWR);
+        if (n < 1 || other < 0 || dup2(other, own[0]) != own[0]) return 4;
+        close(other);
+    }
     if (!strcmp(c, "refused")) {
         /* Quiesce (unless UNFENCED), then a release whose NCCL verbs
          * refuse (REFUSE), or that finds the state lock busy (BUSY), then
@@ -221,7 +271,8 @@ int main(int argc, char **argv)
     printf("mx_pause_ok=%d\n", !strncmp(rep, "ok", 2));
     do_quiesce(rep, sizeof(rep));
     int q = !strcmp(rep, "ok quiesced");
-    printf("quiesce_ok=%d\n", q);
+    printf("quiesce_ok=%d quiesce_shim_oom=%d quiesce_busy=%d\n", q, strstr(rep, "shim_oom") != NULL,
+           !strncmp(rep, "err busy", 8));
     /* After a quiesce, the paths that let the app run without a release. */
     int *opens = dlsym(RTLD_DEFAULT, "shim_opens");
     void *h = strcmp(c, "noshim") ? dlopen(argv[2], RTLD_NOW | RTLD_NOLOAD) : NULL;
@@ -313,7 +364,7 @@ class RdmaNCCL(unittest.TestCase):
             os.makedirs(os.path.dirname(os.path.join(t, out)), exist_ok=True)
             cc("-shared", "-fPIC", "-Wl,-soname,libnvsnap_ibv.so", *extra, "-o", os.path.join(t, out),
                os.path.join(t, "shim.c"))
-        cc("-Wno-unused-function", "-o", os.path.join(t, "probe"), os.path.join(t, "probe.c"),
+        cc("-Wno-unused-function", "-rdynamic", "-o", os.path.join(t, "probe"), os.path.join(t, "probe.c"),
            os.path.join(t, "libcuda.so.1"), "-Wl,-rpath," + t, "-ldl", "-lpthread")
         # A process whose files cannot be listed.
         cc("-Wno-unused-function", "-DGPUSHARE_PROC_SELF=\"%s/noproc\"" % t, "-o", os.path.join(t, "probe-noproc"),
@@ -357,6 +408,14 @@ class RdmaNCCL(unittest.TestCase):
                          ("owned", {"FLIP": "1"})):
             out = self.probe(case, **kw)
             self.assertEqual(out["quiesce_ok"], "0", "%s %s: quiesce passed with RDMA left: %s" % (case, kw, out))
+
+    def test_quiesce_answers_the_verbs_fence_refusal(self):
+        # The verbs library refuses at the fence (shim_oom: an object it
+        # could not record): quiesce must ask it, and pass the refusal on.
+        out = self.probe("owned", FENCE_REFUSE="err not capturable: shim_oom (out of memory recording NCCL's verbs objects)")
+        self.assertEqual((out["quiesce_ok"], out["quiesce_shim_oom"]), ("0", "1"), out)
+        # Not "busy", which the tool retries until its deadline: it refuses for good.
+        self.assertEqual(out["quiesce_busy"], "0", out)
 
     def test_unreadable_files_fail_the_pause_and_quiesce(self):
         out = self.probe("owned", prog="probe-noproc")
@@ -408,6 +467,25 @@ class RdmaNCCL(unittest.TestCase):
         out = self.probe("refused", shim="nodoom/libnvsnap_ibv.so", REFUSE="1")
         self.assertEqual((out["quiesce_ok"], out["release_ok"], out["refused"]), ("1", "0", "0"), out)
         self.assertEqual((out["launch_closed"], out["memory_closed"]), ("0", "0"), out)
+
+    def test_t6_nccls_number_reused_by_another_rdma_file_counts(self):
+        # Invariant 9 (T6): the number is NCCL's, the file is not.
+        out = self.probe("reused")
+        self.assertEqual((out["scanned"], out["pause_open"]), ("1", "1"), out)
+        self.assertEqual(out["quiesce_ok"], "0", out)
+
+    def test_t7_with_kcmp_denied_from_the_start_nccls_numbers_are_left_out(self):
+        # Invariant 9 (T7): as before the keeper (no new refusal); only its
+        # own files open: passes.
+        out = self.probe("owned", DENY_KCMP="start")
+        self.assertEqual((out["scanned"], out["pause_open"], out["quiesce_ok"]), ("1", "0", "1"), out)
+        out = self.probe("reused", DENY_KCMP="start")
+        self.assertEqual(out["pause_open"], "0", out)
+
+    def test_t7b_kcmp_denied_after_it_worked_counts_nccls_files(self):
+        # Invariant 9 (T7b): unproven, so counted: the quiesce refuses.
+        out = self.probe("owned", DENY_KCMP="late")
+        self.assertEqual((out["pause_open"], out["quiesce_ok"]), ("2", "0"), out)
 
     def test_another_file_on_nccls_device_counts(self):
         out = self.probe("foreignfd")

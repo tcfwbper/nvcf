@@ -28,7 +28,10 @@ The test checks that
     had is not taken for a HOST one;
   * releasing a temporary reference (cuMemRetainAllocationHandle) to a
     HOST allocation, then unmapping, mapping and exporting it again,
-    keeps it HOST.
+    keeps it HOST;
+  * an allocation "load" re-creates under a handle value a freed,
+    unpairably retained allocation had is still given back on the next
+    "release".
 
 Run: python3 -I tests/gpushare/host/test_host_numa_load.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
@@ -208,6 +211,28 @@ int main(int argc, char **argv)
         CUmemGenericAllocationHandle h = create(CU_MEM_LOCATION_TYPE_HOST_NUMA, c[4] - '0');
         if (w_map(va, SZ, 0, h, 0) != CUDA_SUCCESS) return 4;
         cycle("first", c[4] == '1' ? node1 : node0);
+    } else if (!strcmp(c, "stalertn")) {
+        /* Hostile app: retains its other allocation twice (so the retain
+         * record cannot be paired), releases it whole, and leaves the
+         * handle value free. "load" re-creates the HOST allocation under
+         * that value; the old allocation's retain record must not follow
+         * it into the second "release". */
+        CUmemGenericAllocationHandle a = create(CU_MEM_LOCATION_TYPE_HOST, 0);
+        CUmemGenericAllocationHandle b = create(CU_MEM_LOCATION_TYPE_HOST, 0), r1 = 0, r2 = 0;
+        CUdeviceptr va2 = va + 0x10000000ull;
+        if (w_map(va, SZ, 0, b, 0) != CUDA_SUCCESS) return 4;
+        w_release(b);
+        if (w_map(va2, SZ, 0, a, 0) != CUDA_SUCCESS) return 4;
+        if (w_retain(&r1, (void *)va2) != CUDA_SUCCESS || w_retain(&r2, (void *)va2) != CUDA_SUCCESS) return 4;
+        w_release(r1);
+        w_release(r2);
+        if (w_unmap(va2, SZ) != CUDA_SUCCESS) return 4;
+        w_release(a);
+        cycle("first", node0);
+        pthread_mutex_lock(&mu);
+        printf("new_value_was_old=%d\n", n_lmaps == 1 && lmaps[0].h == a);
+        pthread_mutex_unlock(&mu);
+        cycle("second", node0);
     } else if (!strcmp(c, "reuse")) {
         CUmemGenericAllocationHandle h = create(CU_MEM_LOCATION_TYPE_HOST, 0);
         w_release(h);
@@ -291,6 +316,16 @@ class HostNumaLoad(unittest.TestCase):
 
     def test_numa_node_0_allocation_does_not_fall_back_to_host(self):
         self.refused_by_name(self.probe("numa0"), 0)
+
+    def test_retain_record_of_a_freed_value_does_not_follow_a_load_create(self):
+        # Before: "load" created the allocation with the raw cuMemCreate and
+        # kept the retain record a freed allocation left under that value,
+        # so the second "release" took the re-created allocation for one the
+        # app still retained and kept it on the GPU.
+        out = self.probe("stalertn")
+        self.assertEqual(out["new_value_was_old"], "1", "the stub did not reuse the handle value: %s" % out)
+        self.recreated_at_host(out, "first")
+        self.recreated_at_host(out, "second")
 
     def test_reused_handle_value_is_not_taken_for_host(self):
         out = self.probe("reuse")

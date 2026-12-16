@@ -29,6 +29,7 @@ package agent
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -289,8 +290,16 @@ func runTool(cmd *exec.Cmd, args []string) (string, error) {
 				default:
 				}
 			}
+			// The result line, when the tool prints one, decides the
+			// outcome; without it (a tool that predates it) the exit
+			// status and the text do, as before.
+			res, st, why := checkToolResult(errOut.String(), err, args...)
+			if err == nil && (st == resultMalformed || st == resultValid && res.Outcome != resultOK) {
+				err = fmt.Errorf("%w: %s", errToolResult, cmp.Or(why, "outcome "+res.Outcome))
+			}
 			if err != nil {
-				return out.String(), &toolError{args: args, err: err, out: boundOutput(out.String() + errOut.String())}
+				return out.String(), &toolError{args: args, err: err, out: boundOutput(out.String() + errOut.String()),
+					result: res, resultState: st, resultWhy: why}
 			}
 			return out.String(), nil
 		case <-tick.C:
@@ -342,6 +351,10 @@ type toolError struct {
 	args []string
 	err  error
 	out  string
+	// result is the tool's result line, as resultState says.
+	result      toolResult
+	resultState resultState
+	resultWhy   string
 }
 
 func (e *toolError) Error() string {
@@ -400,7 +413,7 @@ func toolFailures(out string) string {
 	count := map[string]int{}
 	for _, l := range strings.Split(out, "\n") {
 		l = strings.TrimSpace(l)
-		if l == "" || !toolFailureLine.MatchString(l) {
+		if l == "" || isToolResultLine(l) || !toolFailureLine.MatchString(l) {
 			continue
 		}
 		if count[l] == 0 {
@@ -483,13 +496,22 @@ func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir str
 // its rollback did too (nvsnap-gpu-suspend.c, undo).
 const suspendRollbackFailed = "suspend failed and so did the rollback"
 
-// suspendFailure is how a failed suspend left the source. The tool rolls
-// back on any failure, so a suspend that exited left the workload as it
-// was, unless the tool says its rollback failed. A suspend that did not
-// exit (it timed out and was killed) left it in a state nobody knows. A
-// tool that never started changed nothing.
+// suspendFailure is how a failed suspend left the source. A suspend that
+// did not exit (it timed out and was killed) left it in a state nobody
+// knows. One that exited says how it left the source in its result line:
+// "resumed" (rolled back, or never touched) or another state, which the
+// caller replaces; an unreadable line is an unknown state, replaced too.
+// A tool without the line rolls back on any failure, so it left the
+// workload as it was unless its text says its rollback failed. A tool
+// that never started changed nothing.
 func suspendFailure(err error) error {
 	var ee *exec.ExitError
+	if errors.As(err, &ee) && !ee.Exited() {
+		return fmt.Errorf("%w: the suspend did not finish: %w", errSourceLeftSuspended, err)
+	}
+	if res, ok := sourceFromResult(err); ok {
+		return res
+	}
 	switch {
 	case !errors.As(err, &ee):
 		return err

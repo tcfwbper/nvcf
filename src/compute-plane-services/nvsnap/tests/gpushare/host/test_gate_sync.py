@@ -79,9 +79,11 @@ CUresult cuMemAlloc_v2(unsigned long long *d, size_t n)
  * stub_over_released counts releases of a handle with none left. */
 int stub_refs[512], stub_over_released;
 unsigned long long stub_over_h;
+int (*stub_full)(void);  /* no room to re-create a still-pinned allocation */
 CUresult cuMemCreate(unsigned long long *h, size_t n, const void *p, unsigned long long f)
 {
     (void)n; (void)p; (void)f;
+    if (stub_full && stub_full()) return 2;  /* CUDA_ERROR_OUT_OF_MEMORY */
     *h = 7 + __atomic_fetch_add(&stub_allocs, 1, __ATOMIC_SEQ_CST);
     if (*h < 512) stub_refs[*h] = 1;
     return 0;
@@ -146,7 +148,8 @@ CUresult cuMemExportToShareableHandle(void *sh, unsigned long long h, int t, uns
 int stub_noaccess;  /* no location has access yet (granted later) */
 CUresult cuMemGetAccess(unsigned long long *f, const void *l, unsigned long long va)
 { (void)l; (void)va; *f = stub_noaccess ? 0 : 3; return 0; }  /* CU_MEM_ACCESS_FLAGS_PROT_READWRITE */
-CUresult cuMemcpyDtoH_v2(void *d, unsigned long long s, size_t n) { (void)d; (void)s; (void)n; return 0; }
+unsigned long long stub_bad_copy;  /* fail the save at this VA */
+CUresult cuMemcpyDtoH_v2(void *d, unsigned long long s, size_t n) { (void)d; (void)n; return s && s == stub_bad_copy; }
 CUresult cuMemcpyHtoD_v2(unsigned long long d, const void *s, size_t n) { (void)d; (void)s; (void)n; return 0; }
 /* What replace_alloc needs besides the mapping calls. */
 CUresult cuMemcpyDtoD_v2(unsigned long long d, unsigned long long s, size_t n) { (void)d; (void)s; (void)n; return 0; }
@@ -157,7 +160,19 @@ CUresult cuMemGetAllocationGranularity(size_t *g, const void *p, int o) { (void)
 static unsigned long long next_va = 0x40000000ULL;
 CUresult cuMemAddressReserve(unsigned long long *va, size_t n, size_t al, unsigned long long a, unsigned long long f)
 { (void)al; (void)a; (void)f; *va = __atomic_fetch_add(&next_va, n + (2 << 20), __ATOMIC_SEQ_CST); return 0; }
-CUresult cuMemSetAccess(unsigned long long va, size_t n, const void *d, size_t c) { (void)va; (void)n; (void)d; (void)c; return 0; }
+int stub_access;  /* cuMemSetAccess calls */
+int stub_access_us, stub_access_now, stub_access_max;  /* each call's time in the driver; calls in it, most at once */
+CUresult cuMemSetAccess(unsigned long long va, size_t n, const void *d, size_t c)
+{
+    (void)va; (void)n; (void)d; (void)c;
+    __atomic_add_fetch(&stub_access, 1, __ATOMIC_SEQ_CST);
+    int now = __atomic_add_fetch(&stub_access_now, 1, __ATOMIC_SEQ_CST), m;
+    while ((m = __atomic_load_n(&stub_access_max, __ATOMIC_SEQ_CST)) < now &&
+           !__atomic_compare_exchange_n(&stub_access_max, &m, now, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+    if (stub_access_us) usleep(stub_access_us);
+    __atomic_sub_fetch(&stub_access_now, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
 /* Device memory: CUmemAllocationProp's location.type (the probe checks
  * the offset) is CU_MEM_LOCATION_TYPE_DEVICE. */
 unsigned long long stub_numa_h;  /* this handle is HOST_NUMA memory (location.type 3) */
@@ -264,7 +279,7 @@ static void *creator(void *arg)
     return arg;
 }
 
-extern int stub_maps, stub_map_ok, stub_refs[512], stub_over_released;
+extern int stub_maps, stub_map_ok, stub_refs[512], stub_over_released, stub_access, stub_access_us, stub_access_max;
 extern unsigned long long stub_over_h;
 /* "release" then "load" of the app's shared allocations, as do_release and
  * do_load run them (mu held; "release" turns on handle virtualization). */
@@ -328,6 +343,12 @@ static void *gated_mapper(void *arg)
     return arg;
 }
 static void *unmapper(void *arg) { (void)w_unmap(0x200000, 2 << 20); return arg; }
+static void *accessor(void *arg)
+{
+    CUmemAccessDesc d = { { CU_MEM_LOCATION_TYPE_DEVICE, 0 }, CU_MEM_ACCESS_FLAGS_PROT_NONE };
+    (void)w_set_access(0x200000, 2 << 20, &d, 1);
+    return arg;
+}
 static int released_done;
 /* cuMemRelease as an app gets it: through the lookup the shim answers. */
 static CUresult (*looked_up_release)(unsigned long long);
@@ -707,6 +728,34 @@ int main(int argc, char **argv)
         printf("inflight_after=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "accessgate")) {
+        /* An app's cuMemSetAccess after "plan" could take the owning GPU's
+         * access away before "release" copies through it: held. */
+        mgate.closed = 1;
+        int base = __atomic_load_n(&stub_access, __ATOMIC_SEQ_CST);
+        pthread_t t;
+        pthread_create(&t, NULL, accessor, NULL);
+        wait_waiting(&mgate, 1);
+        printf("access_while_closed=%d\n", __atomic_load_n(&stub_access, __ATOMIC_SEQ_CST) - base);
+        gate_open();
+        pthread_join(t, NULL);
+        printf("access_after_open=%d\n", __atomic_load_n(&stub_access, __ATOMIC_SEQ_CST) - base);
+        printf("inflight_after=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "accessrace")) {
+        /* Two app threads change access at once: each driver call and its
+         * bookkeeping (acc_merge) must be one step, or the driver can end
+         * on one thread's access while the record keeps the other's, and
+         * "remap" replays the wrong one. */
+        stub_access_us = 200000;
+        pthread_t t[2];
+        for (int i = 0; i < 2; i++) pthread_create(&t[i], NULL, accessor, NULL);
+        for (int i = 0; i < 2; i++) pthread_join(t[i], NULL);
+        printf("access_calls=%d\n", __atomic_load_n(&stub_access, __ATOMIC_SEQ_CST));
+        printf("access_at_once=%d\n", __atomic_load_n(&stub_access_max, __ATOMIC_SEQ_CST));
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "mapquiesce")) {
         /* A cuMemMap enters the memory gate, then "quiesce" starts before
          * the map takes the state lock. Quiesce must let it finish (it
@@ -1033,6 +1082,44 @@ int main(int argc, char **argv)
         printf("over_released=%d\n", stub_over_released);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "twomaps")) {
+        /* Review: mapped at A and B, exported through A, released by the
+         * app, then unmapped at A: the allocation lives on at B, so its id
+         * must stay (changed) until B is unmapped too. */
+        stub_map_ok = 1;
+        const CUdeviceptr a = 0x100000, b = 0x400000;
+        const size_t sz = 2 << 20;
+        CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                  .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+        CUmemGenericAllocationHandle h = 0;
+        if (w_mem_create(&h, sz, &p, 0) || w_map(a, sz, 0, h, 0) || w_map(b, sz, 0, h, 0)) {
+            printf("setup_failed=1\n"); return 3;
+        }
+        pthread_mutex_lock(&mu);
+        unsigned long long id = xreg_id(a, 0);  /* exported through A */
+        pthread_mutex_unlock(&mu);
+        if (argc > 2 && !strcmp(argv[2], "unmapfirst")) {  /* CodeRabbit: the other order */
+            w_unmap(a, sz);
+            w_release(h);
+        } else {
+            w_release(h);
+            w_unmap(a, sz);
+        }
+        int kept = 0;
+        pthread_mutex_lock(&mu);
+        for (int x = 0; x < n_xregs; x++) kept += xregs[x].id == id && xregs[x].changed != 0;
+        char why[256] = "";
+        shared_refusal(why, sizeof(why));
+        pthread_mutex_unlock(&mu);
+        w_unmap(b, sz);
+        int left = 0;  /* the id's entry, changed or not (CodeRabbit): gone with the last mapping */
+        pthread_mutex_lock(&mu);
+        for (int x = 0; x < n_xregs; x++) left += xregs[x].id == id;
+        pthread_mutex_unlock(&mu);
+        printf("kept=%d refused=%d any_refusal=%d left=%d\n", kept, !strncmp(why, "err shared allocation", 21), why[0] != 0,
+               left);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "relretry")) {
         /* After the first "release" a retain hands the app a reserved
          * value (swaps translates it). The driver refuses the app's first
@@ -1324,6 +1411,23 @@ class GateSync(unittest.TestCase):
         self.assertEqual(out["mapped_after_open"], "3", out)
         self.assertEqual(out["inflight_after"], "0", "a mapping call left the memory gate held")
 
+    def test_access_changes_wait_at_the_memory_gate(self):
+        # CodeRabbit (#3996): an app's cuMemSetAccess ran outside the memory
+        # gate, so it could revoke the owning GPU's access after quiesce
+        # checked it, and "release" would copy from memory it cannot read.
+        out = self.probe("accessgate")
+        self.assertEqual(out["access_while_closed"], "0", "cuMemSetAccess passed the closed memory gate")
+        self.assertEqual(out["access_after_open"], "1", out)
+        self.assertEqual(out["inflight_after"], "0", "an access change left the memory gate held")
+
+    def test_app_access_changes_do_not_overlap(self):
+        # CodeRabbit (#3996, DMGDn): the driver call ran outside mu, so two
+        # app threads' calls could finish in one order and their bookkeeping
+        # commit in the other.
+        out = self.probe("accessrace")
+        self.assertEqual(out["access_calls"], "2", out)
+        self.assertEqual(out["access_at_once"], "1", "two app cuMemSetAccess calls were in the driver at once")
+
     def test_releases_wait_at_the_memory_gate(self):
         p = subprocess.run([os.path.join(self.tmp, "probe"), "releasegate"], capture_output=True, text=True, timeout=60)
         self.assertNotIn("no_waiter=1", p.stdout, "cuMemRelease passed the closed memory gate: the release of an "
@@ -1465,6 +1569,17 @@ class GateSync(unittest.TestCase):
                          "the save check admitted an allocation whose retained handle the driver still held: %s" % out)
         self.assertEqual(out["check_during_retain"], "0", out)
         self.assertEqual(out["held"], "1", out)
+
+    def test_changed_id_stays_while_another_mapping_of_the_allocation_remains(self):
+        # Review: unmapping one of two mappings of a released allocation
+        # deleted its export id, though B still maps it: quiesce no longer
+        # refused, and a peer asking for the id got NOT_FOUND. Nobody
+        # resolved the id and no fabric handle of it exists, so the kept
+        # id does not refuse (the mapping at B keeps the memory).
+        for order in (None, "unmapfirst"):  # released then unmapped at A, and unmapped at A then released
+            out = self.probe("twomaps", case=order)
+            self.assertEqual((out.get("kept"), out.get("refused"), out.get("any_refusal")), ("1", "0", "0"), (order, out))
+            self.assertEqual(out.get("left"), "0", (order, out))  # gone with the last mapping
 
     def test_retain_across_unmap_and_remap_keeps_who_holds_the_handle(self):
         # The app released its own handle, retained one, unmapped, mapped the

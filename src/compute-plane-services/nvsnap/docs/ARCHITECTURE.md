@@ -215,6 +215,18 @@ checkpoint and re-creates it at the same virtual addresses after restore, so
 pointers and captured CUDA graphs stay valid. `nvsnap-gpu-suspend` drives it.
 Across nodes, the members' tools vote on the quiesce and exchange fabric
 handles through the agents (`internal/agent/gpushare_fabric.go`).
+The shim never hides fabric support: the workload sees
+`CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED` as the driver reports it,
+and its fabric creates reach the driver. What cannot be checkpointed is
+refused at `quiesce` instead (cold start, the workload runs on):
+
+- memory imported from another node, unless the pod is on the fabric path
+  (`NVSNAP_GPUSHARE_FABRIC=1`, set by the webhook);
+- a fabric export no path can restore;
+- a freed or changed export another process may still map.
+
+The rules are in [design/GPUSHARE.md](design/GPUSHARE.md), "Requirements and
+limits", under IMEX and fabric handles.
 Before a node votes `ok`, its tool asks each quiesced process what
 `release` would free (`plan`) and refuses when the checkpoint's host copy
 would not fit the container's memory (`plan_guard` in

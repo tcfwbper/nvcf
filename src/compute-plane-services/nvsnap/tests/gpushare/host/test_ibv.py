@@ -255,8 +255,11 @@ struct ibv_context *ibv_open_device(struct ibv_device *d)
 }
 /* As the kernel: what is left of the device's objects goes with it. The
  * context is not freed: a queue pair left over may still point at it. */
+static int close_fail;
+void fake_close_fail(int on) { close_fail = on; }  /* the next close fails, the device stays open */
 int ibv_close_device(struct ibv_context *c)
 {
+    if (close_fail) { close_fail = 0; return EBUSY; }
     for (int i = 0; i < n_qps; i++) if (qps[i]->q.context == c) qps[i]->live = 0;
     for (int i = 0; i < n_mrs; i++) if (mrs[i]->m.context == c) mrs[i]->live = 0;
     close(c->cmd_fd); close(c->async_fd); open_ctxs--;
@@ -545,6 +548,7 @@ int main(int argc, char **argv)
 # verbs; each prints key=value words (see the test_ methods below).
 PROBE = r"""
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <malloc.h>
 #include <poll.h>
 #include <pthread.h>
@@ -907,10 +911,103 @@ static void *reader(void *a)
     return NULL;
 }
 
+/* libnvsnap_gpushare's hook, as the probe's own: which verbs files it
+ * holds a reference to now. */
+static int kept_fd[64];
+/* open handovers, and those of a number not open when handed over */
+static int rv_opens, rv_open_closed, rv_drops;
+/* keepomu: calls counted; under_omu, those made with omu held (the hook
+ * waits for libnvsnap_gpushare's keeper and may log). ko_block: the first
+ * handover after it is set blocks on a full stderr pipe, as a keeper start
+ * logging would, until ko_watch has seen whether omu is free meanwhile. */
+static int ko_calls, ko_under, ko_block, ko_in, ko_free, ko_stop, ko_pipe = -1;
+__attribute__((visibility("default"))) void nvsnap_gpushare_rdma_fd(int fd, int open)
+{
+    if (fd >= 0 && fd < 64) kept_fd[fd] = open;
+    if (open) { rv_opens++; if (fcntl(fd, F_GETFD) < 0) rv_open_closed++; } else rv_drops++;
+    __atomic_add_fetch(&ko_calls, 1, __ATOMIC_SEQ_CST);
+    if (pthread_mutex_trylock(&omu)) __atomic_add_fetch(&ko_under, 1, __ATOMIC_SEQ_CST);
+    else pthread_mutex_unlock(&omu);
+    if (open && __atomic_exchange_n(&ko_block, 0, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&ko_in, 1, __ATOMIC_SEQ_CST);
+        if (write(2, "keeper start: blocked on a full stderr\n", 39) < 0) {}
+        __atomic_store_n(&ko_in, 2, __ATOMIC_SEQ_CST);
+    }
+}
+static void *ko_watch(void *x)
+{
+    for (int i = 0; i < 10000 && __atomic_load_n(&ko_in, __ATOMIC_SEQ_CST) != 1; i++) usleep(1000);
+    for (int i = 0; i < 3000 && __atomic_load_n(&ko_in, __ATOMIC_SEQ_CST) == 1; i++) {
+        if (!pthread_mutex_trylock(&omu)) { pthread_mutex_unlock(&omu); ko_free = 1; break; }
+        usleep(1000);
+    }
+    char b[4096];
+    fcntl(ko_pipe, F_SETFL, O_NONBLOCK);
+    while (!__atomic_load_n(&ko_stop, __ATOMIC_SEQ_CST)) if (read(ko_pipe, b, sizeof(b)) <= 0) usleep(1000);
+    return x;
+}
+
 int main(int argc, char **argv)
 {
     const char *c = argc > 1 ? argv[1] : "";
     pthread_t t, t2;
+    if (!strcmp(c, "keepomu")) {
+        /* Invariant 12: the release and the restore hand verbs files over
+         * to libnvsnap_gpushare (which waits for its keeper, and may start
+         * one and log) only with omu released. The first handover of the
+         * restore blocks on a full stderr pipe: omu must be free then. */
+        up(1);
+        int p[2];
+        char z[4096] = { 0 };
+        if (pipe(p)) return 3;
+        fcntl(p[1], F_SETFL, O_NONBLOCK);
+        while (write(p[1], z, sizeof(z)) > 0) {}
+        fcntl(p[1], F_SETFL, 0);
+        int olderr = dup(2);
+        ko_pipe = p[0];
+        int d0 = rv_drops;
+        if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
+        int sus_drops = rv_drops - d0;  /* delivered by the suspend itself, before any restore */
+        fake_move();
+        __atomic_store_n(&ko_calls, 0, __ATOMIC_SEQ_CST);
+        int sus_under = __atomic_exchange_n(&ko_under, 0, __ATOMIC_SEQ_CST);
+        dup2(p[1], 2);
+        __atomic_store_n(&ko_block, 1, __ATOMIC_SEQ_CST);
+        pthread_create(&t, NULL, ko_watch, NULL);
+        int r = nvsnap_ibv_restore(rep, sizeof(rep));
+        __atomic_store_n(&ko_stop, 1, __ATOMIC_SEQ_CST);
+        pthread_join(t, NULL);
+        dup2(olderr, 2);
+        printf("restore=%d suspend_under_omu=%d restore_calls=%d restore_under_omu=%d blocked=%d "
+               "omu_free_while_blocked=%d suspend_drops=%d\n", r, sus_under, ko_calls, ko_under, ko_in == 2, ko_free,
+               sus_drops);
+        return 0;
+    }
+    if (!strcmp(c, "suspclosefail")) {
+        /* A device whose close fails in the release stays open: the keeper
+         * keeps its references (its files are still told as NCCL's). */
+        up(0);
+        int cmd = ((struct vctx *)ctx)->real->cmd_fd, as = ((struct vctx *)ctx)->real->async_fd;
+        ((void (*)(int))dlsym(real_lib, "fake_close_fail"))(1);
+        int d0 = rv_drops;
+        int r = nvsnap_ibv_suspend(rep, sizeof(rep));
+        for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
+        printf("suspend=%d kept_after=%d still_open=%d drops=%d reply=%s\n", r, kept_fd[cmd] && kept_fd[as],
+               fcntl(cmd, F_GETFD) >= 0 && fcntl(as, F_GETFD) >= 0, rv_drops - d0, rep);
+        return 0;
+    }
+    if (!strcmp(c, "closefail")) {
+        /* Review of #4181: a close that fails leaves the device's files
+         * open, so their references are kept (handed over again). */
+        up(0);
+        int cmd = ((struct vctx *)ctx)->real->cmd_fd, as = ((struct vctx *)ctx)->real->async_fd;
+        int opened = kept_fd[cmd] && kept_fd[as];
+        ((void (*)(int))dlsym(real_lib, "fake_close_fail"))(1);
+        int r = ibv_close_device(ctx);
+        printf("opened=%d close=%d kept_after=%d still_open=%d\n", opened, r, kept_fd[cmd] && kept_fd[as],
+               fcntl(cmd, F_GETFD) >= 0 && fcntl(as, F_GETFD) >= 0);
+        return 0;
+    }
     if (!strcmp(c, "maprace")) {
         pthread_create(&t, NULL, reader, NULL);
         for (int it = 0; it < 4000; it++) {
@@ -1864,9 +1961,10 @@ int main(int argc, char **argv)
         if (!strcmp(c, "roce_type")) fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V2);
         if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
         fake_move();
-        int q0 = fake_gid_queries();
+        int q0 = fake_gid_queries(), o0 = rv_opens;
         int r = nvsnap_ibv_restore(rep, sizeof(rep));
         printf("restore=%d restore_gid_queries=%d\n", r, fake_gid_queries() - q0);
+        printf("opens=%d open_on_closed_number=%d restore_opens=%d\n", rv_opens, rv_open_closed, rv_opens - o0);
         if (r) {
             printf("restore_error=%s\n", strstr(rep, "did not report") ? "unknown" : strstr(rep, "no GID of") ? "nomatch" : "other");
             fprintf(stderr, "%s\n", rep);
@@ -1910,6 +2008,46 @@ int main(int argc, char **argv)
         rl.rlim_cur = cur_lim;
         setrlimit(RLIMIT_NOFILE, &rl);
         printf("opened=%d errno_set=%d contexts=%d\n", x != NULL, e != 0, nvsnap_ibv_count());
+        return 0;
+    }
+    if (!strcmp(c, "wakereuse")) {
+        /* A documented limit (R1'): every eventfd the library added to the
+         * app's table for a device NCCL opens is closed by the app and its
+         * number reused for the write end of the app's own pipe (a double
+         * close, then a pipe2). Reports whether a suspend's wake wrote
+         * into, or NCCL's close of the device closed, the app's pipe. */
+        char was[4096], now[4096];
+        memset(was, 0, sizeof(was)), memset(now, 0, sizeof(now));
+        for (int f = 0; f < 4096; f++) was[f] = fcntl(f, F_GETFD) >= 0;
+        up(0);
+        int rd[64], wr[64], n = 0;
+        for (int f = 3; f < 4096 && n < 64; f++) {
+            char p[64], l[64];
+            snprintf(p, sizeof(p), "/proc/self/fd/%d", f);
+            ssize_t k = readlink(p, l, sizeof(l) - 1);
+            if (was[f] || k <= 0) continue;
+            l[k] = 0;
+            if (strcmp(l, "anon_inode:[eventfd]")) continue;
+            int q[2];
+            if (pipe2(q, O_CLOEXEC | O_NONBLOCK)) return 3;
+            close(f);
+            dup2(q[1], f);
+            close(q[1]);
+            rd[n] = q[0], wr[n++] = f;
+        }
+        int s = stop_calls(rep, sizeof(rep));
+        reopen();
+        int c2 = ibv_close_device(ctx);
+        int written = 0, lost = 0;
+        for (int i = 0; i < n; i++) {
+            char b[64];
+            written += read(rd[i], b, sizeof(b)) > 0;
+            char p[64], l[64];
+            snprintf(p, sizeof(p), "/proc/self/fd/%d", wr[i]);
+            ssize_t k = readlink(p, l, sizeof(l) - 1);
+            lost += k <= 0 || strncmp(l, "pipe:", 5);
+        }
+        printf("wakes_in_app_table=%d stop=%d close=%d written=%d app_files_lost=%d\n", n, s, c2, written, lost);
         return 0;
     }
     return 2;
@@ -2066,6 +2204,36 @@ class Ibv(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_handover_never_runs_under_omu(self):
+        # Invariant 12 (review of #4189): the release and the restore hand
+        # verbs files to libnvsnap_gpushare (its keeper: a bounded wait,
+        # a start, a log line) only after omu is released. The restore's
+        # first handover blocks on a full stderr pipe; omu is free then.
+        out = self.probe("keepomu")
+        self.assertEqual(out["restore"], "0", self.probe_stdout)
+        self.assertEqual(out["suspend_under_omu"], "0", self.probe_stdout)
+        self.assertNotEqual(out["restore_calls"], "0", self.probe_stdout)
+        self.assertEqual(out["restore_under_omu"], "0", self.probe_stdout)
+        self.assertEqual(out["blocked"], "1", self.probe_stdout)
+        self.assertEqual(out["omu_free_while_blocked"], "1", self.probe_stdout)
+        self.assertEqual(out["suspend_drops"], "2", self.probe_stdout)  # the suspend's own call site delivers them
+
+    def test_release_whose_close_fails_keeps_the_references(self):
+        out = self.probe("suspclosefail")
+        self.assertNotEqual(out["suspend"], "0", self.probe_stdout)
+        self.assertIn("could_not_be_destroyed", out["reply"], self.probe_stdout)  # the provider's close failed
+        self.assertEqual(out["drops"], "0", self.probe_stdout)
+        self.assertEqual(out["still_open"], "1", self.probe_stdout)
+        self.assertEqual(out["kept_after"], "1", self.probe_stdout)
+
+    def test_close_that_fails_keeps_the_references_of_the_open_files(self):
+        # Review of #4181 (P3): the verbs files stay open when the close
+        # fails, so libnvsnap_gpushare keeps its references to them.
+        out = self.probe("closefail")
+        self.assertEqual((out["opened"], out["close"]), ("1", str(errno.EBUSY)), self.probe_stdout)
+        self.assertEqual(out["still_open"], "1", self.probe_stdout)
+        self.assertEqual(out["kept_after"], "1", self.probe_stdout)
 
     def test_restore_on_another_nic(self):
         # The fake verbs, whatever NVSNAP_IBV_REAL_LIB the caller has.
@@ -2579,6 +2747,11 @@ class Ibv(unittest.TestCase):
         out = self.probe("roce_none")
         self.assertNotEqual(out["restore"], "0", "a restore with no GID of the captured RoCE type went on: %s" % out)
         self.assertEqual(out["restore_error"], "nomatch", out)
+        # Pass 19: the device it opened and closed again is never handed
+        # over as open (its numbers are closed by then, or another
+        # thread's): the open and close are cancelled as a pair.
+        self.assertEqual(out["open_on_closed_number"], "0", out)
+        self.assertEqual(out["restore_opens"], "0", out)  # nothing handed over as open at all
 
     def test_restore_without_the_captured_gid_type_is_refused(self):
         out = self.probe("roce_unknown")
@@ -2620,6 +2793,13 @@ class Ibv(unittest.TestCase):
         out = self.probe("noeventfd")
         self.assertEqual((out["opened"], out["errno_set"], out["contexts"]), ("0", "1", "0"), out)
 
+    def test_limit_app_reuses_a_wake_eventfds_number(self):
+        """Documents a limit, asserts nothing: the wake that stops an async
+        event wait is an eventfd the shim owns, in the app's table. An app
+        that closes its number and reuses it can have a suspend write into,
+        and NCCL's close of the device close, its own file. See
+        docs/design/GPUSHARE.md, Known limits, "fd ownership (R1')"."""
+        print("wake:", self.probe("wakereuse"))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

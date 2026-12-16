@@ -49,8 +49,16 @@ STUB_FN(cuCheckpointProcessCheckpoint)
 STUB_FN(cuCheckpointProcessRestore)
 STUB_FN(cuCheckpointProcessUnlock)
 /* The suspend must fail after the quiesce (the fake ranks cannot be
- * checkpointed): fail here, explicitly. */
-CUresult cuCheckpointProcessGetState(int pid, int *state) { (void)pid; *state = 0; return 999; }
+ * checkpointed): fail here, explicitly. A pid's first read (the holder's
+ * entry check, before the quiesce) says RUNNING; every later one fails. */
+CUresult cuCheckpointProcessGetState(int pid, int *state)
+{
+    static int seen[64], n_seen;
+    *state = 0;
+    for (int i = 0; i < n_seen; i++) if (seen[i] == pid) return 999;
+    if (n_seen < 64) seen[n_seen++] = pid;
+    return 0;
+}
 STUB_FN(cuCheckpointProcessGetRestoreThreadId)
 """
 
@@ -99,9 +107,18 @@ while True:
 # ("ahead") is busy until the rank behind ("behind") has let STEPS held
 # launches through; the one behind is drained with launches held.
 RANK = r"""
-import os, socket, sys
+import ctypes, os, socket, sys
 role, state, steps = sys.argv[1], sys.argv[2], int(sys.argv[3])
+# Its one thread serves the socket, as the shim's control thread: the
+# holder's freeze skips it, so "void" is answered (no app thread to stop).
+ctypes.CDLL(None).prctl(15, b"nvsnap-gpushare", 0, 0, 0)  # PR_SET_NAME
 log = open(state + "." + role + ".log", "a")
+def tids_reply(*roles):  # the shim's "tids": role:tid:start time of the threads it keeps running
+    out = []
+    for r, t in roles:
+        with open("/proc/self/task/%d/stat" % t) as f:
+            out.append("%s:%d:%s" % (r, t, f.read().rsplit(")", 1)[1].split()[19]))
+    return "ok tids " + " ".join(out)
 def stepped():
     try:
         with open(state) as f:
@@ -117,7 +134,7 @@ while True:
     c, _ = s.accept()
     cmd = c.recv(4096).rstrip(b"\0").decode()
     log.write(cmd + "\n"); log.flush()
-    idle = role in ("behind", "ibvbroken") or stepped() >= steps
+    idle = role in ("behind", "ibvbroken", "voidbusy") or stepped() >= steps
     if role == "silent" and cmd in ("poll", "step"):
         unanswered.append(c)  # held, and stopped answering
         continue
@@ -129,6 +146,8 @@ while True:
         rep = "err broken"
     elif cmd == "hold":
         rep = "ok held"
+    elif cmd == "tids":
+        rep = tids_reply(("c", os.getpid()))
     elif cmd == "poll":
         rep = ("ok idle 3" if role == "behind" else "ok idle 0") if idle else "ok busy"
     elif cmd == "step":
@@ -144,7 +163,16 @@ while True:
         rep = "ok quiesced" if idle else "err busy (GPU work did not drain)"
     elif cmd.startswith("resume"):
         rep = "ok resumed"
-    elif cmd.split(" ")[0] in ("release", "load", "remap"):
+    elif cmd == "void 0" and role == "voidbusy" and "voidbusy" not in unanswered:
+        unanswered.append("voidbusy")  # the first probe finds a keeper handoff still closing
+        rep = "err busy (keeper: 1 handoff senders still closing their copies of the fd table)"
+    elif cmd in ("void 0", "void 0 rollback"):
+        rep = "ok not released"  # the shim's probe answer: unarmed, keeper fit
+    elif cmd.split(" ")[0] == "release":
+        # This rank has only a control thread, so it cannot be frozen.
+        # Refuse release to stay unarmed for the unfrozen rollback probe.
+        rep = "err release refused"
+    elif cmd.split(" ")[0] in ("load", "remap", "void"):
         rep = "ok"
     else:
         rep = "err unknown command"
@@ -206,6 +234,10 @@ class QuiesceDeadline(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("err busy (GPU work did not drain)", p.stdout)
         self.assertIn("not quiesced after", p.stdout)
+        # Every rank was resumed: failed, source resumed (test_result_line).
+        self.assertEqual(p.returncode, 20, p.stdout + p.stderr)
+        self.assertEqual(p.stderr.splitlines()[-1],
+                         'nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class":"quiesce"}')
 
     def test_fabric_abort_ends_the_suspend(self):
         fabric = tempfile.mkdtemp(dir=self.tmp)
@@ -257,18 +289,30 @@ class CatchUp(QuiesceDeadline):
         with open(self.state + "." + role + ".log") as f:
             return f.read().split("\n")
 
+    def assert_unarmed_rollback(self, p, role, pid, next_verb):
+        cmds = self.commands(role)
+        self.assertIn("pid=%d release: err release refused" % pid, p.stdout + p.stderr)
+        self.assertIn("release", cmds)
+        self.assertIn("void 0 rollback", cmds)
+        self.assertIn("load", cmds)
+        self.assertLess(cmds.index("release"), cmds.index("void 0 rollback"), cmds)
+        self.assertLess(cmds.index("void 0 rollback"), cmds.index("load"), cmds)
+        verbs = [cmd.split(" ")[0] for cmd in cmds]
+        self.assertIn(next_verb, verbs)
+        self.assertLess(verbs.index("load"), verbs.index(next_verb), cmds)
+
     def test_drained_rank_catches_up_then_both_quiesce(self):
         p, took = self.run_tool("--timeout-ms", "10000", "suspend", *map(str, self.ranks))
         self.assertIn("catch-up: 5 launch(es) let through", p.stdout, p.stdout + p.stderr)
         self.assertIn("quiesced", p.stdout)
         self.assertLess(took, 8, p.stdout)
-        for role in ("ahead", "behind"):
+        for role, pid in zip(("ahead", "behind"), self.ranks):
             cmds = self.commands(role)
             self.assertIn("hold", cmds)
             self.assertIn("quiesce", cmds)
-            # The stub driver cannot checkpoint the fake ranks, so the suspend
-            # fails after the quiesce: every rank must be resumed.
-            self.assertTrue(any(c.startswith("resume") for c in cmds), "%s not resumed: %s" % (role, cmds))
+            self.assert_unarmed_rollback(p, role, pid, "resume")
+            self.assertLess(cmds.index("quiesce"), cmds.index("release"), cmds)
+        self.assertIn('"source":"resumed","class":"release"', p.stderr)
         self.assertNotIn("step", self.commands("ahead"), "a busy rank was stepped past its peers")
 
     # The deadline and abort tests do not apply to two ranks that catch up.
@@ -330,8 +374,8 @@ class SilentRank(CatchUp):
 
 
 class FailedVerbsExchange(CatchUp):
-    """A rank with NCCL's verbs whose "fabmap" fails, during the rollback of
-    a suspend that failed after release: the exchange directory goes."""
+    """A rank with NCCL's verbs refuses release, then fails "fabmap" during
+    rollback. The exchange directory must still be removed."""
 
     def setUp(self):
         self.state = os.path.join(tempfile.mkdtemp(dir=self.tmp), "stepped")
@@ -346,8 +390,33 @@ class FailedVerbsExchange(CatchUp):
         before = set(glob.glob("/tmp/nvsnap-ibv-*"))
         p, _ = self.run_tool("--timeout-ms", "10000", "suspend", *map(str, self.ranks))
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertTrue(any(c.startswith("fabmap ") for c in self.commands("ibvbroken")), p.stdout + p.stderr)
+        self.assert_unarmed_rollback(p, "ibvbroken", self.ranks[0], "fabmap")
+        self.assertFalse(any(c.startswith("resume") for c in self.commands("ibvbroken")))
+        self.assertIn('"source":"suspended","class":"rollback"', p.stderr)
         self.assertEqual(set(glob.glob("/tmp/nvsnap-ibv-*")) - before, set(), p.stdout + p.stderr)
+
+    test_drained_rank_catches_up_then_both_quiesce = None
+
+
+class VoidProbeBusy(CatchUp):
+    """The keeper answers the "void 0" probe busy once (a handoff sender
+    still closing): the tool tries again, as after a busy quiesce, and
+    does not refuse the capture."""
+
+    def setUp(self):
+        self.state = os.path.join(tempfile.mkdtemp(dir=self.tmp), "stepped")
+        w = rank("voidbusy", self.state, 0)
+        self.addCleanup(w.stdout.close)
+        self.addCleanup(w.wait)
+        self.addCleanup(w.kill)
+        self.ranks = [w.pid]
+
+    def test_busy_probe_is_tried_again(self):
+        p, _ = self.run_tool("--timeout-ms", "10000", "suspend", *map(str, self.ranks))
+        out = p.stdout + p.stderr
+        self.assertNotIn("void\" probe", out)
+        self.assertNotIn('"class":"memory"', out)
+        self.assertGreaterEqual(self.commands("voidbusy").count("void 0"), 2, out)
 
     test_drained_rank_catches_up_then_both_quiesce = None
 
@@ -385,7 +454,7 @@ class Deadlines(QuiesceDeadline):
         fabric = tempfile.mkdtemp(dir=self.tmp)
         p, took = self.run_tool("--timeout-ms", "0", "--fabric-map", fabric, "suspend", str(self.pid),
                                 timeout=30)
-        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 10, p.stdout + p.stderr)  # refused (test_result_line)
         self.assertIn("--fabric-map needs --timeout-ms above 0", p.stderr)
         self.assertEqual(os.listdir(fabric), [])
         self.assertLess(took, 2, p.stdout + p.stderr)

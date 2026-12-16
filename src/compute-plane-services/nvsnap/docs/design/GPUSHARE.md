@@ -30,6 +30,7 @@ tests for amd64 and arm64 with warnings as errors.
 - [How it works](#how-it-works)
   - [Control socket access](#control-socket-access)
 - [Usage](#usage)
+  - [Result line](#result-line)
   - [Chunk store](#chunk-store)
 - [Use through nvsnap](#use-through-nvsnap)
   - [Workloads that span nodes](#workloads-that-span-nodes)
@@ -52,14 +53,17 @@ never allocates GPU memory itself, as vLLM's engine core at TP > 1 does not;
 | --- | --- | --- |
 | `quiesce` | all pids, before any release | Holds launches, copies, memsets and stream memory operations; drains the GPU; checks that everything shared can be released. |
 | `release` | all pids at once | Unmaps imported memory and multicast objects, unregisters host memory, saves the shim's cuMem allocations and the app's shared cuMem allocations to host memory or a chunk store, and frees them. Each process then logs what it leaves to the driver checkpoint (`left to driver:`, `log_left_to_driver` in `docker/agent/gpushare/gpushare.c`): the app's cuMem mappings it did not save (a count and their mapped MiB, so one allocation mapped twice counts twice), by reason (`offset`, `multi`, `valloc`, `retained`, `host`, `numa-unmapped`), stream-ordered pool and graph memory, and its mappings of `/dev/nvidia*` files. |
-| *(driver)* | | `cuCheckpointProcessLock` / `Checkpoint`, in parallel. |
+| *(driver)* | | `cuCheckpointProcessLock`, in parallel. |
+| `void` | each pid, frozen, after the lock | Points the fds the app kept of its exports at `/dev/null`, then has the keeper thread drop its references and exit (see Known limits). Refuses unless every app thread is stopped. |
+| *(driver)* | | `cuCheckpointProcessCheckpoint`, in parallel. |
 | `load` | all pids at once, after restore | Re-creates the saved allocations at the same addresses, with the same properties and access. |
 | `remap` | each pid | Re-imports peers' memory and rebuilds multicast objects. |
 | `resume` | each pid | Binds multicast memory and reopens launches. |
 
 If any step of `suspend` fails, the tool undoes the driver lock or checkpoint,
 then runs `load`, `remap` and `resume`, so the workload runs on as before, and
-reports whether the rollback worked.
+reports whether the rollback worked, both as text and in its
+[result line](#result-line).
 
 ![nvsnap-gpu-suspend: quiesce, release, driver lock and checkpoint, CRIU; after the restore, driver restore, load, remap, resume](../figures/nvsnap-gpushare-suspend-resume.svg)
 
@@ -114,6 +118,207 @@ nvsnap-gpu-suspend --gpu-map /ckpt/<id>/gpus --cache /cache resume <pids...>
 nvsnap-gpu-suspend cache-prefetch /ckpt/store /ckpt/<id> /cache
 nvsnap-gpu-suspend cache-gc /cache <max-GiB>
 ```
+
+### Result line
+
+Every run of `nvsnap-gpu-suspend` except `probe` ends with one line on
+stderr, the last line it prints, and exits with the status that line's
+outcome maps to:
+
+```text
+nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class":"lock"}
+```
+
+| Exit | `outcome` | `source` | Meaning |
+| --- | --- | --- | --- |
+| 0 | `ok` | the verb's end state | The step worked. |
+| 10 | `refused` | any | The tool declined and left the workload as it found it: a usage error, a pid already suspended, the memory guard. |
+| 20 | `failed` | `resumed` | The step failed and the workload runs, because the tool rolled back or never touched it. |
+| 30 | `failed` | `suspended`, `locked`, `exited` or `unknown` | The step failed and the workload does not run as before. |
+
+- `verb` is the action, or `""` when it is not one the tool knows.
+- `source` is the state the run left the workload in:
+  - `resumed`: it runs;
+  - `suspended`: CUDA-checkpointed, frozen or stopped for CRIU, so it serves nothing;
+  - `locked`: CUDA-locked;
+  - `exited`: a pid is gone;
+  - `unknown`: the tool cannot tell, for example when the state directory
+    fails its check (a holder record cannot be read), or when `state`
+    cannot query the pid.
+  After a success, `suspend`, `stop`, `full-save` and `checkpoint` report
+  `suspended`, and `lock` and `restore` report `locked`. `state` reports
+  what it saw across its pids: `suspended` if any pid is CUDA
+  CHECKPOINTED, or CUDA RUNNING but stopped (SIGSTOP, a holder's freeze)
+  or held (a holder marker); else `locked` if any is LOCKED; else
+  `resumed`. A marker it cannot look up (the state directory fails its
+  check) fails `state` as `unknown`/`state`. Every other verb reports `resumed` (`ok_source` in
+  `nvsnap-gpu-suspend.c`).
+- A usage refusal touches nothing. Its `source` is where its verb finds
+  the workload (`fail_source`): `suspended` for `resume`, `open`, `stop`,
+  `full-restore`, `mx-resume` and `nixl-resume`; `resumed` only for
+  verbs that never leave it elsewhere (`gpus`, `cache-*`, `mx-pause`,
+  `nixl-pause`, an unknown verb); `unknown` for the rest (`suspend` too:
+  its pid may already be suspended).
+- A `suspend` holder reads every pid's state before it asks anything.
+  A pid that is CUDA CHECKPOINTED (after `full-save`, with no marker),
+  LOCKED, or stopped (after `stop`) is refused as `suspended` (or
+  `locked`)/`already-suspended`; a state it cannot read is refused as
+  `unknown`. So no later failure of the suspend reports `resumed` for a
+  pid that was not running.
+- A `suspend` that fails before its holder has read the pids' CUDA state
+  (the CUDA API cannot load, or the holder cannot be started) reports
+  `unknown`: a pid can be CHECKPOINTED with no marker (after `full-save`)
+  or stopped (after `stop`), and neither shows in `/proc`.
+- A holder publishes every pid's marker before it reports success; one it
+  cannot write rolls the suspend back under the run locks and removes the
+  markers: `failed`/`resumed`/`state`, or `unknown` if a marker cannot be
+  removed (`suspended`/`rollback` if the rollback fails). So does an
+  identity it cannot verify: the holder records every pid's start time
+  before it asks anything and reads it again for the marker, and its own
+  too; one that cannot be read, or that changed (the pid is gone), writes
+  no marker. A marker never carries a start time of 0.
+- The holder's preflight reads each pid's start time before and after it
+  reads the pid's CUDA state and stop state: if the two differ (the pid
+  number went to another process in between) the suspend is refused as
+  `unknown`/`state` and nothing is asked of it. That start time is the
+  pid's identity for the rest of the suspend: before every action on it
+  (a control-socket request, a CUDA call, the freeze, SIGSTOP) the holder
+  checks it again, and for a control-socket request once more after the
+  peer check, just before the send. A pid that fails the check (its start
+  time unreadable, or another process's) is lost: nothing is done to it
+  again, not even a rollback or a CUDA state query. The other pids still
+  roll back, and the result is `unknown`, never `resumed`
+  (`failed`/`unknown`/`state` when this happens at publication). A `stop`
+  whose holder finds a pid lost, before or after it waits for the pid to
+  stop, is a failed stop (`failed`/`unknown`/`holder`), never `ok`.
+- A `resume` of a group with a pid lost while held fails as
+  `failed`/`unknown`/`state`, never `resumed` or `suspended`: that pid
+  cannot be resumed and nothing is done to it. The holder checks every
+  pid before it restores any, so with one lost it restores none and
+  replies `lost`; the rest stay frozen as they were, and every later
+  `resume` gets the same answer (a lost pid stays lost). A pid found lost
+  after the restore, remap and thaw leaves the rest running and still
+  fails as `unknown`/`state`. The agent replaces the pod.
+- Every run that acts on pids by number holds them to an identity:
+  the holder from its preflight, and a `resume` with no holder and the
+  CUDA verbs (`state`, `lock`, `checkpoint`, `restore`, `unlock`,
+  `full-save`, `full-restore`) from their start, where each pid's start
+  time is recorded (one that cannot be read refuses the run as `state`).
+  The identity is checked immediately before every CUDA driver call that
+  names the pid (state, restore thread, lock, checkpoint, restore,
+  unlock), and a pid that fails it is never named to the driver again.
+  Any run that loses a pid fails with `source` `unknown`, never `ok`,
+  `resumed` or `suspended`.
+- The targets are signalled (SIGSTOP at `stop`; SIGCONT, and SIGSTOP
+  again on failure, in a `resume` with no holder) only through a pidfd
+  opened after the pid's start time was recorded and checked against it
+  once open, and the identity is checked again just before each send: a
+  pid number reused at any point never gets the signal, and a pid that
+  fails is not signalled. There is no fallback to signalling by pid
+  number. The pidfd is opened, and `pidfd_send_signal` tried with signal
+  0, before anything is done: without them a `suspend` is refused as
+  `resumed`/`internal`, and a `resume` with no holder as
+  `suspended`/`internal`. A `resume` with no holder that cannot stop a
+  pid again after a failure fails as `unknown`.
+- Known gap: the CUDA driver API (`cuCheckpointProcess*`) takes a pid
+  number, not a pidfd. The identity check runs immediately before each
+  call, but a pid that exits and whose number is reused between that
+  check and the driver's own lookup of the number still gets the call.
+  The window runs from the check to that lookup inside the driver;
+  closing it needs a driver API that takes a pidfd. The freeze's
+  `ptrace(PTRACE_SEIZE)` by thread id has a window of the same kind.
+- A holder marker is removed only by its holder, after a completed resume
+  or stop. A marker still there means neither completed, whether or not
+  its holder is alive, so no run clears it. A `suspend` of a group in
+  which any pid has one is refused as `suspended`/`already-suspended`. A
+  `resume` whose holder is gone fails as `unknown`/`holder` and keeps the
+  marker; so does a `resume` that finds no marker, takes the run locks and
+  then finds one (its suspend published it meanwhile and died). Either way
+  the agent replaces the pod. A `resume` or `stop` signals the first pid's
+  holder only, so every pid it names must carry a marker of that holder
+  (same holder pid and start time), and it must name every pid that holder
+  froze, in any order; otherwise it is refused as `unknown`/`holder`.
+- The marker (`STATE_DIR/<pid>.holder`) records
+  `<holder pid> <holder start time> <pid's start time> <pids the holder froze>`,
+  start times from `/proc/<pid>/stat`. Pid numbers are reused, and the state
+  directory (the container's `/tmp`) can outlive a container restart:
+  - a marker whose pid's start time differs is an earlier process's.
+    Nothing of this process is suspended: the marker does not count. Only
+    a run that holds the pid's run lock (`suspend`, `resume` with no
+    holder) removes it, since no holder can publish one then; other runs
+    leave it. One that cannot be removed still counts, as a marker that
+    cannot be read;
+  - a holder that resumes or stops the pids but cannot remove a marker
+    reports `unknown`, and the tool fails as `unknown`/`holder` (a marker
+    still says the pids are held, by a holder that is gone);
+  - a stop whose holder cannot confirm that every pid stopped fails as
+    `unknown`/`holder`: the holder has detached, removed the markers and
+    exited, so nothing holds the pids. A `resume` whose restore fails
+    stays `suspended`/`restore`: the live holder keeps the freeze;
+  - a holder whose start time differs (or that is gone) is never
+    signalled: `resume` and `stop` fail as `unknown`/`holder`.
+- One run at a time per pid: `suspend`, a `resume` with no holder, and
+  `lock`, `unlock`, `checkpoint`, `restore`, `full-save` and
+  `full-restore` take an exclusive `flock` on `STATE_DIR/<pid>.lock`
+  for each pid. A `suspend`'s holder inherits it and keeps it for the
+  whole suspend and hold; it goes when the last process holding it
+  exits, a killed one too. A run that finds it held is refused as
+  `unknown`/`busy`: another run is changing that pid. `state`, `stop`,
+  `open`, `mx-pause`, `mx-resume`, `nixl-pause`, `nixl-resume` and a
+  `resume` through its holder do not take it. The holder lets the lock go
+  before it writes the result of its last `resume` or `stop`, so a run
+  the caller starts on reading it is not refused as busy. A pid given
+  twice is refused as `usage`. (A marker is written only once a suspend
+  succeeded, so before this a second suspend started meanwhile found
+  none, and its rollback unlocked what the first had locked.)
+- `resume` and `stop` through a holder signal only the holder they
+  checked: every pid's marker names it (pid and start time), and it is
+  still the one `pids[0]`'s marker names when the signal goes, or the run
+  is refused as `unknown`/`holder`. The signal goes through a pidfd
+  (`pidfd_open`, Linux 5.3, then `pidfd_send_signal`) opened after that
+  check, whose start time is checked again: a holder that exits is never
+  replaced by a process that reuses its pid number (`failed`/`unknown`/`holder`).
+  There is no fallback to signalling by pid number: without pidfds the run
+  is refused as `suspended`/`holder` and the holder keeps the pids.
+- Each request carries a random 64-bit id (the signal's value). The holder
+  answers in `STATE_DIR/req-<id>.reply`, `<ok|fail|unknown|lost> <resume|stop> <id>`,
+  published whole (`rename`). The caller takes only a reply with its own
+  operation and id, and removes only its own reply file, so concurrent or
+  later requests on the same pids never read or delete each other's. A
+  reply published after its caller gave up is never read: each request
+  removes `req-*.reply` (and `.reply.tmp`) files older than an hour
+  (`REPLY_MAX_AGE_S`), far above the longest wait for a reply (600 s for
+  a `resume`, 60 s for a `stop`, counted from the signal the reply
+  follows), so no caller still waiting loses its reply.
+- A pid that answered on its control socket earlier in the run and then
+  cannot be reached (any `connect` error) is a failure, never a pid with
+  no control socket: a quiesce's rollback that cannot reach it reports
+  `unknown`, since its launches may stay held.
+- Known gap: the holder waits for its resume or stop signal with no
+  deadline. A holder whose agent never comes back keeps the pids frozen
+  until the pod is deleted.
+- `class` names the step that decided the outcome, for example `memory`,
+  `quiesce`, `lock`, `rollback`, `restore` or `usage`. It is `none` on
+  success, or `unsynced` for a `--sync-open` resume that let launches through
+  before every node resumed.
+- Compatibility:
+  - Within v1, a newer tool may add fields and classes.
+  - A new `outcome` or `source` value needs v2.
+  - The agent reads a line of another version, a line it cannot parse, or a line whose exit status
+    does not match as "outcome unknown". It never takes such a line as a success. After a suspend, it
+    replaces the source instead of resuming it.
+- `probe` keeps its own contract: it prints the verdict on its first stdout
+  line, exits 2 for a GPU fault, and prints no result line.
+- A tool killed by a signal prints no line.
+
+The agent reads the outcome from this line (`internal/agent/gpushare_result.go`).
+It does not rely on the text, because the tool and the agent can differ in
+version: a restore mounts the bundle its checkpoint recorded
+([VERSIONED-NODE-BUNDLE.md](VERSIONED-NODE-BUNDLE.md)). With no line, from a
+tool that predates it, the agent falls back to the text as before; for example,
+"suspend failed and so did the rollback" still means the source is left
+suspended. The text lines and that fallback stay for as long as any
+checkpoint records a tool without the line.
 
 ### Chunk store
 
@@ -208,6 +413,26 @@ Limits of the integration:
 - Only processes that load the shim and use the GPU are suspended; helper
   processes that inherit the preload but hold no CUDA state are dumped as
   they are.
+- The shim never ends the process it is in. When it runs out of memory for
+  its own records, the app's call goes through as it would without the shim,
+  and the process cannot be captured from then on: `quiesce` (and a
+  `release` after it) answers `err not capturable: shim_oom (...)`, the tool
+  rolls back, and the workload runs on. A step of a capture or restore that
+  cannot record what it changes fails with a reply instead, before it changes
+  anything. After a release, where the app holds handle values of the shim's
+  own, `cuMemCreate`, `cuMemRetainAllocationHandle`,
+  `cuMemImportFromShareableHandle` and `cuMulticastCreate` that cannot be
+  recorded are undone and return `CUDA_ERROR_OUT_OF_MEMORY`, as the driver
+  would; so are `cuIpcOpenMemHandle` and `cuIpcGetMemHandle` (on memory
+  of the shim's) at any time. `cuMemAlloc` and `cuMemHostAlloc` fall back
+  to the driver's own. The first record lost starts the control socket if
+  it is not running yet, so the tool reaches the process and hears the
+  refusal. Two gaps remain: a control socket that cannot start (as for any
+  process whose socket cannot start, the tool then counts it as one that
+  does not take part), and a record lost after `release` has answered,
+  before the checkpoint (`quiesce` and `release` are where it refuses).
+  libnvsnap_ibv does the same for NCCL's verbs objects (below). Tests:
+  `tests/gpushare/host/test_no_abort.py`.
 
 ### Workloads that span nodes
 
@@ -216,7 +441,7 @@ node, and their tools must vote on the quiesce and exchange fabric handles
 (`--fabric-map`, under Requirements and limits). nvsnap drives that as a
 fabric session:
 
-1. The webhook turns fabric on for a pod whose engine spans pods (a
+1. The webhook puts a pod on the fabric path when its engine spans pods (a
    multi-node flag, or a group of more than one pod; `--nnodes 1` and
    `--node-rank 0` alone are a single-node engine's, `multiNodeEngineArg`)
    and sets
@@ -537,7 +762,16 @@ two points, and the two have different results:
   completion (which of its receives finished is unknown) make `quiesce`
   and `release` refuse. `release` also refuses on an async event of a
   queue pair or completion queue that NCCL does not acknowledge within
-  2 s (the provider cannot destroy the object before). A refusal at
+  2 s (the provider cannot destroy the object before). So does any verbs
+  object the library could not record for lack of memory (`not capturable:
+  shim_oom`; NCCL's call went through; a device context it could not
+  record still counts, so gpushare fences). A DEVX object made through
+  `dlsym` that could not be recorded refuses instead with `err busy (no
+  memory to record a DEVX object made through dlsym): GIN use cannot be
+  ruled out for the life of this process`. An async event whose record
+  cannot be stored uses one of 64 spare records, so NCCL still gets the
+  shadow object; past those it gets the real object, and the process is
+  marked. A refusal at
   `quiesce`, or at a `release` with no fence before it, lets NCCL's calls
   run again, and the workload runs on.
 - At queue creation, which fails the program at its start: a completion
@@ -665,26 +899,504 @@ rollback.
   an older driver, or more than one, GPU pods fall back to the cachedir
   (`agent.criuMinDriverMajor`,
   [CRIU-CAPTURE-FALLBACK.md](CRIU-CAPTURE-FALLBACK.md#28-gpu-drivers-criu-cannot-serve-on)).
-- Exported fds the app keeps: after `release`, every fd referring to memory
-  the process exported is pointed at `/dev/null` (numbers stay valid) so CRIU
-  can dump it. Fds received from another process and kept are not covered.
+- fd ownership (R1'). The shim acts only on fd numbers it owns. A
+  shim-owned fd is one the shim created and never handed to the app: its
+  sockets, pidfds and eventfds, and its own dups. One may live in the
+  app's table, and the shim may close it at any time: the control socket
+  (`listen_fd`), the lease pidfd polled with it, an accepted control
+  connection, a peer request socket, the IMEX OS event, NCCL's wake
+  eventfd (`libnvsnap_ibv`). An app-owned fd is one the app or its
+  libraries created or received. The shim never closes, `dup2`s over or
+  writes to an app-owned number, and keeps no copy of one whose identity
+  it must prove later; the one exception is `void`, with every app thread
+  proven frozen. libcuda and glibc follow the same rule for their own
+  long-lived fds. `tests/gpushare/host/test_import_keeper.py` (`appowned`)
+  hooks every close, `dup2`, `dup3`, `write`, `writev` and `sendmsg` the
+  shim makes in the app's table through an import, `release`, `quiesce`,
+  `resume`, `open`, a lease and a fork, and checks that each app fd is the
+  same file at the end. A fork child resets the shim's state as described
+  below. The shim releases a global fd (the control socket, lease pidfd
+  or IMEX OS event) through `shim_fd_close`. It swaps the variable to -1
+  before closing the number so a concurrent release cannot close a file
+  the app puts there. `test_import_keeper.py` exercises both races
+  (`leasefork`, `listenfork`) and checks for other direct calls to
+  `close`. Limits:
+  - An app that closes a number it does not own (a double close, or a
+    `close_range` without an `exec`) can take a shim-owned slot, and the
+    shim may then act on the app's file there: close it when a lease
+    ends, accept on it, write a wake into it, close it when a peer request
+    ends. Every library with long-lived fds has this exposure, libcuda
+    included. It is not guarded; the lease, listener, peer-socket and wake
+    cases in `test_import_keeper.py` and `test_ibv.py` record what happens
+    and assert nothing.
+  - Driver windows, where a number the driver needs is in the app's table
+    for one call, open to the same exposure: a POSIX-fd export sent to a
+    peer (`send_export`) and one received for an import (`fetch_import`,
+    `cuIpcOpenMemHandle`), each closed by the shim right after the driver
+    call; the dma-buf fd `libnvsnap_ibv` gets from CUDA to register GPU
+    memory again at restore (`ibv_reg_dmabuf_mr`); and the IMEX OS event,
+    held from the first cross-node import until `release` retires it
+    (closed then, or by the last call using it; no thread keeps a copy of
+    its number; see IMEX and fabric handles). A thread with a table of its
+    own (`unshare(CLONE_FILES)`) gets no event. Import and later uses
+    verify that the calling thread shares the control thread's table,
+    where `release` acts on the number. The leader can unshare too.
+    If `kcmp` is unavailable, the check compares the kernel ID of a
+    fresh eventfd in both tables while the descriptor is open. Without
+    either proof the shim leaves libcuda's original failure intact.
+    The channel libcuda subscribes is read from the calling thread's
+    table (`test_fault_sweep.py`).
+- Fork contract. These two rules replace the earlier per-case fork fixes
+  (F4, F5, G3, G5, and two from the 2026-12-13 review):
+  - The child forgets inherited fd numbers without closing them. The
+    parent can retire an IMEX event while an earlier child handler runs.
+    Both processes can then duplicate the same application open of the
+    device onto the event number. Even a `kcmp` match against the parent
+    cannot prove that the shim owns it. The listener, lease pidfd, IMEX
+    events and wake eventfd are close-on-exec. A long-lived child that
+    never calls `exec` can keep those resources open until it closes them
+    or exits.
+  - The child resets all shim state unconditionally: every lock and
+    condition variable, the keeper, the control socket and lease, the
+    gates, and the IMEX events. One atfork child handler, registered at
+    library load, does this. A child made without the handlers (`_Fork`)
+    is detected at its first shim lock, gate entry or event use (a `MADV_WIPEONFORK`
+    page; the pid where that is missing). Its first thread there does the
+    same reset while the other threads wait for it.
+  - The child forgets all parent CUDA and keeper tables by clearing their
+    addresses, counts and capacities. A parent growing a table can have
+    freed the old storage before publishing the new address. Walking it
+    in the child can crash even a process about to exec. The reset runs
+    once, including when an earlier child handler enters the shim.
+
+  A child that uses the parent's CUDA context is unsupported (by CUDA).
+  The shim guarantees only that a child never blocks on a lock the parent
+  held and never closes a file of its own. `libnvsnap_ibv`'s locks are
+  outside this (a follow-up). Tests (`test_import_keeper.py`):
+  `atforkorder`, `afoalias`, `afoopen`, `forkchild`, `forkgrow`, `forklock` (each lock,
+  fork and `_Fork`), `forkq`, `rawfork4`, `evfork`, `evcancel`.
+- Exported fds the app keeps: each export's fd is first handed to a keeper
+  thread (`nvsnap-gs-keep`) with its own fd table, which the app cannot close
+  or reuse. Nothing of the keeper's is ever in the app's fd table: its
+  first act is `close_range(0, ~0, CLOSE_RANGE_UNSHARE)` (or
+  `unshare(CLONE_FILES)` and closing every fd), then it opens a pidfd of
+  the process and a listening socket (abstract address, random name)
+  there. It takes its own copy of each fd with `pidfd_getfd` where that
+  works. Where it does not (a seccomp profile without `CAP_SYS_PTRACE`, as
+  containerd's and Docker's RuntimeDefault; a kernel before 5.6; or the
+  main thread has exited, since `pidfd_getfd` reads the leader's table),
+  the asking thread makes a socket inside the shim call, connects to the
+  keeper and sends the fd with `SCM_RIGHTS`; the keeper takes only a
+  connection from this process (`SO_PEERCRED`) carrying the request's
+  number, and the socket is closed right after the send, before the wait.
+  App threads ask it in memory (a mutex and condition variables). Each
+  request waits at most 2 s for the keeper's answer (the request queue's
+  lock included); an app thread waits without a limit for another app
+  thread's handoff (one at a time), and a first export also waits up to
+  2 s for the keeper to start. A drop given up before the keeper took it
+  is done by the keeper later. The number they hand over is one the shim has not returned to the app
+  yet (an export's fd inside `cuMemExportToShareableHandle`, a verbs file
+  inside `ibv_open_device`, or during `load` with the verbs gate closed).
+  The keeper checks its copy with `kcmp` against the asking thread's
+  table (not the leader's). A number the app has closed is nothing to keep
+  and leaves the keeper `up`. `libnvsnap_ibv` hands its files over only
+  with its object lock released (invariant 12), and a device opened and
+  closed in the same call (a restore that failed its GID check) is not
+  handed over at all. With the app frozen after `release`, `void` points every fd the
+  app kept that `kcmp(KCMP_FILE)` proves is the same open file as a keeper
+  reference at `/dev/null` (numbers stay valid), so CRIU can dump it; the
+  keeper then exits. `whose`, the exporter's own lookup and
+  `libnvsnap_ibv`'s RDMA files (`nvsnap_gpushare_rdma_fd`) are checked the
+  same way, and a `kcmp` error after it worked is a refusal
+  (`fd-identity-unproven`). Where `kcmp` is denied when the keeper starts
+  (a seccomp profile), the shim keeps its earlier behaviour: no fd is proven
+  the same (as when `kcmp` failed before), NCCL's RDMA files are told by
+  number, nothing is voided, and `void` says `fd-identity-unverified`. If `void` fails, the tool does not roll back (the
+  copies may be half voided) and reports a failed rollback. Before rollback,
+  the tool sends `void` even when `release` failed partway. Once a rank
+  has dropped an import, multicast object or saved allocation, its exports
+  are voided together as after a successful release. Otherwise a copy can
+  pin the memory that `load` needs to re-create a dropped allocation on a
+  full GPU. Allocations still mapped keep their backing. If a rank cannot
+  be frozen, rollback can proceed only if it has nothing to void.
+  The tool refuses to checkpoint a process that still has a
+  keeper thread. Quiesced, before the memory guard, the vote and any
+  `release`, the tool sends each pid an unfrozen `void 0`, which changes
+  nothing with no release pending. Any answer but `ok not released` means
+  the copies cannot be made safe: the tool refuses (a library that answers
+  "unknown command": `refused: ... does not know "void"`) and resumes the
+  workload, so the capture fails and falls back. An import whose exporter
+  is not found when it is made keeps no fd in the app's table: the keeper
+  takes the app's fd during the import call into its own table (kind `u`,
+  with the same handoffs as an export), never as a copy in the app's table
+  (R1'). At `quiesce` the lookup
+  (`whose`) runs in a detached thread the keeper starts, which shares the
+  keeper's table, with a copy the keeper makes there; its sockets and
+  `/proc` reads are numbers there too, and it writes no log (fd 2 there is
+  not the app's stderr). It is waited for 2 min at most; `quiesce` and
+  `void` wait for it as for a sender (below), then answer busy. Releasing the import drops the
+  keeper's reference. If the keeper is broken, `quiesce` refuses before
+  checking individual imports. A failed handoff leaves a live import
+  with no known exporter marked as `unkept` (below). If neither check
+  refused it and the keeper has no copy to query, `quiesce` reports
+  `err import of handle ... has no known exporter (the keeper
+  holds no copy of its fd to ask with)`. `kcmp` being denied changes
+  none of this, and the app's fd count is the same with or without it. Accepted limits, all needing an app
+  thread that closes a number it does not own (R1' above): between the number's
+  creation in the shim and the keeper's copy, such a thread could close it
+  and put its own file there. The keeper then copies that file, and `kcmp`
+  compares it with itself: it is kept as the export's, undetected (`kcmp`
+  catches only a replacement between the copy and the check). Where
+  `pidfd_getfd` is missing or denied (RuntimeDefault), a short-lived,
+  detached sender thread with an fd table of its own, a copy of the app's
+  in which nothing is closed (`close_range(CLOSE_RANGE_UNSHARE)` over a
+  range above every number, else `unshare(CLONE_FILES)`, the calls the
+  keeper needs too), makes a socket there and sends the fd to the keeper's
+  listening socket: no socket of the handoff is ever in the app's table.
+  Its asker waits at most 2 s for the send (nothing before it blocks), then
+  for the keeper's answer; the sender then closes its copy of the table
+  with no lock held and no one waiting, as closing a copy of a file can
+  block in its flush (FUSE, NFS). Its request is on the heap, never on the
+  asker's stack. No app thread is cancelled inside either library: every
+  entry point an app thread reaches them through (the hooked driver calls,
+  the exported ones, the verbs calls, `nvsnap_gpushare_rdma_fd`) starts
+  with `NOCANCEL` (`nocancel.h`), which disables cancellation for the call
+  and restores the caller's state on return; a cancel requested meanwhile
+  acts at the caller's next cancellation point. Cancelled inside, a thread
+  would leave a lock held, a gate entered or a record half made, and every
+  later call would wait for good. `ibv_get_async_event` stays cancellable
+  in its wait, as the real call is in its read: it holds nothing there.
+  `dlsym` cannot start with `NOCANCEL` (its last lookup must be a tail
+  call, which the cleanup on return would prevent): it takes no lock
+  itself, and the lookups it wraps are in `dlsym_cu` and `dlsym_nccl`,
+  which start with it. `tests/gpushare/host/test_nocancel.py` checks from
+  the source, every file the libraries include from their directory, that
+  every entry point (every exported definition, also one the library
+  calls itself, every function whose address is taken) that can lock,
+  wait or sleep has `NOCANCEL` as its first statement; the exceptions are
+  listed there with their reason. Each
+  socket handoff has its own generation (64 bits, never reused), sent with
+  its file; the keeper takes only the one its asker waits for, and closes
+  and counts a sender's that came too late for its asker (refused). A
+  handoff that fails marks only the export, import or verbs file it was
+  for as unkept, and the keeper stays `up`: while 4 senders are still
+  closing (it is refused at once instead of waited for), no memory or
+  thread for a sender, a sender that did not answer within 2 s, or a
+  sender whose socket or send fails in its copy of the app's table
+  (`EMFILE` for the sender's descriptor limit, `ENFILE` for the system-wide
+  open-file limit or `ENOMEM` for insufficient memory).
+  While that object lives, `quiesce` and the `void 0` probe refuse,
+  naming it (`err unkept export (id N): its fd's handoff to the keeper
+  failed (...)`, `err unkept import of handle N: ...`, `err unkept verbs
+  file N: ...`); once the app releases it (an export's allocation or its
+  id is gone, an import is done with, NCCL closes the device), the
+  refusal goes with it (`test_import_keeper.py`: `fulltable` and `burst`,
+  with `pidfd_getfd` denied). Only a failure of the keeper itself (its
+  thread, its table, its listening socket, an answer it did not give) is
+  `broken`. A sender that cannot close its copy keeps its count (its
+  copies may still be open, in a table a checkpoint would miss) and makes
+  the whole process uncapturable: `quiesce` and `void` answer `err keeper
+  handoff refused (...)` from then on, and the process restarts (its pod
+  is replaced) to be capturable again. While any sender is still closing,
+  its table holds copies of the app's files (exports included) that a
+  checkpoint would miss. `quiesce` and `void` wait up to 2 s for it
+  (closing a copy of a 20000-fd table took at most 40 ms in
+  `test_import_keeper.py`, `qbusy`; a flush that blocks, on FUSE or NFS,
+  can take longer). After that they answer `err busy (keeper: ...)`, the
+  form the tool retries until its deadline: after `quiesce` as after any
+  busy quiesce, and after the `void 0` probe the same way. An import
+  waits in the memory gate, as an export does (the driver's import and
+  its record both), so no import is hidden from `release` and no sender
+  starts after `quiesce`: none is left for the tool's freeze to stop, and
+  the armed `void` never waits on one (`test_import_keeper.py`: `armvoid`,
+  `postqimp`). A verbs file NCCL opens after `quiesce` (no
+  device was open then, so no fence held the open) cannot wait there: its
+  caller is inside the verbs gate, which `quiesce` waits for after the
+  memory gate. When it would need a sender, it is not handed over: it is
+  unkept (`opened after "quiesce" closed the gates`), `release` and every
+  later `quiesce` refuse while it lives, and the armed `void` has no sender
+  to wait on (`postqrdma`, `armvoid ... rdma`). During rollback, the
+  tool sends `void TID rollback` because even a rank whose release failed
+  can have frozen app threads holding locks. An unarmed rank answers
+  `ok not released` without waiting for those locks. An armed rank still
+  checks the keeper and all threads before voiding. A fork child
+  inherits none of this: it has none of the parent's references. Until a sender has closed
+  its copy, a file the app closed meanwhile stays open there (a pipe's
+  reader sees no end of file until then). The keeper checks each queued connection's peer (`SO_PEERCRED`)
+  before it reads it, closes other processes' connections unread, and
+  takes every queued connection, waiting on none; a backlog full of other
+  processes' connections is cleared and the send tried once more. A thread's close sweep
+  (closing every number) between the export and `pidfd_getfd` loses that
+  export (nothing to keep: the copy the app then has is not voided).
+- The keeper's state, logged at each change: `none` (none yet, or `void`
+  dropped it), `up` or `broken`. Any failure to start it (no thread, no
+  `close_range` or `unshare`, neither `pidfd_getfd` nor a socket, or not up
+  within 2 s) is `broken`: no reference is kept in the app's table instead
+  (a dup there proves nothing: the app can close and reuse its number). A
+  keeper that started late finds its start given up and exits. `broken`
+  also: the keeper could not take a reference it was handed (its own
+  failure, not a sender's: see above) or failed a drop, or did not answer
+  within 2 s (a reference it takes after its asker gave up is dropped), its thread id has another start time, or it does not answer a ping
+  within 500 ms. `quiesce`, the `void 0` probe and `void` check the keeper
+  first and refuse while it is `broken` (`err keeper broken ...`), so
+  nothing is released and the capture falls back; it stays `broken` until
+  the process restarts (a fork child starts at `none`).
+- The library's own threads are told by thread id, never by name (an app
+  thread may carry the same name). `tids` lists them as
+  `role:tid:start time`: the control thread, the keeper and a running
+  sync. The tool's freeze leaves only those running, at the start time
+  named, and the shim's frozen check skips only those. A thread whose
+  state cannot be read is unproven (`state ?`) and `void` refuses; only
+  ENOENT or ESRCH mean that it exited. A `resume` of SIGSTOPped pids
+  cannot ask `tids` before it lets them run, so it checks each thread it
+  left running for its name against `tids` once the control thread
+  answers, and fails, leaving them stopped, on a mismatch.
 - IMEX and fabric handles. Fabric handles need the process's driver clients
   subscribed to an IMEX channel; a driver restore drops the subscription and
   libcuda does not renew it, so fabric create, import and multicast fail with
   `NOT_PERMITTED`. The shim watches libcuda's ioctls and subscribes each root
   client the restore creates (`NV0000_CTRL_CMD_CLIENT_SUBSCRIBE_TO_IMEX_CHANNEL`),
-  and again at `load`. Because the restore also closes the OS-event device
-  file libcuda waits on for cross-node imports, the shim registers its own and
-  has libcuda wait on it (`poll`/`ppoll` on fd -1), closing it at `release`.
+  on the fd of the call that creates it. `load` marks every known root
+  client due, and the shim subscribes each again on the fd of libcuda's next
+  call that names it (inside that call); it keeps only the client handles,
+  never an fd number libcuda may since have closed and the app reused.
+  Because the restore also closes the OS-event device file libcuda waits on
+  for cross-node imports, the shim registers its own and has libcuda wait on
+  it (`poll`/`ppoll`/`ioctl` on fd -1), closing it at `release`. A thread
+  keeps only a reference to its event (slot and generation), resolved to
+  the fd for each call with a use counted. Every exit from the call ends
+  the use, cancellation included (the fork contract above). `release`
+  never waits for a use and never refuses for one: a thread frozen or
+  blocked in a poll on its event can hold one for as long as it waits.
+  `release` also needs no new fd. The wake eventfd it uses is made with
+  the first event, already readable. A full fd table cannot leave a
+  device file in place. While holding a use itself, `release` does three
+  things in this order:
+  1. It marks the event retired.
+  2. If another use holds the event, it puts the wake eventfd at the
+     event's number (`dup3` over a number the shim owns).
+  3. It ends its own use.
+
+  The last use closes the number. So no number is closed while a use
+  holds it, none is reused under one, and every call that can see the
+  eventfd already sees the event as stale. Such a call answers as
+  libcuda's own call on fd -1 would: `poll`/`ppoll` wait out the rest of
+  the timeout and return 0 (forever with no timeout; -1 `EINTR` on a
+  signal), and an `ioctl` returns -1 `EBADF`. A failed `dup3` fails the
+  `release` and the tool rolls back. For example, the application can
+  lower its soft file limit below the number a waiter is using. The slot
+  stays stale. If the waiter is still using it at the next release, the
+  shim retries the replacement. The last user closes the number before
+  the slot becomes available again. The tool sends `release` before it freezes the app's
+  threads (`nvsnap-gpu-suspend`: release, lock, the memory guard, then the
+  freeze). A libcuda thread can therefore be inside the kernel's poll on
+  the device file at `release`. `dup3` replaces the number, not the file
+  that poll waits on, so that thread keeps waiting until one of these:
+  - its timeout: 0;
+  - a real event on that file: the event is discarded as stale and the
+    rest of the timeout is waited on fd -1 (follow-up G6, unverified);
+  - a signal: -1 `EINTR`;
+  - the tool's freeze: `PTRACE_INTERRUPT` ends the kernel's wait and its
+    reference to the device file before the dump. At the thaw the call
+    restarts, reads the number again, finds the wake readable, and
+    answers as on fd -1 (0 after the rest of its timeout).
+
+  `test_import_keeper.py` covers this: `evreuse`, `evheld`, `evfreeze`
+  (freeze before `release`), `evrelfreeze` (`release` before the freeze,
+  and with no freeze), `evwindow` (a poll paused in the retire window),
+  `evstress` (1000 retire rounds against libcuda-like threads),
+  `evfull` (the full table), `evcycles`, `evcancel`, `imexresub`, and a
+  source check that no fd number is kept outside its owning slot.
   Memory shared as fabric handles is copied into a new allocation at `load`
   before it is exported again. Fabric-capable memory still cannot be exported
   as a POSIX fd after a restore, and with an IMEX channel NCCL, PyTorch and
-  FlashInfer create such memory even on one node. So by default the shim
-  hides fabric support (`CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED`
-  reads 0; fabric `cuMemCreate` and `cuMulticastCreate` fail with
-  `NOT_PERMITTED`), and those libraries fall back to POSIX fds.
-  `NVSNAP_GPUSHARE_FABRIC=1` keeps fabric support, which multi-node NVLink
-  needs; fabric-shared memory is then re-imported as fabric handles.
+  FlashInfer create such memory even on one node.
+  The shim never hides fabric support: the workload reads
+  `CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED` as the driver reports it,
+  and its fabric `cuMemCreate` and `cuMulticastCreate` reach the driver.
+  (Until 2026-12 the shim hid it unless `NVSNAP_GPUSHARE_FABRIC=1`; TensorRT-LLM
+  then failed its MNNVL handle export with `NOT_PERMITTED` and took a fallback
+  that crashed in warmup, so hiding changed what the workload did.)
+  One pod's fabric use takes the path every pod takes: `load` subscribes
+  again, copies memory shared as fabric handles into a new allocation and
+  exports it again, and peers on the node re-import it (as a fabric handle,
+  else an fd). Memory imported from another node needs the fabric path,
+  `NVSNAP_GPUSHARE_FABRIC=1` (set by the webhook, see "Workloads that span
+  nodes"), whose session exchanges every node's new handles. Off that path,
+  `quiesce` refuses a fabric import whose exporter is not on this node
+  (`err fabric handle import of handle N has no exporter on this node ...`;
+  not `busy`, so the tool does not retry it), and the process runs on
+  untouched (`fabric_path` in `gpushare.c`). On either path, `quiesce` also
+  checks each fabric export by the path that handles it, and refuses it
+  only when that path would fail (`shared_refusal` in `gpushare.c`):
+  - an export `release` saves (and `load` re-creates, `xdrop_load_all`)
+    refuses when the GPU the device memory is on has no access to its
+    mapping: `release` copies it in that GPU's context, and access from
+    another GPU alone does not count (`err fabric handle export of
+    allocation 0x... (id N) cannot be saved at release: its GPU 0 has no
+    access to it`; `owner_access`);
+  - an export `release` leaves to the checkpoint, which `load` copies into
+    a new allocation, refuses when `load` cannot: mapped at two addresses,
+    or host memory no GPU maps (`err fabric handle export of allocation
+    0x... (id N) cannot be exported again at load: mapped at 2
+    addresses`; `replace_check`). An export's id names the allocation mapped at an address
+  and is never moved to another address or allocation (`shared_refusal` in
+  `gpushare.c`): an exported mapping the app unmaps while it still holds
+  the allocation is never exported again. The driver's checkpoint keeps
+  the held memory, so `quiesce` refuses only when that matters: when a
+  process on this node that resolved the id still maps it (asked `maps`,
+  as below: `err shared allocation (id N) was unmapped while still
+  referenced and pid P still maps it`), or when a fabric handle of it
+  exists, whose importers on other nodes cannot be asked (`err shared
+  allocation (id N) was unmapped while still referenced: a fabric handle
+  of it may be mapped on another node`). With no importer, or every one
+  answering `no`, `quiesce` passes. The workload of a refused one runs on
+  untouched (cold start). The id retires when the app releases that
+  allocation (`xreg_dead`), unless the app may hold a retain of it (`struct
+  rtn`: open, or a release that could not be paired). Such an id retires
+  only when the app's own `cuMemCreate` (`w_mem_create`) hands out that
+  handle value again. A handle `load` creates clears only the retain
+  record (`rtn_new`), not the id: after `load` the id can still refuse
+  `quiesce` (cold start). Each `quiesce`
+  also refuses a shared mapping whose allocation the driver does not
+  report at its address, and an allocation the app retained with
+  `cuMemRetainAllocationHandle` and has not released (`struct rtn`; a
+  retain and its paired release cancel, and liveness always comes from
+  the driver, never from a shim count). A handle retained at an import's
+  mapping keeps that import in use even after the app unmaps it and has
+  released its own handle (`imp_live`): `remap` would move the import,
+  not the retained handle, so it refuses too. An import the app released,
+  that is mapped nowhere and whose handle no retain may hold, is done: it
+  forgets its handle value (`imps_forget`, at every unmap, release and new
+  handle), so a value the driver hands out again never brings it back.
+  Every handle the driver hands out (an import, at `remap` too, or a
+  create) starts with no retain record (`rtn_new`). An import of this process's own
+  export that was freed or unmapped refuses (`err import of handle N:
+  this process's export (id N) was freed or unmapped`), and an import of
+  a peer's export asks that peer (`live <id>` on its control socket);
+  any reply but `ok` refuses, as `busy` if the peer is busy. `release`
+  repeats the local checks (`shared_refusal`: the shim's records and each
+  import's own state) before it changes anything, since the app may
+  import after `quiesce` (`cuMemImportFromShareableHandle` does not wait
+  in the memory gate; a map, unmap, allocation or free does); it does not ask peers `live` again (ranks
+  release in parallel, and importers of each other would wait on each
+  other). A peer can still free its last reference to an export after
+  this process's `quiesce`: this import then keeps that memory alive, and
+  the exporter has nothing to save for it. So the exporter remembers each
+  process on this node that resolved one of its ids (`whose`,
+  `whosefab`, `export`, `live`), at most 4096 of them. A full table first
+  drops the records of processes that are gone or exited (never by start
+  time: before `load`, a restored, live importer's start time differs
+  too). If it is still full, or out of memory, its records are folded
+  into one per process. That process may map any of its ids. Once one
+  of this process's ids dies or changes after the fold (or one of its
+  records was of such an id), `quiesce` asks it `ids <pid>` (the ids of
+  this process it still maps) and records those again, with the start
+  time of the process that answered, read then (unknown if unreadable;
+  never the folded one), to be asked as below; a folded process none of whose ids died or changed is not
+  asked, as a record of a live id is not. A folded process is cleared
+  unasked as a record is: gone, exited, or its pid another process's now
+  (start time known and different; a `load` after a restore, when this
+  process's own start time changed or cannot be read, makes every
+  recorded start time unknown, folded ones too; an in-place rollback
+  keeps them). Nothing is dropped
+  and no refusal is latched: a long-lived importer that opens and closes
+  many exports is asked once. A process that does not answer, or answers
+  anything but `ids` and ids, refuses as `busy`, and so does a quiesce
+  whose asks take more than 60 s together. One that maps more ids than
+  the table holds (4096, `err many`), or that folds again as its ids are
+  recorded, refuses (cold start). A record that cannot be kept even
+  folded (out of memory) makes every later `quiesce` refuse; nothing
+  aborts.
+  Its own frees after its `quiesce`
+  (`cuMemFree`, as `cuMemUnmap`) wait in the memory gate until the gates
+  open again. Once such an id dies, the exporter's own
+  `quiesce` asks each of those processes `maps <pid> <id>`. Processes
+  quiesce one at a time, so one that quiesced earlier answers at once. A
+  `yes` refuses (`err export id N was freed by this process while pid P
+  still maps it`), before any rank releases, and the rollback leaves this
+  import as it was. Any other answer but `no` refuses as `busy`. A `no`
+  clears the record, and so does a process that is gone, exited but not
+  yet reaped (a zombie maps nothing), or whose pid now names another
+  process (its start time in `/proc/<pid>/stat` differs from the one
+  recorded). A restore changes every start time, so a `load` after one
+  (this process's own start time changed, or cannot be read) makes every
+  recorded one unknown: asked, never cleared unasked. A `quiesce` before
+  that `load` (this process's start time differs from the one it
+  recorded, or either cannot be read) refuses. Each `load` reads this
+  process's start time again, so one unread at start-up is recorded by
+  the next `load` that can read it. A record never takes
+  another known start time: one id resolved by two processes at one pid
+  is two records. A record with an unknown start time whose pid passes
+  to a process without a control socket keeps `quiesce` busy until that
+  process exits: safe by design (asked, never cleared unasked). An in-place
+  rollback's `load` keeps them. Looking an import's exporter up works the same way in
+  reverse: a process on this node that answers `whose` or `whosefab` with
+  `err busy`, or that is alive (not gone, not a zombie) and gives no
+  reply, may be the exporter, so the import is not taken for another
+  node's memory; `quiesce` refuses it as `busy` (`err busy (a process on
+  this node did not say whether it exported import of handle N)`).
+  - Known limit: an importer on another node never contacts the exporter,
+    so a late free under a cross-node import cannot be seen at `quiesce`.
+    The backstop is `remap`, which refuses: such an import has no exporter
+    on this node, and the other nodes' fabric map has no new handle for a
+    freed export (`err export of id N from pid 0: err not in the fabric
+    map of the other nodes`). An import from a process on this node whose
+    exporter answers `err gone` refuses as `err import of id N from pid P:
+    its exporter freed its last reference while this process still held
+    or mapped it`. Either way the restore fails and ends in a cold start; it never
+    answers `ok` with the mapping left empty or wrong. Refusing every
+    freed fabric export instead would break NCCL's IMEX probe (it exports
+    a fabric handle, then frees it) on every multi-node job. A CUDA IPC
+  open (`cuIpcOpenMemHandle`) is an import too: its exporter's late free
+  refuses at `quiesce` as above, and `remap` refuses it with the same
+  error rather than leave it reserved and unmapped.
+  - Stale CUDA IPC mapping: UCX's `cuda_ipc` cache keeps a CUDA IPC
+    mapping after the exporter frees the memory, and never touches it
+    again; CUDA leaves such a range undefined. It does not refuse when
+    both are proven: the exporter freed the allocation through
+    `cuMemFree` (it records the id, `ipc_freed`, only once the driver
+    unmapped and released the allocation; then it answers `live` with
+    `err freed ipc`, and asks `maps <pid> <id> ipc`), and every mapping
+    of the import is a CUDA IPC open (the importer answers `ipc`, not
+    `yes`). Anything else refuses as above: a cuMem mapping of the
+    import, or memory unmapped and released rather than freed, or an id
+    the bounded record (4096) could not keep. At `remap` the importer maps
+    the dead allocation there instead: one granule per device, created at
+    the device's minimum granularity, mapped over each granule of the
+    range with the range's access. A range that is not whole granules
+    refuses, and so does a failure to create or map it (out of memory):
+    `remap` fails, nothing of it stays mapped there, and the restore
+    ends in a cold start. The app's later `cuIpcCloseMemHandle` unmaps
+    only that range; the dead allocation stays for other ranges until
+    `release` (which unmaps and releases it, so no checkpoint holds it)
+    or exit. Both unmap a range granule by granule, all or nothing: a
+    granule that will not unmap maps back those already unmapped, and the
+    `release` (or close) fails with the range whole; one that cannot be
+    mapped back leaves the range broken: it records which granules are
+    gone, its `remap` refuses it (cold start), and the app's close
+    unmaps only the granules left. Map-back uses the dead allocation of
+    the device the range was mapped from, whatever access the app
+    changed since. A `cuMemFree` whose unmap or release fails returns
+    that error. Known limit: an importer believes a `maps <pid> <id> ipc`
+    request from any process its control socket accepts (root or the
+    same uid), as it believes every other control request; such a
+    process could name another pid and make it map the dead allocation
+    over memory that is still live. (`err freed ipc` is a reply, read
+    only from the socket owned by the exporter's pid.) `load` replaces only memory that a
+  completed `release` left to the checkpoint (`ckpt` in `struct lmap`).
+  After a `release` that refused or failed, the tool's rollback `load`
+  re-creates only what that `release` saved and freed. When exporting
+  again succeeds, it exports every other allocation as it is and
+  allocates nothing for it, so a GPU with no free memory rolls back.
+  Each `release` starts a fresh fabric handle list, even if it drops
+  nothing. Another rank may have released its import and need the current
+  handle as the lookup key. Retrying `load` in the same attempt preserves
+  that key. The workload then runs on (after an NCCL verbs
+  fence, the rank cannot run again, as for any refused `release`). The
+  annotation
+  `nvsnap.io/gpushare-fabric: "true"` is never needed to keep a workload
+  healthy.
 - Multi-node NVLink: fabric handles change across a restore, and a node must
   not release memory while another node's kernels read it. So
   `nvsnap-gpu-suspend --fabric-map DIR` (on `suspend` and `resume`, on every
@@ -800,7 +1512,7 @@ rollback.
   `release` leaves them held), synchronous `cuMemAlloc` and
   `cuMemCreate`, and `cuMemMap`, `cuMemUnmap`,
   `cuMemRetainAllocationHandle`, `cuMemRelease` and
-  `cuMemExportToShareableHandle` (each
+  `cuMemExportToShareableHandle`, and multicast joins, binds and unbinds (each
   can change which allocations `release` may drop) are held too, so the
   memory plan stays true while the nodes vote. The shim's control thread
   is never held. Not held: copies to or from CUDA arrays, `cuMemPrefetchBatchAsync`,
@@ -809,6 +1521,9 @@ rollback.
   the preload (a `dlopen` of `libcuda` with `RTLD_DEEPBIND`, or a driver
   entry point the shim does not export). A program linked directly against
   `libcuda` is held: the preload's exports come first.
+  `cuMemMap` and multicast joins, binds and unbinds run without the shim's
+  state lock, which a multicast map would otherwise hold while it waits
+  for peers that need it (see "Locking" in `gpushare.c`).
 - State files: the tool keeps state in `/tmp/nvsnap-gpu-suspend` and refuses
   to run if it exists and is not owned by its user with mode 0700.
 - Host memory: without `--store`, saved GPU memory is kept in host RAM; size
@@ -976,7 +1691,8 @@ output before the checkpoint byte for byte.
 In-place suspend and resume, Qwen2.5-7B-Instruct, TP=4: 3 of 3 cycles passed,
 each suspend about 6.5 s and each resume about 5.9 s. The same passed in a pod
 with an IMEX channel (a ComputeDomain), with NCCL NVLS and FlashInfer's
-all-reduce fusion active, both by default and with `NVSNAP_GPUSHARE_FABRIC=1
+all-reduce fusion active, both by default (fabric support was then hidden)
+and with `NVSNAP_GPUSHARE_FABRIC=1
 NCCL_MNNVL_ENABLE=1` (memory and multicast shared as fabric handles, as across
 nodes).
 

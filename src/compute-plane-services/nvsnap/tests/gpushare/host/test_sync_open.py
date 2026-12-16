@@ -97,6 +97,13 @@ open_busy = len(sys.argv) > 2 and sys.argv[2] == "openbusy"
 doomed = len(sys.argv) > 2 and sys.argv[2] == "doomed"
 # A library whose "release" fails before the fence: it runs on as before.
 release_fails = len(sys.argv) > 2 and sys.argv[2] == "releasefails"
+# A library whose NCCL opened its first verbs device after the quiesce
+# vote, with pidfd_getfd denied: the file is unkept (its handoff is not
+# started with the gates closed), so "release" refuses it and so do
+# "void", "quiesce" and "release" from then on (gpushare.c, KU_GATED).
+late_verbs = len(sys.argv) > 2 and sys.argv[2] == "lateverbs"
+UNKEPT = ("err unkept verbs file 7: its handoff to the keeper failed (opened after \"quiesce\" closed the gates, "
+          "when a sender could be stopped by the freeze), so it cannot be told from another file at that number")
 DOOMED = "err this process refused its RDMA release after its peers were fenced; it cannot run again (replace it)"
 # A library with "plan": "release" would save this many MiB (plan=N); without it, "plan" is unknown.
 # plan=N,M,...: the first "plan" answers N, the next M, and so on (the last
@@ -104,22 +111,34 @@ DOOMED = "err this process refused its RDMA release after its peers were fenced;
 # answers "err busy (state lock)". N:H: also H MiB of host allocations
 # release saves (plan's second number).
 plans = sys.argv[2][5:].split(",") if len(sys.argv) > 2 and sys.argv[2].startswith("plan=") else None
+# argv[3] "resumefails": every resume fails (the rank stays held).
+resume_fails = len(sys.argv) > 3 and sys.argv[3] == "resumefails"
 plan = plans[0] if plans else None
 libc = ctypes.CDLL(None, use_errno=True)
 libc.prctl(0x59616d61, ctypes.c_ulong(-1 & 0xffffffffffffffff), 0, 0, 0)  # PR_SET_PTRACER, any
+def tids_reply(*roles):  # the shim's "tids": role:tid:start time of the threads it keeps running
+    out = []
+    for r, t in roles:
+        with open("/proc/self/task/%d/stat" % t) as f:
+            out.append("%s:%d:%s" % (r, t, f.read().rsplit(")", 1)[1].split()[19]))
+    return "ok tids " + " ".join(out)
 s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
 s.bind("\0nvsnap-gpushare.%d" % os.getpid())
 s.listen(16)
 def serve():
     global plan
     libc.prctl(15, b"nvsnap-gpushare", 0, 0, 0)  # PR_SET_NAME: the library's control thread
-    held = refused = False
+    held = refused = late = False
     while True:
         c, _ = s.accept()
         cmd = c.recv(4096).rstrip(b"\0").decode()
         log.write("%.6f %s\n" % (time.monotonic(), cmd)); log.flush()
         verb = cmd.split(" ")[0]
-        if doomed and verb == "release":
+        if late_verbs and late and verb == "void":
+            rep = "ok not released" if cmd.endswith(" rollback") else "err busy (state lock)"
+        elif late_verbs and (late or verb == "release") and verb in ("void", "quiesce", "release"):
+            late, rep = True, UNKEPT
+        elif doomed and verb == "release":
             refused = True
             rep = "err NCCL has not acknowledged 1 async event(s) of a queue pair or completion queue"
         elif release_fails and verb == "release":
@@ -128,6 +147,10 @@ def serve():
             rep = DOOMED
         elif cmd == "hold":
             rep = "ok held"
+        elif resume_fails and verb == "resume":
+            rep = "err state lock held"
+        elif cmd == "tids":
+            rep = tids_reply(("c", threading.get_native_id()))
         elif cmd == "plan" and plan is not None:
             plan = plans.pop(0) if len(plans) > 1 else plans[0]
             dev, _, hst = plan.partition(":")
@@ -153,7 +176,9 @@ def serve():
         elif cmd == "open":
             rep = "ok opened" if held else "ok not held"
             held = False
-        elif verb in ("release", "load", "fabmap", "remap"):
+        elif cmd == "void 0":
+            rep = "ok not released"  # the shim's probe answer: unarmed, keeper fit
+        elif verb in ("release", "load", "fabmap", "remap", "void"):
             if plan is not None and verb in ("release", "load"):  # what a GPU stub reports now (test_memory_guard)
                 with open(sys.argv[1] + ".freed", "w") as f:
                     f.write(plan if verb == "release" else "0")
@@ -468,8 +493,13 @@ class SyncOpen(unittest.TestCase):
                            (["--fabric-map", self.fabric, "--sync-open", "0", "resume"],
                             "--sync-open needs a number of milliseconds above 0")):
             r = self.tool_run(*args, str(self.pid))
-            self.assertEqual(r.returncode, 1, "%s: %s" % (args, r.stdout + r.stderr))
+            # Refused (exit 10), with the source where the verb leaves the
+            # workload, not "resumed" (test_result_line): a resume's pid is
+            # suspended, a suspend's is not known.
+            self.assertEqual(r.returncode, 10, "%s: %s" % (args, r.stdout + r.stderr))
             self.assertIn(want, r.stderr, args)
+            src = "suspended" if args[-1] == "resume" else "unknown"
+            self.assertIn('"outcome":"refused","source":"%s","class":"usage"}' % src, r.stderr.splitlines()[-1], args)
 
 
 if __name__ == "__main__":

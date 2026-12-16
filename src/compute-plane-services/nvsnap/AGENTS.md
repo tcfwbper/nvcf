@@ -165,6 +165,11 @@ Every shim change keeps these, as well as 1–7 above. Cite them by number.
   have closed at any time since the shim took it, for example a copy
   held outside the application's fd table. If the only reference is in
   the shared table, identity is not proven: treat the fd as not ours.
+  One exception, in `docs/design/GPUSHARE.md` ("Exported fds the app
+  keeps"): where `kcmp` is denied when the keeper thread starts (a
+  seccomp profile), NCCL's RDMA files are still told by number, as
+  before the keeper; the shim logs `fd-identity-unverified`, and
+  `void` says it in its reply.
   Any fd action with an effect that cannot be taken back
   (a write, close, `dup2`/`dup3` over a number, `mmap`, an ioctl that
   changes state) runs only while no application thread can run. A check

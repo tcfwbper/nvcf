@@ -417,6 +417,17 @@ WORK = r"""
 #include <sys/syscall.h>
 #include <unistd.h>
 
+/* "nomem": the next realloc of the shim's DEVX table from nothing (64
+ * entries of 24 bytes) fails, as with no memory left. Only that size:
+ * every other allocation goes on. */
+extern void *__libc_realloc(void *, size_t);
+static int fail_devx_table;
+void *realloc(void *p, size_t n)
+{
+    if (!p && n == 64 * 24 && __atomic_exchange_n(&fail_devx_table, 0, __ATOMIC_SEQ_CST)) return NULL;
+    return __libc_realloc(p, n);
+}
+
 static long ticks;
 static void *nccl;
 static char *tmp;
@@ -538,6 +549,9 @@ static void act(const char *a)
         printf("cycled=%d\n", r);
     } else if (sscanf(a, "gdaki:%d", &x) == 1) {
         printf("gdaki=%d\n", ((int (*)(int))sym("nccl_gdaki"))(x));
+    } else if (!strcmp(a, "nomem")) {
+        __atomic_store_n(&fail_devx_table, 1, __ATOMIC_SEQ_CST);
+        printf("nomem=1\n");
     } else if (!strcmp(a, "gdakifree")) {
         printf("gdakifree=%d\n", ((int (*)(void))sym("nccl_gdaki_free"))());
     } else if (sscanf(a, "uct:%d", &x) == 1) {
@@ -920,6 +934,20 @@ class Phase0(unittest.TestCase):
         self.send("do mlx5fail:0")
         self.assertEqual(self.send("do gdakifree")["gdakifree"], "0")
         self.assertEqual(self.quiesce(), "ok quiesced")
+
+    def test_devx_object_not_recorded_for_lack_of_memory_refuses_for_good(self):
+        # A DEVX object made while the library had no memory to record it
+        # cannot be ruled out: refused, as "busy" with its own wording (not
+        # the structural one for too many libmlx5 copies), and still after
+        # the object is destroyed (its destroy cannot be told from that of
+        # an object the library never saw).
+        out = self.start("nomem", "gdaki:1")
+        self.assertEqual((out["nomem"], out["gdaki"]), ("1", "0"), out)
+        text = ("err busy (no memory to record a DEVX object made through dlsym): GIN use cannot be ruled out for the "
+                "life of this process")
+        self.assertEqual(self.quiesce(), text)
+        self.assertEqual(self.send("do gdakifree")["gdakifree"], "0")
+        self.assertEqual(self.quiesce(), text)
 
     def test_gpu_mapped_doorbell_is_refused(self):
         out = self.start("doorbell")

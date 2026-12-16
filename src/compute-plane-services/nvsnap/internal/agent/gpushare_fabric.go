@@ -66,8 +66,10 @@ const (
 	// The dot keeps it apart from the tool's own chunk lists.
 	fabricDirPrefix = ".fabric-"
 
-	// fabricEnv switches libnvsnap_gpushare to fabric handles for memory
-	// shared across nodes; the webhook sets it on pods annotated
+	// fabricEnv puts libnvsnap_gpushare on its fabric path: fabric memory
+	// imported from another node is checkpointed, where otherwise its
+	// capture is refused. It never changes what the workload sees. The
+	// webhook sets it for an engine that spans pods and on pods annotated
 	// GPUShareFabricAnnotation.
 	fabricEnv = "NVSNAP_GPUSHARE_FABRIC"
 

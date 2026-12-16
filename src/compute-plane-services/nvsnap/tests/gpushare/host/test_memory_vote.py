@@ -240,6 +240,14 @@ class MemoryVote(unittest.TestCase):
         """The node's NVML_STUB_GROWN file (see Driver's grow)."""
         return os.path.join(os.path.dirname(node[2]), "grown")
 
+    def assert_result(self, r, err, outcome, source, cls):
+        """The tool's result line (the last line of stderr) and exit status."""
+        lines = [l for l in err.splitlines() if l]
+        self.assertTrue(lines, err)
+        self.assertEqual(lines[-1], 'nvsnap-result v1 {"verb":"suspend","outcome":"%s","source":"%s","class":"%s"}'
+                         % (outcome, source, cls), err)
+        self.assertEqual(r, {"ok": 0, "refused": 10}.get(outcome, 20 if source == "resumed" else 30), err)
+
     def finish(self, procs, timeout=90):
         outs = []
         for p in procs:
@@ -335,6 +343,9 @@ class MemoryVote(unittest.TestCase):
             after = self.after_release(node)
             self.assertIn("load", after)
             self.assertIn("remap", after)
+            # CodeRabbit (#4189, T19): released, so "void" before the rollback.
+            self.assertIn("void", after)
+            self.assertLess(after.index("void"), after.index("load"), after)
             held.append(next(float(t) for t, c in cmds if c.startswith("resume hold")))
             opened.append(next(float(t) for t, c in cmds if c == "open"))
         # No rank opens before every node's ranks are held at their resume
@@ -416,6 +427,36 @@ class MemoryVote(unittest.TestCase):
         self.assertIsNotNone(driver.opened_at)
         self.assertLess(took, 30, "the peer must follow the failed node's \"refuse\", not its own deadline")
 
+    def test_a_verbs_file_opened_after_the_vote_rolls_back_every_node_and_both_launch(self):
+        """With pidfd_getfd
+        denied, B's NCCL opens its first verbs device after a quiesce vote
+        that went. B's "release" refuses the unkept file, and so does the
+        unarmed "void" of its rollback. Both tools must roll back through
+        resume and the open (a launch on each rank), not exit 30 with B
+        released; B's next capture is refused while the file lives."""
+        a, b = self.node(), self.node(mode="lateverbs")
+        driver = self.drive([a, b])
+        (ra, oa, ea), (rb, ob, eb) = self.finish([self.suspend(a, 1024), self.suspend(b, 1024)], timeout=90)
+        self.assert_result(ra, ea, "refused", "resumed", "memory")
+        self.assert_result(rb, eb, "failed", "resumed", "release")
+        for node, out in ((a, oa), (b, ob)):
+            self.assertNotIn("suspend failed and so did the rollback", out)
+            self.assert_unlocked(out)
+            self.assertIn("sync-open: every node resumed: launches let through", out)
+            after = self.after_release(node)
+            self.assertIn("remap", after)
+            self.assertEqual(after[-1], "open", "%s: no launch after the rollback: %s" % (node[1], after))
+        self.assertIn("void", self.after_release(b))
+        self.assertIsNotNone(driver.opened_at)
+        # B's next capture: refused at quiesce while the file lives, and resumed.
+        driver.stop.set()
+        p = subprocess.Popen([self.tool, "--timeout-ms", "3000", "suspend", str(b[0])],
+                             env=dict(os.environ, LD_LIBRARY_PATH=self.tmp), stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        (r2, o2, e2), = self.finish([p])
+        self.assertIn("err unkept verbs file", o2 + e2)
+        self.assertIn('"source":"resumed"', e2, o2 + e2)
+
     def test_a_claimed_vote_goes_on_on_a_late_go(self):
         a = self.node()
         self.drive([a], delay=3.5)  # claims at once, decides after the node's 2 s deadline
@@ -485,6 +526,7 @@ class MemoryVote(unittest.TestCase):
         self.assertIn("the vote cannot be taken back", out)
         self.assertEqual(self.vote_of(a, "m"), ["fit", "1024", "7168"])
         self.assert_undecided(a, r, out)
+        self.assert_result(r, err, "failed", "suspended", "rollback")  # review of #3985 (m10)
 
     def test_a_failed_rollback_asks_to_be_replaced(self):
         a = self.node()
@@ -493,6 +535,20 @@ class MemoryVote(unittest.TestCase):
         self.assertNotEqual(r, 0, out)
         self.assertIn("refused: the checkpoint would copy 10240 MiB", out)
         self.assertIn("suspend failed and so did the rollback", out)  # gpushare.go suspendRollbackFailed
+        self.assert_result(r, err, "failed", "suspended", "rollback")  # review of #3985 (m10)
+
+    def test_a_failed_release_whose_rollback_fails_is_suspended(self):
+        # Review of #3985 (m10b): the release fails, the node votes refuse,
+        # and its rollback's exchange fails: the source stays released.
+        # Broken before the suspend: this node votes refuse and rolls back at
+        # once, without waiting for the driver's verdict (break_exchange).
+        a = self.node(mode="releasefails")
+        os.mkdir(os.path.join(a[2], "out.tmp"))
+        self.drive([a])
+        (r, out, err), = self.finish([self.suspend(a, 1024)])
+        self.assertIn("release failed (above): voting refuse", out)
+        self.assertIn("suspend failed and so did the rollback", out)
+        self.assert_result(r, err, "failed", "suspended", "rollback")
 
     def test_a_failed_exchange_is_no_failed_rollback_where_nothing_was_released(self):
         """A node with no control socket released nothing: its workload

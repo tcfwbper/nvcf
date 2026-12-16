@@ -34,10 +34,13 @@ import (
 const (
 	// GPUShareAnnotation opts a pod in.
 	GPUShareAnnotation = "nvsnap.io/gpushare"
-	// GPUShareFabricAnnotation marks a pod whose GPU memory is shared with
-	// pods on other nodes over multi-node NVLink. The library then shares
-	// that memory as fabric handles, which a multi-node suspend can
-	// re-establish (see the agent's group checkpoint).
+	// GPUShareFabricAnnotation puts a pod on the library's fabric path
+	// (NVSNAP_GPUSHARE_FABRIC=1): its GPU memory shared as fabric handles,
+	// over multi-node NVLink, is checkpointed and re-established by a
+	// multi-node suspend (see the agent's group checkpoint). The library
+	// never hides fabric support, so the annotation is never needed to keep
+	// a workload healthy; off the fabric path, a process holding fabric
+	// memory of another node is refused at capture and runs on.
 	GPUShareFabricAnnotation = "nvsnap.io/gpushare-fabric"
 	// GPUShareIBVAnnotation ("true") sets NCCL_IBVERBS_LIB to
 	// libnvsnap_ibv.so in each GPU container that gets the gpushare library
@@ -144,10 +147,12 @@ func (m *Mutator) nixlPauseWanted(pod *corev1.Pod) bool {
 // whether the library shares its GPU memory over multi-node NVLink
 // (fabric). The library runs when annotated, or by default where CRIU is
 // the capture method (it keeps GPU memory out of the CRIU image), unless
-// annotated "false". An engine that spans pods needs fabric: without it
-// the library hides multi-node NVLink memory, and the engine never
-// finishes its distributed setup (kimi-k3 TP=8 on two GB300 nodes hung 30
-// minutes in its first collective, 2026-10-08). nvsnap.io/gpushare-fabric
+// annotated "false". An engine that spans pods is put on the fabric path,
+// the only one on which the library checkpoints fabric memory imported
+// from another node; off it, such a capture is refused. (Until 2026-12 the library also hid
+// fabric support off the fabric path, and an engine spanning pods never
+// finished its distributed setup: kimi-k3 TP=8 on two GB300 nodes hung 30
+// minutes in its first collective, 2026-10-08.) nvsnap.io/gpushare-fabric
 // set either way wins.
 func (m *Mutator) gpushareMode(ctx context.Context, pod *corev1.Pod) (wanted, fabric bool) {
 	switch pod.Annotations[GPUShareAnnotation] {

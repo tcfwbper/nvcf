@@ -28,12 +28,12 @@ all: libnvsnap_gpushare.so nvsnap-gpu-suspend libnvsnap_ibv.so
 GPUSHARE_ENTRY ?= -fpatchable-function-entry=4
 
 # nvsnap_rdma_users.c is part of gpushare.c (included).
-libnvsnap_gpushare.so: gpushare.c gpushare.h nvsnap_rdma_users.c
+libnvsnap_gpushare.so: gpushare.c gpushare.h nocancel.h nvsnap_rdma_users.c
 	$(CC) $(CFLAGS) $(GPUSHARE_ENTRY) -fPIC -shared -I. -I$(CUDA_INC) -o $@ gpushare.c -ldl -lpthread
 
 # Only NCCL loads it (dlopen, local): its verbs symbols, at the versions
 # NCCL asks for, never reach the process's other users of verbs.
-libnvsnap_ibv.so: nvsnap_ibv.c nvsnap_ibv.map
+libnvsnap_ibv.so: nvsnap_ibv.c nocancel.h nvsnap_ibv.map
 	$(CC) $(CFLAGS) $(GPUSHARE_ENTRY) -fPIC -shared -fvisibility=hidden -I$(IBV_INC) -I$(CUDA_INC) \
 		-Wl,--version-script=nvsnap_ibv.map -Wl,-soname,libnvsnap_ibv.so -o $@ nvsnap_ibv.c -ldl -lpthread
 
