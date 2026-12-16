@@ -26,6 +26,7 @@ the group record), `internal/webhook/mutate.go`, `cachedir.go` and `gpushare.go`
 - [3. Status](#3-status)
 - [4. Tests](#4-tests)
 - [5. Not in this design](#5-not-in-this-design)
+- [6. Known follow-ups](#6-known-follow-ups)
 <!-- /toc -->
 
 ## 1. Problem
@@ -248,23 +249,175 @@ last), registers it in the catalog as a checkpoint held by its node (only with a
 rank complete. A failed registration is logged and the rank is still recorded complete; other nodes then cannot fetch
 the capture, and a pod there waits for it before starting without it (`captureFallbackRank`). The pod can write
 its cachedir during the copy, so the agent reads it through an `os.Root`; links live only in the manifest, never in
-the directory the peers serve.
+the directory the peers serve. The record keeps each rank's capture generation (`gen.<n>`, the digest of its
+manifest). The cachedir is read only from a pod that mounts the volume whole at the cachedir, with nothing mounted
+under it that is not a view of the same subtree (`rootfsonly.Unshadowed`, the one pod-level rule, also used by the
+election and the webhook's seed). A manifest the seed would refuse (`cachedirlayout.CheckManifest`, the one
+artifact-level rule: a compile cache that is itself a link, an unclean path, an entry under a link) is not recorded,
+published, served or installed.
 
 The capture is served and fetched like any CRIU checkpoint: the node's nvstor-peer serve pods serve it, and
 `EnsureLocal` fetches it (rails for a large one, HTTP peers for a small one), taking the manifest as completion as it
-takes CRIU's `inventory.img`.
+takes CRIU's `inventory.img`. A fetch brings only the generation the record names: it asks peers for that generation
+(a peer holding another answers 409), refuses a manifest of another, and installs the staged copy only if the record,
+read again under the capture's directory lock (which the writer holds while it writes), still names its generation.
+A complete generation the record names is never replaced by a download of one it no longer names. A held copy of a superseded generation loses its ready marker and is
+fetched again; while the record names no generation (the rank is being captured again), a node withdraws its marker.
+
+The generation the record names, read at admission, is the only gate of a seed. The webhook passes it to the seed
+(`--generation`); with no generation recorded, or a record it cannot read, the pod gets no seed and starts cold. A rank
+recorded complete with no generation is captured again by its next pod. The
+ready marker holds the generation it marks, and the helper seeds only when the marker and the manifest's digest are
+both that generation; a marker alone never decides. The capturer records the generation before it marks the capture
+ready, and a capture whose rank was taken over meanwhile is never marked and leaves the node. What it records and marks
+is the generation it wrote, carried from its write, never read back from the directory: a fetch may install another
+there between the write and the record, and then the capturer marks nothing and its rank is released for a recapture.
+Every marker the agent writes is of a generation carried from the act that put it there (the write, or the install of
+a fetch checked against the record), and a directory that holds another is not marked.
+
+An error from a write of the rank record is not a "no": the API server may have committed a write whose reply was lost.
+Every write of the record (the claim, the record complete, the release of a claim, and the release of a capture judged
+unusable) goes through `writeCachedirRecord`, which settles such a write by reading the record back, with bounded
+retries and a backoff (six attempts, 0.5 s doubling to 8 s; unmeasured). A conflict, another rank's write to the
+shared record, is not an error: it is read and written again on its own budget (64, each after up to 20 ms). The write landed when the record holds what
+it wrote (a release: the rank no longer holds this claim), is written again when the rank is still this writer's, and
+was taken over otherwise. A capturer whose record write is still unknown after the bound keeps its capture unmarked
+and asks again every minute until the write settles: landed, it is marked; taken over, it is dropped. Meanwhile a pod
+on its node admitted with the generation has it marked through the held path (`publishHeldCachedir`), which marks only
+the generation the record names. A claim whose write stays unknown captures nothing; a claim that did land goes stale
+(30 min) and is claimed again. A claim carries a token of its own (`claim.N`, random per claim): the claim in the
+record is this one's only when it holds that token, whatever the API answered. A write can be committed and still be
+answered with a conflict (client-go sends a PUT answered 5xx with Retry-After again, and the retry meets the first
+one's commit), so the answers never decide it. A write that runs out of its conflict budget reads the record once more
+first: the last conflict may have been committed (`TestCachedirLastConflictCommittedIsOurs`). A conflict counts as a
+write that may have landed, and a record read as absent right after such a write is read once more before it is
+believed (`TestSweepCachedirRecordWritesUnderFaults`). A claim whose token is
+still not in the record is not there: the pod is asked again on its next event (`cachedirClaimAgain`). The end of a
+capture (complete or released) names the claim's token too: a delayed end of an earlier claim never writes through a
+later claim of the same rank, even one of the same node (`TestCachedirDelayedEndNeverWritesThroughALaterClaim`). `TestCachedirConflictStormEndsWithEveryRankComplete`
+runs 128 ranks against a compare-and-swap fake and ends with every rank complete.
+
+The held path decides on the record as read under the directory lock, as the install does: a record read before the
+lock may be stale. When the directory holds the generation first read, that read decides and the record is not read
+again: if the record moved meanwhile, the node keeps or writes a marker of a generation the record no longer names until
+its next read. That marker never decides what a pod seeds: a pod seeds only the generation it was admitted with
+(`--generation`). When the directory holds another generation than the one first read, the record is read again under
+the lock. If it now names the generation held (this node recaptured and marked it meanwhile), that one is published
+and keeps its marker. If it names another or none, the marker is withdrawn. If it cannot be read, the marker is left as
+it is.
 
 Restore, for a rank whose capture is complete:
 
 - the webhook mounts `<checkpoint dir>/cachedir-<key>-<n>` read-only, plus a per-capture ready directory, and adds an
-  init container that waits for the ready marker, copies the tree into the pod's cachedir (and the model, when
-  present) and makes the manifest's links;
+  init container that waits for the ready marker and seeds the capture into the pod's cachedir as a generation (below).
+  The init container mounts the cachedir exactly as the app mounts it (the same volume and `subPath`), and only when
+  that volume is an `emptyDir` of the pod (the one the admission adds, judged by its source, or the pod's own), the
+  agent's own trust rule (`emptyDirTree`). An app mount it cannot match (read-only, `subPathExpr`, more than one,
+  or with a mount under it that is not a view of the same subtree), and any other volume (a claim, a generic
+  ephemeral volume, whose class can put every replica's claim in one shared directory, a host path, NFS) gets no
+  seed, and the pod starts cold (`cachedirWriteMount`): a seed of a shared cachedir would switch `current` under
+  another replica's running engine and remove the generation it reads. Capture is unchanged;
 - the agent on the pod's node fetches the capture (`EnsureLocal`) and writes the marker; the capturing node writes it
-  when the capture completes;
-- past 15 minutes without the marker, the init container copies nothing and the engine starts and compiles as usual.
+  once the rank record names the capture's generation;
+- past 15 minutes without a marker of the pod's generation, the init container copies nothing and the engine starts
+  and compiles as usual. A marker of another generation that stays 30 seconds ends the wait at once: the agent
+  withdraws a marker the record no longer names when it starts the pod's fetch, so one that stays is of a generation
+  nobody is replacing (the record moved on after the pod's admission). The 30 seconds are not measured on a cluster.
 
 The pod mounts only its capture and marker directory, never the checkpoint directory. No new process, port or pod.
 The checkpoint reaper retires captures no record names.
+
+The seed (`cmd/nvsnap-helper/seed.go`) never changes what the engine reads file by file. It builds a new generation
+in a private directory and switches to it with one rename. It writes only through directory descriptors
+(`copy.go`): each path is opened from `/` one name at a time, never following a link (`openat2` with
+`RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS` where the kernel has it); files are made `O_EXCL|O_NOFOLLOW` in a private copy
+directory, owner, mode and times are set through the open descriptor, each entry is moved with `renameat` between
+directory descriptors and checked again after the move, and the whole generation is checked once more before it
+becomes current. An entry found not to be the one written after its move (another writer renamed over it, or swapped
+the copy before the move) fails the copy and is left as it is, out of the seed's index: a name check cannot prove, at an
+unlink, that the name is the helper's, so the helper never unlinks by name what it cannot prove it owns. A link planted on any of these paths while the seed runs is refused, never followed:
+
+The seed changes the owner or mode only of an inode it made in this run, recorded through the inode's own
+descriptor: a file written in the copy directory and renamed into place, a directory or link made there and moved
+to the name (a directory only to a free name, `RENAME_NOREPLACE`), a directory a generation seed made in its own
+tree. An entry at a name before the seed is not the helper's: a pre-existing directory is merged into and keeps its
+owner and mode, a pre-existing file or link at a copied name is replaced by rename with the seed's new inode, and the
+merge seed's root (the kubelet's directory) keeps its mode, `--keep-owners` included. Every mode is given through the
+descriptor of the entry made, before it is moved to its name, never to an entry found by name afterwards: a file that
+later takes the name or the inode number of a copy keeps its mode. Without `--keep-owners` the copy is opened to every
+user (the restoring engine's user is not part of the capture's key): directories 0777, files readable by all and
+writable only by their owner. A file only its owner may read keeps its mode: the compile caches and the Hugging Face
+cache write theirs readable by all (umask), and a tool writes a secret owner-only. A credential is kept out of a capture by the capture's credential check and by its
+credential-file list (`cachedirlayout.CredentialFile`). It excludes login files such as `.netrc`, `.npmrc` and the
+Hugging Face `token` and `stored_tokens` at an HF home, plus whole login directories such as `.ssh`, `.config`,
+`.kube`, `.aws` and `.docker` at any depth. Every seed omits them. A generation whose manifest lists one is refused.
+
+The rootfs watcher shares the model subtree too. Only known model and cache paths may point into it
+(`cachedirPathSafe` in `internal/webhook/cachedir.go`). A working directory, HOME, config location or unrecognized
+env name pointing there disables cachedir injection. The webhook drops unsafe entries from operator templates.
+A custom `MODEL_PATH` under the model subtree and arbitrary names on private mounts are supported.
+Admission and both capture checks apply the same rule to the paths they can resolve.
+
+The agent also resolves known login paths (`CachedirLoginPaths`) inside each live container's root.
+It checks the launcher's available environment and the running process's environment. A private home can
+contain a symlink into a shared volume. The agent checks the mount ID of the target without reading its
+contents. An absent login file or one on a separate private mount is allowed. If the kernel or security
+profile prevents the lookup with `openat2` or the mount ID check with `statx`, the agent refuses the capture.
+
+Keep login files on private mounts. The checks cannot recover a removed alias, a launcher's erased secret
+that the agent cannot read, or an arbitrary credential filename outside the known paths. Existing captures
+keep their contents.
+
+```text
+<cachedir>/.nvsnap-seed/                      the helper's; refused if a link, another owner's, or writable by others
+<cachedir>/.nvsnap-seed/gen-<16 hex>/         made with mkdirat 0700; opened 0755 only when whole
+    tree/<compile cache>/...                  the copy, the manifest's links, every compile cache directory
+    .nvsnap-seeded                            the index of the tree's files
+    source                                    the capture it is of (marker identity, manifest digest)
+<cachedir>/.nvsnap-seed/current -> gen-<hex>  symlinkat under a random name, then renameat over current
+<cachedir>/<compile cache> -> ../.nvsnap-seed/current/tree/<compile cache>   made once, never rewritten
+```
+
+A compile cache is a path of `cachedirlayout.CompileDirs` (`cache/torchinductor`, `cache/.triton/cache`,
+`cache/.cache/vllm`, `cache/.nv/ComputeCache`): the env points there, and the helper makes each the link above once
+a `current` exists. A compile cache path that is already something else (the engine's own directory after a cold
+start, a link elsewhere) is left alone and that cache starts cold; if all of them are, nothing is seeded. The seed of
+the capture `current` is already of (same marker and manifest) does nothing, so a restarted init container keeps what the engine added. A capture is seeded only with its manifest and its ready marker, which tells two captures of one listing apart.
+
+Every step's crash leaves a consistent `current`: before the rename the old one (or none), after it the new one, both
+whole and synced; a generation that never became current, and a pointer left unrenamed, are removed by name by the
+next seed and never read. Other generations are removed only after a sync of the generation root succeeds, so
+the one a power loss could bring back as `current` is never removed first. The copied `tree` must be a directory of
+the generation, never a link. A manifest the generation cannot hold as it is (another format, an unclean path, a name
+past NAME_MAX, an entry outside the compile caches, a link at or above a compile cache, an entry under a link) is
+refused, and so is a manifest over 64 MiB, read with a cap. A seed the helper refuses leaves `current` as it was.
+
+A captured link means what the kernel resolved it to at capture: one rule, `cachedirlayout.ResolveLink`. The agent
+walks each link on the live cachedir, from where the link is, as the kernel does: a link on the way is followed from
+where it is, and `..` applies to where the walk has got to, never to the text. The manifest records the cachedir's
+path in the engine (`root`) and the absolute place each link resolved to (`resolved`). The seed writes that place
+(`cachedirlayout.SeedLinkTarget`):
+
+- a place in the cachedir is written under the seed's cachedir path; inside a compile cache that is the consumer path,
+  a link into `current`, so it reaches the seeded copy; when that consumer is the engine's own (left by a cold
+  start), it reads the engine's file there, never the generation's copy
+  (`TestGenSeedLinkIntoAnOwnedCacheReadsTheEnginesFile`);
+- a place outside the cachedir keeps its absolute path;
+- a walk that fails (a missing entry, a file with more path after it, a loop) is written as the place it failed at
+  followed by what was left, so the read fails the same way;
+- a walk that leaves the volume keeps what was left as it is, for the kernel to walk outside as it did at capture.
+
+A link of the triton `plugin.py -> ../../runtime/plugin.py` kind, put there by an earlier initializer, keeps reading
+that file. `TestS4RandomLinkGraphsReadTheSameAfterTheSeed` checks 500 random link graphs: every compile cache entry
+reads the same after the seed as in the capture pod, or fails with the same errno.
+
+Every link is flattened this way, a chain inside a compile cache included: the seed is a snapshot of what each link
+meant at capture, not of its text. So `loader.so -> current.so -> version1.so` is seeded as `loader.so` naming the
+copy of `version1.so`. An engine that later switches `current.so` (a library rotation) switches `current.so` only;
+`loader.so` keeps naming version 1 until the engine rewrites it too. Decided after the external review of 63c0ec0e4:
+keeping in-cache chains as text would need a second walk of the manifest to prove each text still means the same
+place, and the snapshot rule is the one S4 checks. Each of the 500 random graphs also holds such a chain at random
+depths; after the seed `current.so` is rotated, `current.so` reads version 2 and `loader.so` reads version 1.
 
 ### 2.8 GPU drivers CRIU cannot serve on
 
@@ -319,6 +472,29 @@ Done (unit tested): 2.1, 2.3, 2.5. Done (unit tested, not yet on a cluster): 2.2
 
 ## 4. Tests
 
+- Seed (`cmd/nvsnap-helper`): the helper killed (SIGKILL) at each of its twelve steps, from an empty cachedir and over
+  an earlier generation, then restarted with the capture withdrawn and with it ready, leaves one whole generation
+  current (`seed_kill_test.go`); planted links on every shared path are never followed, oversized and sparse files
+  are refused unread, and bad manifests are refused whole (`seed_gen_test.go`, `seed_review_test.go`). A link
+  swapped in by another process at each of the writer's twelve check points (`atWriterCheck`), for each kind of
+  swap (also a relative link, a `/proc/self/root` link, a FIFO and a socket), is refused and nothing outside the
+  cachedir changes (`seed_race_test.go`, `seed_race_kinds_test.go`, `seed_s1_test.go`); every write reachable from
+  the seed goes through a descriptor (`seed_guard_test.go`, an AST check); a link reads after the seed what the
+  kernel read at capture, for the reviewer's cases through the real capture and helper and for 500 random link
+  graphs (`s4_repro_test.go`, `seed_links_test.go`, `internal/agent/s4_links_test.go`).
+- One rule per level: each pod-level site reaches `rootfsonly.Unshadowed` and each artifact-level site reaches
+  `cachedirlayout.CheckManifest` (`s2_guard_test.go` in `internal/agent`, `internal/webhook`, `internal/rootfsonly`;
+  `internal/siteguard`). A capture whose compile cache is a link is refused (`s2_repro_test.go`).
+- Generation: a fetch brings only the recorded generation, and a peer lists only the one asked for
+  (`internal/agent/s3_repro_test.go`). The seed's gate is the generation of admission: a superseded marker during a
+  recapture, a takeover between the capture's write and its record, a fetch installed between them, and an API
+  timeout at admission each end with the pod cold or seeded from its admitted generation only, checked on disk and
+  through the real helper (`internal/agent/s3_gate_test.go`). A record write committed with its reply lost, one
+  failed and not committed, one committed and then taken over, and one whose read-back fails past the bound are
+  settled by reading the record back, at each write of the record (`internal/agent/s3_record_write_test.go`). A marker
+  of another generation that stays ends the
+  seed's wait after the grace, not the deadline (`cmd/nvsnap-helper/main_test.go`).
+
 - Unit: one attempt per bundle version; a preflight refusal, legacy records included, falls back only in its
   namespace, is retried by another namespace and not by its own, and spends no attempt
   (`preflight_refusal_test.go`), while a frozen capture's failure still falls back everywhere; the webhook's fallback lookup and method choice for each record state and
@@ -339,3 +515,22 @@ Done (unit tested): 2.1, 2.3, 2.5. Done (unit tested, not yet on a cluster): 2.2
 
 - Cluster-wide opt-in (`criuCaptureOptIn: [{label: function-id}]`) stays off until 2.4 is fixed and the gate's
   failure scenario passes.
+
+## 6. Known follow-ups
+
+From the review of b3fc0b64b; none changes what a seed reports before its commit.
+
+- A failed fsync of the generation root after the flip is reported as seeded: the rename is the commit, and the rule
+  (never report success for a write that did not land) applies before the commit; the previous generation stays
+  until a sync succeeds.
+- A failed fsync of `current` after the consumer link is made prints "starts cold" while the link exists: the link
+  names a complete generation, so the engine reads a whole cache either way; only the message is wrong.
+- `mkdirsOpen` ignores `fchmod` errors: a directory the seed created stays owned by the seed's user,
+  so a non-root engine fails its own write and recompiles; it never reads a wrong file.
+- A walk that leaves the volume through a link the capture cannot read, comes back into a compile cache and climbs
+  out of it with `..`, climbs out of the generation tree after the seed: the agent cannot read outside the volume to
+  see the walk (not tested: no such link has been seen in an engine cache).
+- `siteguard.Unreached` proves a site calls the predicate, not that the decision uses its result: the per-site tests
+  check the decision; a data-flow check is out of scope for an AST guard.
+- `cachedirSource` (capture) judges every container and `cachedirMount` (seed) only the main one: a sidecar that
+  mounts the cachedir whole with a mount under it leaves its rank cold, never seeded wrong.

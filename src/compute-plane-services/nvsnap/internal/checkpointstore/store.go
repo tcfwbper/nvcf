@@ -30,6 +30,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 )
 
 // CaptureFormatVersion is bumped whenever the on-disk schema for a capture
@@ -114,6 +116,19 @@ type CaptureSource struct {
 	// for rootfs captures (mountinfo bind-mount paths). Paths are
 	// absolute as they appear inside SrcPath (e.g. "/etc/hostname").
 	Excludes []string `json:"excludes,omitempty"`
+
+	// SkipCredentials leaves out every credential file a tool keeps,
+	// wherever it is in SrcPath (cachedirlayout.CredentialFile): a
+	// cachedir captured whole is seeded into other pods.
+	SkipCredentials bool `json:"skip_credentials,omitempty"`
+
+	// CheckedFiles restricts live cache copies to file versions observed
+	// before the first credential check.
+	CheckedFiles cachedirlayout.Files `json:"-"`
+
+	// BeforeCommit rechecks a live cachedir after copying, while its
+	// staged bytes can still be discarded. Each writer checks its own copy.
+	BeforeCommit func(context.Context) error `json:"-"`
 
 	// Faithful copies keep every entry's owner and full mode (treecopy's
 	// faithful mode), for a tree a process reopens after a restore.

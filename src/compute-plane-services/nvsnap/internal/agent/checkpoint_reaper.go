@@ -248,15 +248,27 @@ func (a *Agent) reapCheckpointsOlderThan(ctx context.Context, pods []corev1.Pod,
 		a.log.WithError(err).Warn("checkpoint reaper: cannot tell the dead cachedir captures; keeping all")
 	} else {
 		for _, id := range ids {
-			if err := os.RemoveAll(filepath.Join(a.config.CheckpointDir, id)); err != nil {
+			// Judged again under the capture's lock: a capture written
+			// since it was judged is young, and of the current format.
+			dir := filepath.Join(a.config.CheckpointDir, id)
+			retired, err := a.retireCachedirCapture(id, func() bool {
+				if man, err := readCachedirManifest(dir); err == nil && man.Format != cachedirFormat {
+					return true
+				}
+				info, err := os.Stat(dir)
+				return err == nil && now.Sub(info.ModTime()) > checkpointRetireAge
+			})
+			if err != nil {
 				a.log.WithError(err).WithField("capture", id).Warn("checkpoint reaper: cannot remove the cachedir capture")
 				continue
 			}
-			_ = os.RemoveAll(a.cachedirReadyDir(id))
-			_ = toollog.Remove(id)
-			a.log.WithField("capture", id).Info("checkpoint reaper: retired a cachedir capture that is never seeded from again")
+			if retired {
+				_ = toollog.Remove(id)
+				a.log.WithField("capture", id).Info("checkpoint reaper: retired a cachedir capture that is never seeded from again")
+			}
 		}
 	}
+	a.sweepCachedirStaging(now)
 	dead, err := a.retirableCheckpoints(ctx, pods, now, age)
 	if err != nil {
 		a.log.WithError(err).Warn("checkpoint reaper: cannot tell the dead checkpoints; keeping all")

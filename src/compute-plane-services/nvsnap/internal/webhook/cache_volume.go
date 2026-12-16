@@ -6,6 +6,7 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -213,6 +214,13 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 		if m.ViewMinter == nil {
 			return patches
 		}
+		// The seed writes the cachedir as the app mounts it, never the
+		// volume's root; a mount it cannot match is not seeded.
+		dst, ok := cachedirWriteMount(pod, main, m.CacheDir, patches)
+		if !ok {
+			log.Warn("cache volume: the app's cachedir mount cannot be matched (read-only, subPathExpr, more than one, or not an emptyDir of the pod); pod compiles locally")
+			return patches
+		}
 		// The view is the served generation's own, so the pod seeds from
 		// the generation it is stamped with below.
 		claim := m.CacheVolume.Cfg.GenerationReadOnlyClaimName(uri, st.Generation)
@@ -233,7 +241,9 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 		patches = append(patches, mp.annotation(modelvolume.CacheGroupSizeAnnotation, strconv.Itoa(m.groupSize(ctx, pod)))...)
 		patches = append(patches, mp.annotation(modelvolume.CacheSeedGenerationAnnotation, strconv.Itoa(st.Generation))...)
 		patches = append(patches, mp.annotation(CacheVolumeAnnotation, cacheDirVolumeName)...)
-		patches = append(patches, mp.annotation(CacheSubpathAnnotation, cacheSubdir)...)
+		// The tree the seed writes, in the volume: under the app's own
+		// subPath, where the agent reads it.
+		patches = append(patches, mp.annotation(CacheSubpathAnnotation, path.Join(dst.SubPath, cacheSubdir))...)
 		patches = append(patches, PatchOp{Op: "add", Path: "/spec/volumes/-", Value: corev1.Volume{Name: cacheSeedVolumeName, VolumeSource: corev1.VolumeSource{
 			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim, ReadOnly: true}}}})
 		// The pod's own rank directory of the set lands in its cachedir
@@ -247,7 +257,7 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 			posture = rootPosture
 		}
 		seed := seedStep(cacheSeedInitName, main, volumeAt{Volume: cacheSeedVolumeName, Path: cacheSeedMount}, strconv.Itoa(ordinal),
-			volumeAt{Volume: cacheDirVolumeName, Path: m.CacheDir}, cacheSubdir, fmt.Sprintf("rank %d", ordinal), posture, st.OwnersKept)
+			dst, cacheSubdir, fmt.Sprintf("rank %d", ordinal), posture, st.OwnersKept)
 		patches = m.withHelperVolume(pod, appendInits(pod, patches, seed))
 		log.WithField("claim", claim).Info("cache volume: complete; seeding the cachedir from the read-only claim")
 		return patches
@@ -255,6 +265,14 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 		log.Info("cache volume: recent capture failure recorded; pod compiles locally")
 		return patches
 	default:
+		// Collected from the tree the app writes: under its own subPath.
+		// An app mount that cannot be matched, or a volume that is not an
+		// emptyDir of the pod (the agent reads only those), is not collected.
+		at, ok := cachedirWriteMount(pod, main, m.CacheDir, patches)
+		if !ok {
+			log.Warn("cache volume: the app's cachedir mount cannot be matched (read-only, subPathExpr, more than one, or not an emptyDir of the pod); not collecting it")
+			return patches
+		}
 		size := m.groupSize(ctx, pod)
 		patches = append(patches, mp.label(CacheCaptureLabel, "true")...)
 		patches = append(patches, mp.label(modelvolume.CacheKeyLabel, modelvolume.Key(uri))...)
@@ -262,7 +280,7 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 		patches = append(patches, mp.annotation(modelvolume.CacheOrdinalAnnotation, strconv.Itoa(podOrdinal(pod)))...)
 		patches = append(patches, mp.annotation(modelvolume.CacheGroupSizeAnnotation, strconv.Itoa(size))...)
 		patches = append(patches, mp.annotation(CacheVolumeAnnotation, cacheDirVolumeName)...)
-		patches = append(patches, mp.annotation(CacheSubpathAnnotation, cacheSubdir)...)
+		patches = append(patches, mp.annotation(CacheSubpathAnnotation, path.Join(at.SubPath, cacheSubdir))...)
 		log.WithFields(logrus.Fields{"ordinal": podOrdinal(pod), "group_size": size}).Info("cache volume: no set yet; rank marked for collection after Ready")
 		return patches
 	}

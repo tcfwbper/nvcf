@@ -14,6 +14,15 @@ dist/
 /nvsnap-blobstore
 /nvsnap-server
 /nvsnap-agent
+# What `go build` leaves in a command's directory.
+/cmd/agent/agent
+/cmd/nvsnap/nvsnap
+/cmd/nvsnap-helper/nvsnap-helper
+/cmd/nvsnap-idle/nvsnap-idle
+/cmd/nvsnap-l2-wait/nvsnap-l2-wait
+/cmd/nvsnap-mount-prep/nvsnap-mount-prep
+/cmd/nvsnap-rootfs-restore/nvsnap-rootfs-restore
+/cmd/nvsnap-server/nvsnap-server
 
 # Test binary, built with `go test -c`
 *.test

@@ -15,11 +15,9 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -30,6 +28,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 )
 
 func main() {
@@ -234,226 +234,53 @@ func treeBytes(dir string) int64 {
 	return n
 }
 
-// seedCmd copies a cache set into the pod's cachedir, then lists what it
-// placed. With --keep-owners every entry, the cachedir included, gets the
-// owner and full mode it has in the set, as the engine left it: a
-// restored engine reopens these files, and CRIU refuses any whose mode
-// differs from the dump. Without, for a set whose copies were made
-// root's, the copy is opened to any user (it is the pod's scratch, not the
-// shared volume). With --marker it first waits for the source to be
-// brought to the node, and past --deadline copies nothing. It never fails
-// the pod: a missing or broken source leaves the cache empty and the
-// engine compiles as it would have anyway.
-func seedCmd(args []string) {
-	fs := flag.NewFlagSet("seed", flag.ExitOnError)
-	from := fs.String("from", "", "source directory")
-	to := fs.String("to", "", "destination directory")
-	label := fs.String("label", "", "what is seeded, for the log")
-	index := fs.String("index", "", "file under --to listing the seeded paths")
-	keepOwners := fs.Bool("keep-owners", false, "give every entry its owner and full mode in --from instead of opening the copy to any user")
-	marker := fs.String("marker", "", "wait for this file before copying: --from is being brought to the node")
-	links := fs.String("links", "", "JSON manifest whose \"links\" (path under --to: target) are made after the copy")
-	deadline := fs.Int("deadline", 900, "seconds to wait for --marker; past them nothing is copied")
-	_ = fs.Parse(args)
-	if *marker != "" && !awaitMarker(*marker, time.Duration(*deadline)*time.Second, 2*time.Second) {
-		fmt.Printf("nvsnap: %s not ready after %ds; the engine starts without it\n", *label, *deadline)
-		*from = ""
-	}
-	if *from != "" && *links != "" && !compileCachesOnly(*links) {
-		// A cachedir capture from when the cachedir was the pod's HOME:
-		// it may hold credentials.
-		fmt.Printf("nvsnap: %s is not of the compile caches only; the engine starts without it\n", *label)
-		*from = ""
-	}
-	if fi, err := os.Stat(*from); *from != "" && err == nil && fi.IsDir() {
-		if err := copyTree(*from, *to, *keepOwners); err != nil {
-			fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
-		}
-	}
-	_ = os.MkdirAll(*to, 0o777)
-	if *from != "" && *links != "" {
-		if err := makeLinks(*links, *to); err != nil {
-			fmt.Fprintln(os.Stderr, "nvsnap: seed links:", err)
-		}
-	}
-	if !*keepOwners {
-		openToAll(*to)
-	}
-	files := listFiles(*to, *index)
-	if *index != "" {
-		_ = os.WriteFile(filepath.Join(*to, *index), []byte(strings.Join(files, "\n")+"\n"), 0o666)
-	}
-	fmt.Printf("nvsnap: seeded %s, %d files\n", *label, len(files))
-}
-
-// compileCachesOnly reports a cachedir capture manifest written once
-// captures held the compile caches only (format "compile-caches").
-func compileCachesOnly(manifest string) bool {
-	b, err := os.ReadFile(manifest) //nolint:gosec // the init container's own read-only mount
-	if err != nil {
-		return false
-	}
-	var m struct {
-		Format string `json:"format"`
-	}
-	return json.Unmarshal(b, &m) == nil && m.Format == "compile-caches"
-}
-
-// makeLinks makes the symbolic links manifest lists under dir: each path,
-// confined to dir, pointing where it pointed in the capture. A link whose
-// path is taken is left as it is.
-func makeLinks(manifest, dir string) error {
-	b, err := os.ReadFile(manifest)
-	if err != nil {
-		return err
-	}
-	var m struct {
-		Links map[string]string `json:"links"`
-	}
-	if err := json.Unmarshal(b, &m); err != nil {
-		return err
-	}
-	for rel, target := range m.Links {
-		p := filepath.Join(dir, filepath.FromSlash(rel))
-		if r, err := filepath.Rel(dir, p); err != nil || r == "." || strings.HasPrefix(r, "..") {
-			return fmt.Errorf("link %q is outside %s", rel, dir)
-		}
-		if err := os.MkdirAll(filepath.Dir(p), 0o777); err != nil {
-			return err
-		}
-		if err := os.Symlink(target, p); err != nil && !os.IsExist(err) {
-			return err
-		}
-	}
-	return nil
-}
-
 // awaitMarker waits for marker, polling every poll, for at most deadline.
 func awaitMarker(marker string, deadline, poll time.Duration) bool {
+	ok, _ := awaitMarkerOf(marker, "", deadline, poll)
+	return ok
+}
+
+// otherMarkerGrace is how long a marker of another generation may stay
+// before the seed gives up on its own: the time the node's agent takes to
+// see the pod and withdraw a marker of a generation the record no longer
+// names (ensureCachedirLocal withdraws it before it fetches). Not
+// measured on a cluster; it bounds a wait that is otherwise the whole
+// deadline.
+var otherMarkerGrace = 30 * time.Second
+
+// awaitMarkerOf waits for marker to mark generation gen (any marker when
+// gen is ""), polling every poll, for at most deadline; why it stopped
+// waiting when it did not get it. No marker, or one being replaced, is
+// waited for. A marker of another generation that stays otherMarkerGrace
+// ends the wait at once: the node holds a generation the agent is not
+// replacing (the record moved on since the pod was admitted), and the
+// engine starts cold rather than after the deadline.
+func awaitMarkerOf(marker, gen string, deadline, poll time.Duration) (ok bool, why string) {
 	start := time.Now()
+	other, otherSince := "", time.Time{}
 	for {
-		if exists(marker) {
-			return true
+		if gen == "" && exists(marker) {
+			return true, ""
+		}
+		b, err := readCapped(marker, maxMarkerBytes)
+		switch {
+		case gen != "" && err == nil && string(b) == gen:
+			return true, ""
+		case gen != "" && err == nil:
+			if string(b) != other || otherSince.IsZero() {
+				other, otherSince = string(b), time.Now()
+			}
+			if time.Since(otherSince) >= otherMarkerGrace {
+				return false, fmt.Sprintf("the node marks generation %.12s, not %.12s, the pod's", other, gen)
+			}
+		default:
+			other, otherSince = "", time.Time{}
 		}
 		if time.Since(start) >= deadline {
-			return false
+			return false, fmt.Sprintf("not ready after %s", deadline)
 		}
 		time.Sleep(poll)
 	}
-}
-
-// copyTree copies src's contents into dst, keeping modes, times and
-// symlinks; existing directories are merged into. With exact, dst and
-// every entry get their source's owner and full mode, past the umask, and
-// a failure to give them is reported.
-func copyTree(src, dst string, exact bool) error {
-	var first error
-	keep := func(out string, info fs.FileInfo) {
-		if err := keepOwnerMode(out, info, exact); err != nil && first == nil {
-			first = err
-		}
-	}
-	_ = filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if exact && first == nil {
-				first = err
-			}
-			return nil // best effort: skip what cannot be read
-		}
-		rel, _ := filepath.Rel(src, p)
-		out := filepath.Join(dst, rel)
-		info, err := d.Info()
-		if err != nil {
-			return nil
-		}
-		switch {
-		case d.IsDir():
-			_ = os.MkdirAll(out, info.Mode().Perm()|0o700)
-			keep(out, info)
-		case info.Mode()&fs.ModeSymlink != 0:
-			if t, err := os.Readlink(p); err == nil {
-				_ = os.Remove(out)
-				_ = os.Symlink(t, out)
-				keep(out, info)
-			}
-		case info.Mode().IsRegular():
-			if err := copyFile(p, out, info); err != nil {
-				fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
-				if exact && first == nil {
-					first = err
-				}
-				return nil
-			}
-			keep(out, info)
-		}
-		return nil
-	})
-	return first
-}
-
-// keepOwnerMode gives the copy its source's owner, as cp -a does; only
-// root can. With exact it also gives the full mode, setuid, setgid and
-// sticky included, and reports what it could not give.
-func keepOwnerMode(p string, info fs.FileInfo, exact bool) error {
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return nil
-	}
-	if os.Geteuid() == 0 {
-		if err := os.Lchown(p, int(st.Uid), int(st.Gid)); err != nil && exact {
-			return err
-		}
-	}
-	if !exact || info.Mode()&fs.ModeSymlink != 0 {
-		return nil
-	}
-	// After the chown, which clears setuid and setgid.
-	return syscall.Chmod(p, st.Mode&0o7777)
-}
-
-func copyFile(src, dst string, info fs.FileInfo) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = in.Close() }()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		return err
-	}
-	if err := out.Close(); err != nil {
-		return err
-	}
-	return os.Chtimes(dst, info.ModTime(), info.ModTime())
-}
-
-// openToAll gives every user read on the tree, read, write and search on
-// its directories, and execute on files already executable by someone;
-// a file stays writable only by its owner.
-func openToAll(root string) {
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.Type()&fs.ModeSymlink != 0 {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return nil
-		}
-		// Readable by any user, never writable by others: a directory is
-		// opened so the engine can add and replace entries in it.
-		m := info.Mode().Perm()&^0o022 | 0o444
-		if d.IsDir() {
-			m |= 0o777
-		} else if info.Mode().Perm()&0o111 != 0 {
-			m |= 0o111
-		}
-		_ = os.Chmod(p, m)
-		return nil
-	})
 }
 
 // listFiles returns the regular files under root, relative and sorted,
@@ -461,6 +288,9 @@ func openToAll(root string) {
 func listFiles(root, skip string) []string {
 	var out []string
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() && p == filepath.Join(root, cachedirlayout.GenerationRoot) {
+			return fs.SkipDir // a generation seed's own (seed.go): not of this seed
+		}
 		if err != nil || !d.Type().IsRegular() {
 			return nil
 		}

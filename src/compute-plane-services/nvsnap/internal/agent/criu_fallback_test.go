@@ -5,6 +5,8 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -44,6 +46,7 @@ func fallbackAgent(t *testing.T, objs ...corev1.ConfigMap) (*Agent, *fake.Client
 	}
 	a.kubeClient = cs
 	a.config.NodeName = "n0"
+	a.recordedGen = nil // the rank record itself
 	return a, cs
 }
 
@@ -313,7 +316,8 @@ func TestCRIUFallbackFor(t *testing.T) {
 	for _, r := range []corev1.ConfigMap{
 		record(criuGroupConfigMapName(own), map[string]string{"state": "alias", "alias": "inst"}),
 		record(criuGroupConfigMapName("inst"), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle}),
-		record(cachedirRecordName(own), map[string]string{"rank.0": "complete", "format.0": cachedirFormat, "rank.1": "capturing"}),
+		record(cachedirRecordName(own), map[string]string{"rank.0": "complete", "format.0": cachedirFormat, "gen.0": "g0", "rank.1": "capturing",
+			"rank.2": "complete", "format.2": cachedirFormat}),
 	} {
 		if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(context.Background(), &r, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
@@ -321,11 +325,14 @@ func TestCRIUFallbackFor(t *testing.T) {
 	}
 	ctx := context.Background()
 	fb, ok := a.criuFallbackFor(ctx, "fn", "cache://cfg", 0, "")
-	if !ok || fb.Reason != "failed" || fb.Capture != webhook.FallbackCaptureID(own, 0) {
+	if !ok || fb.Reason != "failed" || fb.Capture != webhook.FallbackCaptureID(own, 0) || fb.Generation != "g0" {
 		t.Fatalf("rank 0: %+v %v", fb, ok)
 	}
-	if fb, ok := a.criuFallbackFor(ctx, "fn", "cache://cfg", 1, ""); !ok || fb.Capture != "" {
+	if fb, ok := a.criuFallbackFor(ctx, "fn", "cache://cfg", 1, ""); !ok || fb.Capture != "" || fb.Generation != "" {
 		t.Fatalf("rank 1 is still capturing: %+v %v", fb, ok)
+	}
+	if fb, ok := a.criuFallbackFor(ctx, "fn", "cache://cfg", 2, ""); !ok || fb.Capture != "" || fb.Generation != "" {
+		t.Fatalf("rank 2 is recorded with no generation: %+v %v", fb, ok)
 	}
 	if _, ok := a.criuFallbackFor(ctx, "fn", "cache://other", 0, ""); ok {
 		t.Fatal("a configuration without a record falls back")
@@ -337,29 +344,26 @@ func TestClaimCachedirRank(t *testing.T) {
 	c := &criuAutoRestorer{a: a}
 	ctx := context.Background()
 	now := time.Now()
-	if ok, err := c.claimCachedirRank(ctx, "k", 0, now); err != nil || !ok {
-		t.Fatalf("first claim: %v %v", ok, err)
-	}
-	if ok, _ := c.claimCachedirRank(ctx, "k", 0, now); ok {
+	first := mustClaimRank(t, c, ctx, "k", 0, now)
+	if tok, _ := c.claimCachedirRank(ctx, "k", 0, now); tok != "" {
 		t.Fatal("a rank being captured was claimed again")
 	}
-	if ok, err := c.claimCachedirRank(ctx, "k", 1, now); err != nil || !ok {
-		t.Fatalf("another rank: %v %v", ok, err)
+	one := mustClaimRank(t, c, ctx, "k", 1, now)
+	tok, _ := c.claimCachedirRank(ctx, "k", 0, now.Add(cachedirCaptureStale+time.Minute))
+	if tok == "" || tok == first {
+		t.Fatalf("a stale capture was not taken over with a new claim: %q (first %q)", tok, first)
 	}
-	if ok, _ := c.claimCachedirRank(ctx, "k", 0, now.Add(cachedirCaptureStale+time.Minute)); !ok {
-		t.Fatal("a stale capture was not taken over")
-	}
-	if err := c.endCachedirRank(ctx, "k", 0, 42, true); err != nil {
+	if _, err := c.endCachedirRank(ctx, "k", 0, tok, 42, "g1", true); err != nil {
 		t.Fatal(err)
 	}
 	d := getRecord(t, a, cachedirRecordName("k"))
 	if d["rank.0"] != "complete" || d["bytes.0"] != "42" || d["node.0"] != "n0" {
 		t.Fatalf("record %v", d)
 	}
-	if ok, _ := c.claimCachedirRank(ctx, "k", 0, now.Add(time.Hour)); ok {
+	if tok, _ := c.claimCachedirRank(ctx, "k", 0, now.Add(time.Hour)); tok != "" {
 		t.Fatal("a complete rank was claimed")
 	}
-	if err := c.endCachedirRank(ctx, "k", 1, 0, false); err != nil {
+	if _, err := c.endCachedirRank(ctx, "k", 1, one, 0, "", false); err != nil {
 		t.Fatal(err)
 	}
 	if d := getRecord(t, a, cachedirRecordName("k")); d["rank.1"] != "" {
@@ -394,7 +398,7 @@ func TestCachedirCaptureRoundTrip(t *testing.T) {
 	a := bundleAgent(t)
 	src := cacheTree(t)
 	id := webhook.FallbackCaptureID("k", 0)
-	man, err := a.writeCachedirCapture(src, id, nil)
+	man, err := a.writeCachedirCapture(src, src, id, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +483,7 @@ func TestCachedirCaptureDoesNotFollowLinks(t *testing.T) {
 	if err := os.Symlink(secret, filepath.Join(src, "cache", "torchinductor", "steal")); err != nil {
 		t.Fatal(err)
 	}
-	man, err := a.writeCachedirCapture(src, webhook.FallbackCaptureID("k", 0), nil)
+	man, err := a.writeCachedirCapture(src, src, webhook.FallbackCaptureID("k", 0), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -513,17 +517,56 @@ func TestCaptureFallbackRank(t *testing.T) {
 	}
 	key := fnKey(t, a)
 	id := webhook.FallbackCaptureID(key, 1)
-	if d := getRecord(t, a, cachedirRecordName(key)); d["rank.1"] != "complete" || d["node.1"] != "n0" {
-		t.Fatalf("record %v", d)
+	gen, err := cachedirGeneration(filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := getRecord(t, a, cachedirRecordName(key)); d["rank.1"] != "complete" || d["node.1"] != "n0" || d["gen.1"] != gen {
+		t.Fatalf("record %v; want generation %s", d, gen)
 	}
 	if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err != nil {
 		t.Fatal("not marked ready on its node")
 	}
-	// A second pod of the rank is not captured again.
+	// A second pod of the rank is not captured again; it is asked again
+	// on a later event, in case the capture is released as unusable.
 	other := pod.DeepCopy()
 	other.UID = "uid-other"
-	if retry, err := c.captureFallbackRank(ctx, other); err != nil || retry {
+	before := getRecord(t, a, cachedirRecordName(key))
+	if retry, err := c.captureFallbackRank(ctx, other); err != nil || !retry {
 		t.Fatalf("second: %v %v", err, retry)
+	}
+	if d := getRecord(t, a, cachedirRecordName(key)); !maps.Equal(d, before) {
+		t.Fatalf("a second pod changed the record: %v -> %v", before, d)
+	}
+}
+
+// A capture whose generation cannot be read is not recorded complete: a
+// rank with no generation could never be released as unusable. Its claim
+// is let go and the pod is asked again.
+func TestCaptureFallbackRankNeedsItsGeneration(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	c := &criuAutoRestorer{a: a}
+	pods := t.TempDir()
+	defer func(w, s time.Duration, r string) { cachedirWarmup, cachedirSettle, cachedirPodsRoot = w, s, r }(cachedirWarmup, cachedirSettle, cachedirPodsRoot)
+	cachedirWarmup, cachedirSettle, cachedirPodsRoot = 0, 0, pods
+	defer func(g func(string) error) { beforeCachedirRecord = g }(beforeCachedirRecord)
+	beforeCachedirRecord = func(string) error { return errors.New("injected") }
+	pod := ready(enginePod(1))
+	pod.Annotations[webhook.FallbackReasonAnnotation] = "failed"
+	pod.Spec.Volumes = []corev1.Volume{{Name: webhook.CacheDirVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+	vol := filepath.Join(pods, string(pod.UID), "volumes", "kubernetes.io~empty-dir", webhook.CacheDirVolumeName)
+	if err := os.MkdirAll(filepath.Dir(vol), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(cacheTree(t), vol); err != nil {
+		t.Fatal(err)
+	}
+	servePod(t, a, pod)
+	if retry, err := c.captureFallbackRank(context.Background(), pod); err == nil || !retry {
+		t.Fatalf("capture with no generation: %v retry %v", err, retry)
+	}
+	if d := getRecord(t, a, cachedirRecordName(fnKey(t, a))); d["rank.1"] != "" {
+		t.Errorf("a capture with no generation was recorded: %v", d)
 	}
 }
 

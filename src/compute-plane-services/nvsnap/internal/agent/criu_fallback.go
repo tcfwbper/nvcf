@@ -16,12 +16,15 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"maps"
+	"math/rand/v2"
 	"os"
 	"path"
 	"path/filepath"
@@ -34,12 +37,14 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
@@ -78,7 +83,7 @@ const (
 	// holding only the compile caches (cachedirAllowed). A capture or rank
 	// without it was written when the cachedir was the pod's HOME and may
 	// hold its credentials: it is never served.
-	cachedirFormat = "compile-caches"
+	cachedirFormat = cachedirlayout.ManifestFormat
 	// cachedirCaptureStale is how long a rank may be capturing before
 	// another pod of it may take it over.
 	cachedirCaptureStale = 30 * time.Minute
@@ -253,9 +258,14 @@ func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int
 		return webhook.CRIUFallback{}, false
 	}
 	fb := webhook.CRIUFallback{Reason: reason}
+	// Seeded only from the generation the record names now: the one gate
+	// of the pod's seed. A rank being captured again, a record of no
+	// generation, or a read that fails starts the pod cold.
 	rec, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
-	if n := strconv.Itoa(ordinal); err == nil && rec.Data["rank."+n] == cachedirComplete && rec.Data["format."+n] == cachedirFormat {
-		fb.Capture = webhook.FallbackCaptureID(key, ordinal)
+	if n := strconv.Itoa(ordinal); err == nil && rec.Data["rank."+n] == cachedirComplete && rec.Data["format."+n] == cachedirFormat && rec.Data["gen."+n] != "" {
+		fb.Capture, fb.Generation = webhook.FallbackCaptureID(key, ordinal), rec.Data["gen."+n]
+	} else if err != nil && !apierrors.IsNotFound(err) {
+		a.log.WithError(err).WithField("criuGroup", key).Warn("CRIU fallback: cannot read the rank record; the pod starts without a capture")
 	}
 	return fb, true
 }
@@ -755,6 +765,11 @@ func (c *criuAutoRestorer) clearGPUShareFailed(ctx context.Context, key, bundle 
 // cachedirAllows reports whether rel (slash-separated, under the
 // cachedir) is in a compile cache (webhook.CachedirCompileDirs, the only
 // subtrees a capture holds) or, for a directory, on the way to one.
+//
+// A seed (nvsnap-helper seed) keeps its generations at the top of the
+// cachedir (cachedirlayout.GenerationRoot), outside every compile cache:
+// nothing of a seed is ever inside one, and a name in a compile cache is
+// the engine's, whatever its prefix.
 func cachedirAllows(rel string, dir bool) bool {
 	for _, a := range webhook.CachedirCompileDirs {
 		if rel == a || strings.HasPrefix(rel, a+"/") || (dir && (rel == "." || strings.HasPrefix(a, rel+"/"))) {
@@ -767,14 +782,25 @@ func cachedirAllows(rel string, dir bool) bool {
 // cachedirManifest is what a cachedir capture holds, under its tree: the
 // regular files with their sizes, the directories (empty ones included)
 // and the symbolic links, which a fetch from another node does not carry.
+//
+// Root is where the capture's engine mounts the cachedir, and Resolved
+// the place each link resolved to there when it was captured
+// (cachedirlayout.ResolveLink), which the seed writes it as.
 type cachedirManifest struct {
-	Format string            `json:"format,omitempty"`
-	Files  []cachedirFile    `json:"files"`
-	Dirs   []string          `json:"dirs,omitempty"`
-	Links  map[string]string `json:"links,omitempty"`
-	Bytes  int64             `json:"bytes"`
-	Node   string            `json:"node,omitempty"`
-	At     time.Time         `json:"capturedAt"`
+	Format   string            `json:"format,omitempty"`
+	Files    []cachedirFile    `json:"files"`
+	Dirs     []string          `json:"dirs,omitempty"`
+	Links    map[string]string `json:"links,omitempty"`
+	Root     string            `json:"root,omitempty"`
+	Resolved map[string]string `json:"resolved,omitempty"`
+	Bytes    int64             `json:"bytes"`
+	Node     string            `json:"node,omitempty"`
+	At       time.Time         `json:"capturedAt"`
+	// Gen is the generation of the manifest this writer wrote (the
+	// digest of the bytes it wrote, cachedirGeneration), carried from the
+	// write: never read back from the directory, which an installer may
+	// have replaced since. Not in the file.
+	Gen string `json:"-"`
 }
 
 type cachedirFile struct {
@@ -782,87 +808,317 @@ type cachedirFile struct {
 	Size int64  `json:"size"`
 }
 
-// claimCachedirRank makes this node the capturer of rank ordinal of key's
-// cachedir: it creates the record or takes the rank over when nobody
-// captured it or its capture went stale. False when another node holds or
-// completed it.
-func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, ordinal int, now time.Time) (bool, error) {
-	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
-	n := strconv.Itoa(ordinal)
-	claim := func(d map[string]string) {
-		d["rank."+n], d["node."+n], d["startedAt."+n] = cachedirCapturing, c.a.config.NodeName, now.UTC().Format(time.RFC3339)
-		delete(d, "bytes."+n)
-		delete(d, "format."+n)
+// checkCachedirManifest is the helper's own check of a manifest
+// (cachedirlayout.CheckManifest): the agent never records or serves as
+// complete a capture that the seed would refuse, such as a compile cache
+// that is a link to another cache.
+func checkCachedirManifest(man cachedirManifest) error {
+	m := cachedirlayout.Manifest{Format: man.Format, Dirs: man.Dirs, Links: man.Links, Root: man.Root, Resolved: man.Resolved}
+	for _, f := range man.Files {
+		m.Files = append(m.Files, cachedirlayout.ManifestFile{Path: f.Path, Size: f.Size})
 	}
-	d := map[string]string{}
-	claim(d)
-	_, err := cms.Create(ctx, &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: cachedirRecordName(key), Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}},
-		Data:       d,
-	}, metav1.CreateOptions{})
-	if err == nil {
-		return true, nil
+	if err := cachedirlayout.CheckManifest(m, cachedirlayout.Consumers()); err != nil {
+		return fmt.Errorf("the seed would refuse this capture: %w", err)
 	}
-	if !apierrors.IsAlreadyExists(err) {
-		return false, err
-	}
-	rec, err := cms.Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
-	if err != nil {
-		return false, err
-	}
-	if rec.Data == nil {
-		rec.Data = map[string]string{}
-	}
-	switch rec.Data["rank."+n] {
-	case cachedirComplete:
-		if rec.Data["format."+n] == cachedirFormat {
-			return false, nil
-		} // else captured when the cachedir was HOME: captured again
-	case cachedirCapturing:
-		started, err := time.Parse(time.RFC3339, rec.Data["startedAt."+n])
-		if err == nil && now.Sub(started) < cachedirCaptureStale {
-			return false, nil
-		}
-	}
-	claim(rec.Data)
-	// The resource version makes the claim a compare-and-swap.
-	if _, err := cms.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
-		if apierrors.IsConflict(err) {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
+	return nil
 }
 
-// endCachedirRank records the end of this node's capture of rank ordinal:
-// complete with its bytes, or released for another pod to capture.
-func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordinal int, bytes int64, ok bool) error {
-	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
-	n := strconv.Itoa(ordinal)
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		rec, err := cms.Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
-		if err != nil {
-			return err
+// cachedirWrite is what a write of a cachedir rank record came to, once
+// settled (writeCachedirRecord).
+type cachedirWrite int
+
+const (
+	// cachedirLanded: the record holds what this writer wrote.
+	cachedirLanded cachedirWrite = iota
+	// cachedirOther: the record holds another writer's state (a takeover),
+	// or nothing of this writer's to write; nothing of this write is there.
+	cachedirOther
+	// cachedirUnknown: whether the write landed is not known within the
+	// bound (the write and every read-back failed). Never a "no".
+	cachedirUnknown
+)
+
+func (w cachedirWrite) String() string {
+	return [...]string{"landed", "other", "unknown"}[w]
+}
+
+// cachedirJudgement is a writer's reading of the record as it is now.
+type cachedirJudgement int
+
+const (
+	judgeLanded cachedirJudgement = iota // what the writer wrote is there
+	judgeWrite                           // the writer's to write: not there yet
+	judgeOther                           // another writer's, or nothing to write
+)
+
+// cachedirWriteAttempts bounds the reads and writes of one record write,
+// and cachedirWriteBackoff, doubled to cachedirWriteBackoffMax, is the wait
+// after a failed one (0.5+1+2+4+8 s: about 15 s of API trouble before an
+// outcome is unknown). cachedirSettleEvery is how often a capturer whose
+// record write is unknown asks again. Not measured: chosen to outlast an
+// API server restart or a dropped connection, not a long outage.
+// A conflict is not an error: another rank's writer changed the record,
+// which tens of ranks of one configuration share. Conflicts have their own
+// budget, cachedirConflictAttempts, each after a jittered wait of up to
+// cachedirConflictWait, as retry.DefaultRetry waited before (10 ms).
+// Variables for tests.
+var (
+	cachedirWriteAttempts    = 6
+	cachedirWriteBackoff     = 500 * time.Millisecond
+	cachedirWriteBackoffMax  = 8 * time.Second
+	cachedirSettleEvery      = time.Minute
+	cachedirConflictAttempts = 64
+	cachedirConflictWait     = 20 * time.Millisecond
+)
+
+// writeCachedirRecord writes key's cachedir rank record by compare-and-swap
+// and settles every write whose outcome is not known by reading the record
+// back: an error from a write is not a "no". The API server may have
+// committed a write whose response was lost (a timeout, a dropped
+// connection, a proxy's 5xx).
+//
+// judge reads the record as it is now (an absent record as empty), told
+// whether a write of this writer may have landed since it was last read
+// (wrote): judgeLanded ends with cachedirLanded, judgeOther with
+// cachedirOther, and judgeWrite has change applied and the record written
+// (created when absent). A conflict reads the record again at once; any
+// other error reads it again after a backoff. After cachedirWriteAttempts
+// reads or writes, the outcome is cachedirUnknown with the last error.
+func (a *Agent) writeCachedirRecord(ctx context.Context, key string, judge func(d map[string]string, wrote bool) cachedirJudgement, change func(d map[string]string)) (cachedirWrite, error) {
+	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+	name := cachedirRecordName(key)
+	var last error
+	wrote, conflicts, absentRead := false, 0, false
+	wait := cachedirWriteBackoff
+	for i := 0; i < cachedirWriteAttempts; i++ {
+		if last != nil {
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				return cachedirUnknown, errors.Join(last, ctx.Err())
+			}
+			wait = min(2*wait, cachedirWriteBackoffMax)
 		}
-		if rec.Data["rank."+n] != cachedirCapturing || rec.Data["node."+n] != c.a.config.NodeName {
-			return nil // taken over
+		rec, err := cms.Get(ctx, name, metav1.GetOptions{})
+		exists := err == nil
+		if apierrors.IsNotFound(err) && wrote && !absentRead {
+			// Absent after a write of this writer that may have landed:
+			// read once more before it is believed.
+			absentRead, last = true, err
+			continue
 		}
-		if ok {
-			rec.Data["rank."+n], rec.Data["bytes."+n] = cachedirComplete, strconv.FormatInt(bytes, 10)
-			rec.Data["format."+n] = cachedirFormat
+		if apierrors.IsNotFound(err) {
+			rec = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}}}
+		} else if err != nil {
+			last = err
+			continue
+		}
+		if rec.Data == nil {
+			rec.Data = map[string]string{}
+		}
+		switch judge(rec.Data, wrote) {
+		case judgeLanded:
+			return cachedirLanded, nil
+		case judgeOther:
+			return cachedirOther, nil
+		}
+		change(rec.Data)
+		if exists {
+			_, err = cms.Update(ctx, rec, metav1.UpdateOptions{})
 		} else {
-			delete(rec.Data, "rank."+n)
-			delete(rec.Data, "node."+n)
-			delete(rec.Data, "startedAt."+n)
+			_, err = cms.Create(ctx, rec, metav1.CreateOptions{})
 		}
-		_, err = cms.Update(ctx, rec, metav1.UpdateOptions{})
-		return err
+		switch {
+		case err == nil:
+			return cachedirLanded, nil
+		case apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err):
+			// Read again soon, on the conflicts' own budget. Not known to
+			// be unwritten: a retried PUT meets its own commit (wrote).
+			wrote, last = true, nil
+			if conflicts++; conflicts >= cachedirConflictAttempts {
+				// A conflict can be committed (a PUT retried by the client
+				// meets its own first commit): one more read judges it
+				// before the write is called contended.
+				if out, ok := a.judgeCachedirRecordOnce(ctx, name, judge); ok {
+					return out, nil
+				}
+				i = cachedirWriteAttempts // out of the loop: unknown
+				continue
+			}
+			i--
+			if cachedirConflictWait > 0 {
+				time.Sleep(time.Duration(rand.Int64N(int64(cachedirConflictWait))))
+			}
+		default:
+			wrote, last = true, err // may have landed: the next read settles it
+		}
+	}
+	if last == nil {
+		// Out of the conflict budget, and the last read did not hold this
+		// write: a judge that knows its own write by what it carries (the
+		// claim's token, the complete's generation) would have settled it.
+		last = fmt.Errorf("%w (%d conflicts)", errCachedirContended, conflicts)
+	}
+	return cachedirUnknown, fmt.Errorf("the write of record %s is not settled after %d attempts: %w", name, cachedirWriteAttempts, last)
+}
+
+// judgeCachedirRecordOnce reads the record once and judges it as a
+// write that may have landed: true with the outcome when the judge
+// settles it (landed or another's), false when the write is still to do
+// or the read failed.
+func (a *Agent) judgeCachedirRecordOnce(ctx context.Context, name string, judge func(d map[string]string, wrote bool) cachedirJudgement) (cachedirWrite, bool) {
+	rec, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, name, metav1.GetOptions{})
+	d := map[string]string{}
+	switch {
+	case err == nil:
+		if rec.Data != nil {
+			d = rec.Data
+		}
+	case !apierrors.IsNotFound(err):
+		return cachedirUnknown, false
+	}
+	switch judge(d, true) {
+	case judgeLanded:
+		return cachedirLanded, true
+	case judgeOther:
+		return cachedirOther, true
+	}
+	return cachedirUnknown, false
+}
+
+// errCachedirContended: a record write ran out of its conflict budget,
+// its last read not holding it. A claim knows its own by its token, so a
+// claim that ends so is not in the record and is asked again
+// (cachedirClaimAgain).
+var errCachedirContended = errors.New("the record changed at every write, none of these landed")
+
+// cachedirClaimAgain: a claim that failed with err may succeed when the
+// pod is asked again: one that ran out of its conflict budget, its token
+// not in the record. A claim not settled otherwise is not, and goes
+// stale if it landed.
+func cachedirClaimAgain(err error) bool {
+	return errors.Is(err, errCachedirContended)
+}
+
+// claimCachedirRank makes this node the capturer of rank ordinal of key's
+// cachedir: it creates the record or takes the rank over when nobody
+// captured it or its capture went stale. It returns the claim's token,
+// which the end of this capture must name (endCachedirRank); "" when
+// another node holds or completed it. A claim whose write is not settled
+// (writeCachedirRecord) is an error: nothing is captured, and a claim
+// that did land goes stale.
+func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, ordinal int, now time.Time) (string, error) {
+	n := strconv.Itoa(ordinal)
+	node, stamp := c.a.config.NodeName, now.UTC().Format(time.RFC3339)
+	// This claim's own token: a claim in the record carrying it is this
+	// claim's, whatever the API answered. A write can be committed and
+	// still come back as a conflict (client-go retries a PUT answered
+	// 5xx with Retry-After, and the retry meets the first one's commit),
+	// so whether this claim wrote is never judged by the answers.
+	nonce := strconv.FormatUint(rand.Uint64(), 16)
+	out, err := c.a.writeCachedirRecord(ctx, key, func(d map[string]string, _ bool) cachedirJudgement {
+		if d["rank."+n] == cachedirCapturing && d["claim."+n] == nonce {
+			return judgeLanded
+		}
+		switch d["rank."+n] {
+		case cachedirComplete:
+			if d["format."+n] == cachedirFormat && d["gen."+n] != "" {
+				return judgeOther
+			} // else captured when the cachedir was HOME, or with no generation (never seeded): captured again
+		case cachedirCapturing:
+			started, err := time.Parse(time.RFC3339, d["startedAt."+n])
+			if err == nil && now.Sub(started) < cachedirCaptureStale {
+				return judgeOther
+			}
+		}
+		return judgeWrite
+	}, func(d map[string]string) {
+		d["rank."+n], d["node."+n], d["startedAt."+n], d["claim."+n] = cachedirCapturing, node, stamp, nonce
+		delete(d, "bytes."+n)
+		delete(d, "format."+n)
+		delete(d, "gen."+n)
+	})
+	if out == cachedirUnknown {
+		return "", fmt.Errorf("claim rank %d: %w", ordinal, err)
+	}
+	if out != cachedirLanded {
+		return "", nil
+	}
+	return nonce, nil
+}
+
+// cachedirClaimHeld is nil while the rank is still capturing under this
+// writer's claim (token): a claim gone stale may have been taken over,
+// and the other writer's capture finished, while this writer waited.
+func (c *criuAutoRestorer) cachedirClaimHeld(ctx context.Context, key string, ordinal int, token string) error {
+	rec, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("%w: read the rank record: %v", errCachedirRetry, err)
+	}
+	if n := strconv.Itoa(ordinal); token == "" || rec.Data["rank."+n] != cachedirCapturing || rec.Data["claim."+n] != token {
+		return errCachedirNotOwner
+	}
+	return nil
+}
+
+// errCachedirNotOwner: the rank is no longer this writer's claim.
+var errCachedirNotOwner = errors.New("the rank is no longer this writer's claim; nothing is written")
+
+// endCachedirRank records the end of the capture of rank ordinal that
+// claimed it with token (claimCachedirRank): complete with its bytes and
+// generation (the digest of its manifest, cachedirGeneration), or
+// released for another pod to capture. Only the claim holding token is
+// ended: a later claim of the rank, of this node or another, is not this
+// capture's, and a delayed end never writes through it. The write is
+// settled by reading the record back (writeCachedirRecord):
+//   - cachedirLanded: complete, the record holds this claim with gen; a
+//     release, the rank no longer holds this claim;
+//   - cachedirOther: the rank was taken over; nothing is recorded, and the
+//     capture is not the rank's;
+//   - cachedirUnknown (with err): not known. Asked again, it settles: a
+//     record that already says what this end writes is cachedirLanded.
+func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordinal int, token string, bytes int64, gen string, ok bool) (cachedirWrite, error) {
+	n := strconv.Itoa(ordinal)
+	return c.a.writeCachedirRecord(ctx, key, func(d map[string]string, wrote bool) cachedirJudgement {
+		mine := token != "" && d["claim."+n] == token
+		switch {
+		case ok && mine && d["rank."+n] == cachedirComplete && d["format."+n] == cachedirFormat && d["gen."+n] == gen:
+			return judgeLanded
+		case mine && d["rank."+n] == cachedirCapturing:
+			return judgeWrite
+		case !ok && wrote && !mine:
+			return judgeLanded
+		}
+		return judgeOther
+	}, func(d map[string]string) {
+		if ok {
+			d["rank."+n], d["bytes."+n] = cachedirComplete, strconv.FormatInt(bytes, 10)
+			d["format."+n] = cachedirFormat
+			if gen != "" {
+				d["gen."+n] = gen
+			} else {
+				delete(d, "gen."+n)
+			}
+			return
+		}
+		delete(d, "rank."+n)
+		delete(d, "node."+n)
+		delete(d, "startedAt."+n)
+		delete(d, "claim."+n)
+		delete(d, "gen."+n)
 	})
 }
 
 // cachedirSource is the host path, in the agent's view, of a pod's
-// cachedir emptyDir.
+// cachedir emptyDir: its root, which a container of the pod mounts whole.
+// Every subPath mount of the volume must be a view of a whole mount in its
+// own container (the webhook's cachedir/<sub> mounts, cacheDirSubdirMounts):
+// one that is not (an engine mounting a subtree of the volume as its
+// cachedir, whatever a sidecar mounts) is not the tree the seed and the env
+// follow, and the volume is not read. Nor is it read when a container
+// mounts anything else under a whole mount of it (rootfsonly.Unshadowed,
+// the rule of election, capture and seed): the container does not see
+// the volume's tree there, and the capture would hold what it never read.
 func cachedirSource(pod *corev1.Pod) (string, error) {
 	for i := range pod.Spec.Volumes {
 		v := &pod.Spec.Volumes[i]
@@ -872,9 +1128,60 @@ func cachedirSource(pod *corev1.Pod) (string, error) {
 		if v.EmptyDir == nil {
 			return "", fmt.Errorf("volume %s is not an emptyDir", v.Name)
 		}
+		mounted, whole := false, false
+		for _, c := range pod.Spec.Containers {
+			var wholes []string
+			for _, vm := range c.VolumeMounts {
+				if vm.Name == v.Name && vm.SubPath == "" && vm.SubPathExpr == "" {
+					wholes = append(wholes, path.Clean(vm.MountPath))
+					if !rootfsonly.Unshadowed(c.VolumeMounts, v.Name, "", vm.MountPath) {
+						return "", fmt.Errorf("volume %s is mounted at %s in %s with another mount under it", v.Name, vm.MountPath, c.Name)
+					}
+				}
+			}
+			for _, vm := range c.VolumeMounts {
+				if vm.Name != v.Name {
+					continue
+				}
+				mounted, whole = true, whole || vm.SubPath == "" && vm.SubPathExpr == ""
+				if vm.SubPath == "" && vm.SubPathExpr == "" {
+					continue
+				}
+				if vm.SubPathExpr != "" || !slices.ContainsFunc(wholes, func(w string) bool { return path.Join(w, vm.SubPath) == path.Clean(vm.MountPath) }) {
+					return "", fmt.Errorf("volume %s is mounted at %s in %s as a subtree, not as a view of the whole volume", v.Name, vm.MountPath, c.Name)
+				}
+			}
+		}
+		if mounted && !whole {
+			return "", fmt.Errorf("volume %s is mounted only at subPaths", v.Name)
+		}
 		return filepath.Join(cachedirPodsRoot, string(pod.UID), "volumes", "kubernetes.io~empty-dir", v.Name), nil
 	}
 	return "", fmt.Errorf("the pod has no %s volume", webhook.CacheDirVolumeName)
+}
+
+// cachedirMountRoot is where the engine sees the cachedir volume's root:
+// the path of the GPU container's whole mount of it, or of the first
+// container's that has one; "" when no container mounts it whole (none
+// reads it through a link then). A link of the capture is resolved as the
+// engine resolves it, from there (cachedirlayout.ResolveLink).
+func cachedirMountRoot(pod *corev1.Pod) string {
+	main := gpuContainer(pod)
+	at := ""
+	for _, c := range pod.Spec.Containers {
+		for _, vm := range c.VolumeMounts {
+			if vm.Name != webhook.CacheDirVolumeName || vm.SubPath != "" || vm.SubPathExpr != "" || !path.IsAbs(vm.MountPath) {
+				continue
+			}
+			if c.Name == main {
+				return path.Clean(vm.MountPath)
+			}
+			if at == "" {
+				at = path.Clean(vm.MountPath)
+			}
+		}
+	}
+	return at
 }
 
 // considerFallbackCapture captures the cachedir of a fallback pod's rank
@@ -909,13 +1216,18 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	}
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": key, "rank": ordinal})
 	rec, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
-	if n := strconv.Itoa(ordinal); err == nil && rec.Data["rank."+n] == cachedirComplete && rec.Data["format."+n] == cachedirFormat {
-		return false, nil // another pod of the rank was captured
+	if n := strconv.Itoa(ordinal); err == nil && rec.Data["rank."+n] == cachedirComplete && rec.Data["format."+n] == cachedirFormat && rec.Data["gen."+n] != "" {
+		// Another pod of the rank was captured (a rank complete with no
+		// generation is never seeded, so it is captured again). Asked again on the pod's
+		// next event: a capture found unusable on read is released
+		// (invalidateCachedirCapture), and this pod may then capture it.
+		return true, nil
 	}
 	src, err := cachedirSource(pod)
 	if err != nil {
 		return false, err
 	}
+	at := cachedirMountRoot(pod)
 	select {
 	case <-time.After(cachedirWarmup):
 	case <-ctx.Done():
@@ -934,19 +1246,38 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		log.Info("CRIU fallback: the cachedir is still changing; capturing on a later event")
 		return true, err
 	}
+	checkedFiles, err := cachedirlayout.BeforeCheck(ctx, src)
+	if err != nil {
+		return !errors.Is(err, cachedirlayout.ErrCredentialAlias), err
+	}
 	if denied, derr := c.a.cachedirDenials(ctx, pod); derr != nil {
 		return true, derr
 	} else if len(denied) > 0 {
 		log.WithField("env", denialNames(denied)).Warn("CRIU fallback: the pod points env into the cachedir where a credential may be kept; not capturing it")
 		return false, nil
 	}
-	ok, err := c.claimCachedirRank(ctx, key, ordinal, time.Now())
-	if err != nil || !ok {
-		return false, err
+	token, err := c.claimCachedirRank(ctx, key, ordinal, time.Now())
+	if err != nil || token == "" {
+		// A claim that lost every race on the shared record wrote
+		// nothing: the pod is asked again on a later event.
+		return cachedirClaimAgain(err), err
 	}
 	id := webhook.FallbackCaptureID(key, ordinal)
+	afterCachedirClaim(key)
 	start := time.Now()
-	man, err := c.a.writeCachedirCapture(src, id, func() error {
+	release := func(why string) {
+		// Unknown: a release that did not land leaves the rank capturing
+		// until it goes stale (cachedirCaptureStale) and is claimed again.
+		if out, err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, token, 0, "", false); out == cachedirUnknown {
+			log.WithError(err).Warn("CRIU fallback: cannot release the rank " + why)
+		}
+	}
+	// Written, not marked: the generation is recorded first, and only a
+	// generation the record names is ever marked ready (S3).
+	man, err := c.a.writeCheckedCachedirCapture(src, at, id, checkedFiles, func() error {
+		if err := c.cachedirClaimHeld(ctx, key, ordinal, token); err != nil {
+			return err
+		}
 		if denied, derr := c.a.cachedirDenials(ctx, pod); derr != nil {
 			return derr
 		} else if len(denied) > 0 {
@@ -954,15 +1285,51 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		}
 		return nil
 	})
-	if err == nil {
-		err = c.a.markCachedirReady(id)
-	}
 	if err != nil {
 		c.observeCachedirCapture(ctx, pod, 0, err, time.Since(start), log)
-		if endErr := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, false); endErr != nil {
-			log.WithError(endErr).Warn("CRIU fallback: cannot release the rank")
-		}
+		release("")
 		return errors.Is(err, errCachedirChanged) || errors.Is(err, errCachedirRetry), err
+	}
+	// The rank is recorded complete only with the generation this writer
+	// wrote, carried from its write (man.Gen): the directory may hold
+	// another by now (a fetch installed between the write and here), and
+	// a release judged on another generation must never match it.
+	gen := man.Gen
+	if err := beforeCachedirRecord(id); err != nil || gen == "" {
+		c.a.dropUnmarkedCachedir(id, gen)
+		release("claim")
+		return true, fmt.Errorf("the capture's generation is not known (%q): %w", gen, err)
+	}
+	// An error from the record write is not a "no" (writeCachedirRecord):
+	// a write whose outcome stays unknown keeps the capture, unmarked, and
+	// is asked again until it settles. Only a takeover drops it. Meanwhile
+	// a pod of this node admitted with gen has it marked by the held path
+	// (publishHeldCachedir), which marks only the generation the record
+	// names.
+	end, err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, token, man.Bytes, gen, true)
+	for end == cachedirUnknown {
+		log.WithError(err).WithField("capture", id).Warn("CRIU fallback: not known whether the rank is recorded complete; the capture is kept unmarked and the record asked again")
+		cachedirRecordUnsettled(id, gen)
+		select {
+		case <-time.After(cachedirSettleEvery):
+		case <-ctx.Done():
+			return false, fmt.Errorf("record the rank complete: %w", errors.Join(err, ctx.Err()))
+		}
+		end, err = c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, token, man.Bytes, gen, true)
+	}
+	if end == cachedirOther {
+		// Not the rank's: never marked, and gone from the node.
+		c.a.dropUnmarkedCachedir(id, gen)
+		log.WithField("capture", id).Info("CRIU fallback: the rank was taken over while it was captured; the capture is dropped")
+		return false, nil
+	}
+	if err := c.a.publishCachedirOf(id, gen); err != nil {
+		// Recorded but not markable here: released, for another pod (or
+		// this one once it is forgotten) to capture. Not asked again: a
+		// failure that lasts would rewrite the whole cachedir on every
+		// event of the pod.
+		c.a.invalidateCachedirCapture(id, gen, err)
+		return false, fmt.Errorf("mark the capture ready: %w", err)
 	}
 	if c.a.config.CatalogURL != "" {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -973,14 +1340,48 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		}
 		cancel()
 	}
-	if err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, man.Bytes, true); err != nil {
-		return false, fmt.Errorf("record the rank complete: %w", err)
-	}
 	log.WithFields(logrus.Fields{"capture": id, "bytes": man.Bytes, "files": len(man.Files), "elapsed": time.Since(start).Round(time.Millisecond)}).
 		Info("CRIU fallback: captured the rank's cachedir")
 	c.observeCachedirCapture(ctx, pod, man.Bytes, nil, time.Since(start), log)
 	return false, nil
 }
+
+// publishCachedirOf marks capture id ready on this node with generation
+// gen, the one its writer wrote and its rank record names, under the
+// capture's directory lock; a directory holding anything else is refused
+// (publishCachedirLocked).
+func (a *Agent) publishCachedirOf(id, gen string) error {
+	defer lockCachedirDir(id)()
+	return a.publishCachedirLocked(id, gen)
+}
+
+// dropUnmarkedCachedir removes what this node's writer put in capture id's
+// directory, under its lock, if it is still generation gen, the one the
+// writer wrote ("" for any: a write that left no manifest): a capture its
+// rank never recorded.
+func (a *Agent) dropUnmarkedCachedir(id, gen string) {
+	defer lockCachedirDir(id)()
+	dir := filepath.Join(a.config.CheckpointDir, id)
+	if held, err := cachedirGeneration(dir); gen != "" && (err != nil || held != gen) {
+		return
+	}
+	if err := a.withdrawCachedirReady(id); err != nil {
+		return
+	}
+	dropCachedirContent(dir)
+}
+
+// beforeCachedirRecord runs between a capture's write and its record; a
+// test makes it fail, takes the rank over, or installs a fetch there.
+var beforeCachedirRecord = func(string) error { return nil }
+
+// afterCachedirClaim is a test hook: the claim of key's rank has landed.
+var afterCachedirClaim = func(string) {}
+
+// cachedirRecordUnsettled runs each time a capturer's record write of
+// generation gen of capture id is unknown, before it asks again; a test
+// looks at the node then.
+var cachedirRecordUnsettled = func(id, gen string) {}
 
 // treeSignature summarizes a tree for the settle check: its entries,
 // bytes and latest modification or status change.
@@ -1015,14 +1416,51 @@ func treeSignature(root string) (string, error) {
 // can write src while it is read, so it is read through an os.Root: no
 // path resolves outside it. Its symbolic links are recorded in the
 // manifest only, never made in the checkpoint directory, which the peers
-// serve; the seed makes them in the pod's own cachedir.
+// serve; the seed makes them in the pod's own cachedir. Each is recorded
+// with the place the kernel resolves it to from where it is, the cachedir
+// mounted at at (the engine's path of it, cachedirMountRoot).
 //
 // What it holds is decided by identity, not by name: no file with more
 // than one link (it may be a credential anywhere in the volume). safe is
 // asked again once the copy is done; an error from it, or a tree that
 // changed while it was copied, keeps nothing; nil asks nothing more.
-func (a *Agent) writeCachedirCapture(src, id string, safe func() error) (cachedirManifest, error) {
-	man, err := a.copyCachedirCapture(src, id, safe)
+// It holds the capture's directory lock (cachedir_fetch.go) and marks
+// nothing ready: captureCachedir does both.
+func (a *Agent) writeCachedirCapture(src, at, id string, safe func() error) (cachedirManifest, error) {
+	return a.writeCheckedCachedirCapture(src, at, id, nil, safe)
+}
+
+func (a *Agent) writeCheckedCachedirCapture(src, at, id string, files cachedirlayout.Files, safe func() error) (cachedirManifest, error) {
+	defer lockCachedirDir(id)()
+	return a.writeCachedirCaptureLocked(src, at, id, files, safe)
+}
+
+// writeCachedirCaptureLocked is writeCachedirCapture under the capture's
+// directory lock, which the caller holds.
+func (a *Agent) writeCachedirCaptureLocked(src, at, id string, files cachedirlayout.Files, safe func() error) (cachedirManifest, error) {
+	// Judged under the lock before anything is withdrawn: a writer whose
+	// claim was taken over while it waited (another writer's capture may
+	// be in the directory by now) removes nothing.
+	var refusal error
+	if safe != nil {
+		refusal = safe()
+		if errors.Is(refusal, errCachedirNotOwner) || errors.Is(refusal, errCachedirRetry) {
+			return cachedirManifest{}, refusal
+		}
+	}
+	// The capture it replaces goes, its ready marker first: a marker that
+	// stays keeps the capture it names, and nothing is captured.
+	if err := a.withdrawCachedirReady(id); err != nil {
+		return cachedirManifest{}, errors.Join(refusal, fmt.Errorf("withdraw the ready marker: %w", err))
+	}
+	if refusal != nil {
+		// The owner still retires the old capture. Never start a new
+		// copy: the process pointing to a credential may exit before
+		// the final check, leaving the credential in the tree.
+		dropCachedirContent(filepath.Join(a.config.CheckpointDir, id))
+		return cachedirManifest{}, refusal
+	}
+	man, err := a.copyCachedirCapture(src, at, id, files, safe)
 	if err != nil {
 		// Nothing of a refused or failed capture stays on the node.
 		dir := filepath.Join(a.config.CheckpointDir, id)
@@ -1032,9 +1470,10 @@ func (a *Agent) writeCachedirCapture(src, id string, safe func() error) (cachedi
 	return man, err
 }
 
-// copyCachedirCapture is writeCachedirCapture but for the removal of what
-// it copied when it fails.
-func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedirManifest, error) {
+// copyCachedirCapture is writeCachedirCapture but for the withdrawal of
+// the ready marker before it and the removal of what it copied when it
+// fails.
+func (a *Agent) copyCachedirCapture(src, at, id string, files cachedirlayout.Files, safe func() error) (cachedirManifest, error) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
 	_ = os.Remove(filepath.Join(dir, cachedirManifestFile))
@@ -1050,12 +1489,15 @@ func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedir
 	// was judged safe before it is what is copied.
 	before, err := treeState(src)
 	if err != nil {
-		return cachedirManifest{}, err
+		return cachedirManifest{}, vanishedIsChanged(err)
 	}
-	man := cachedirManifest{Format: cachedirFormat, Links: map[string]string{}, Node: a.config.NodeName, At: time.Now().UTC()}
+	man := cachedirManifest{Format: cachedirFormat, Links: map[string]string{}, Root: at, Resolved: map[string]string{},
+		Node: a.config.NodeName, At: time.Now().UTC()}
 	beforeCachedirWalk()
 	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
-		if dir := d != nil && d.IsDir(); !cachedirAllows(rel, dir) {
+		// A credential file a tool keeps is never captured, wherever it is
+		// (cachedirlayout.CredentialFile): a login sets no env to judge.
+		if dir := d != nil && d.IsDir(); !cachedirAllows(rel, dir) || rel != "." && cachedirlayout.CredentialFile(rel) {
 			if dir {
 				return fs.SkipDir
 			}
@@ -1067,6 +1509,9 @@ func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedir
 		info, err := root.Lstat(rel)
 		if err != nil {
 			return err
+		}
+		if !files.Unchanged(rel, info) {
+			return nil
 		}
 		dst := filepath.Join(tree, filepath.FromSlash(rel))
 		switch {
@@ -1083,6 +1528,14 @@ func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedir
 				return err
 			}
 			man.Links[rel] = target
+			// What the kernel resolves it to in the engine's view, read
+			// now on the live tree: the one meaning the seed gives it.
+			if at == "" {
+				return nil
+			}
+			if r, ok := cachedirlayout.ResolveLink(root, at, rel); ok {
+				man.Resolved[rel] = r
+			}
 			return nil
 		case info.Mode().IsRegular():
 			n, err := copyConfinedFile(root, rel, dst, info)
@@ -1101,7 +1554,7 @@ func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedir
 		return nil
 	})
 	if err != nil {
-		return cachedirManifest{}, err
+		return cachedirManifest{}, vanishedIsChanged(err)
 	}
 	if after, serr := treeState(src); serr != nil || !maps.Equal(after, before) {
 		return cachedirManifest{}, errors.Join(errCachedirChanged, serr)
@@ -1111,6 +1564,9 @@ func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedir
 			return cachedirManifest{}, serr
 		}
 	}
+	if err := checkCachedirManifest(man); err != nil {
+		return cachedirManifest{}, err
+	}
 	b, err := json.Marshal(man)
 	if err != nil {
 		return cachedirManifest{}, err
@@ -1119,7 +1575,12 @@ func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedir
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		return cachedirManifest{}, err
 	}
-	return man, os.Rename(tmp, filepath.Join(dir, cachedirManifestFile))
+	if err := os.Rename(tmp, filepath.Join(dir, cachedirManifestFile)); err != nil {
+		return cachedirManifest{}, err
+	}
+	sum := sha256.Sum256(b)
+	man.Gen = hex.EncodeToString(sum[:])
+	return man, nil
 }
 
 // entryState is what treeState records of one entry: any change to it
@@ -1140,6 +1601,7 @@ func treeState(root string) (map[string]entryState, error) {
 		if err != nil {
 			return err
 		}
+		onCachedirStateEntry(p)
 		info, err := d.Info()
 		if err != nil {
 			return err
@@ -1149,8 +1611,15 @@ func treeState(root string) (map[string]entryState, error) {
 			e.ctime = st.Ctim.Nano()
 		}
 		if info.Mode()&fs.ModeSymlink != 0 {
+			rel, err := filepath.Rel(root, p)
+			if err != nil {
+				return err
+			}
 			if e.target, err = os.Readlink(p); err != nil {
 				return err
+			}
+			if cachedirlayout.CredentialLink(filepath.ToSlash(rel), e.target) {
+				return cachedirlayout.ErrCredentialAlias
 			}
 		}
 		out[p] = e
@@ -1163,9 +1632,22 @@ func treeState(root string) (map[string]entryState, error) {
 // nothing is captured, and a later event tries again.
 var errCachedirChanged = report.Sentinel(report.NewCode("CACHEDIR_CHANGED"), report.Msg("the cachedir changed while it was captured"))
 
+// vanishedIsChanged makes err, when an entry it names no longer exists (the
+// engine deleted it while the tree was read), a tree that changed.
+func vanishedIsChanged(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return errors.Join(errCachedirChanged, err)
+	}
+	return err
+}
+
 // beforeCachedirWalk runs between the resolution of the denied paths and
 // the walk; a test hook.
 var beforeCachedirWalk = func() {}
+
+// onCachedirStateEntry runs as treeState reaches each entry, before it
+// reads the entry; a test hook.
+var onCachedirStateEntry = func(string) {}
 
 // cachedirProcRoot lists the node's processes; "" is the host's /proc
 // (/host/proc when the agent mounts it there). A variable for tests.
@@ -1199,12 +1681,23 @@ func procRootForCachedir() string {
 // asked about now is errCachedirRetry: neither judged nor denied.
 func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) ([]webhook.CachedirDenial, error) {
 	out := webhook.CachedirEnvDenied(pod)
+	type launcher struct {
+		cwd string
+		env []corev1.EnvVar
+	}
+	launchers := map[string]launcher{}
+	m := webhook.Mutator{Kube: a.kubeClient}
 	unseen := map[string]bool{}
 	for _, cs := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
 		for i := range cs {
 			c := &cs[i]
 			if len(webhook.CachedirMounts(c)) > 0 {
 				unseen[c.Name] = len(c.EnvFrom) > 0 || slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.ValueFrom != nil })
+				denied, paths := m.CachedirLauncherPaths(ctx, pod.Namespace, c)
+				launchers[c.Name] = launcher{cwd: c.WorkingDir, env: paths}
+				if unseen[c.Name] {
+					out = append(out, denied...)
+				}
 			}
 		}
 	}
@@ -1251,14 +1744,14 @@ func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) ([]webhook
 				name = n
 			}
 		}
-		mounts, sees, err := processMounts(dir, uid)
+		mounts, cacheIDs, err := processMounts(dir, uid)
 		switch {
 		case ended(err):
 			continue
 		case err != nil:
 			out = append(out, webhook.CachedirDenial{Name: "(a process of the pod unreadable)", Path: "."})
 			continue
-		case !sees:
+		case len(cacheIDs) == 0:
 			continue // the sandbox, or a container without the cachedir
 		case name == "":
 			out = append(out, webhook.CachedirDenial{Name: "(a process of a container the pod does not name)", Path: "."})
@@ -1280,7 +1773,19 @@ func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) ([]webhook
 			}
 		}
 		unseen[name] = false
+		// An exec can clear the credential env and change directory.
+		// Resolve only this container's original paths in its own root.
+		start := launchers[name]
+		if start.cwd == "" {
+			start.cwd = cwd
+		}
+		if key := cachedirCredentialAlias(dir, start.cwd, mounts, cacheIDs, start.env); key != "" {
+			out = append(out, webhook.CachedirDenial{Name: key, Path: "(launcher credential alias or unresolved path)"})
+		}
 		out = append(out, webhook.CachedirJudge(mounts, env, cwd)...)
+		if key := cachedirCredentialAlias(dir, cwd, mounts, cacheIDs, env); key != "" {
+			out = append(out, webhook.CachedirDenial{Name: key, Path: "(credential alias or unresolved path)"})
+		}
 	}
 	for name, u := range unseen {
 		if u {
@@ -1288,6 +1793,28 @@ func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) ([]webhook
 		}
 	}
 	return out, nil
+}
+
+// cachedirCapturePrecheck is the rootfs capture watcher's judgement of a
+// pod's cachedir before its capture (rootfsonly.Watcher.Precheck), the
+// fallback capture's own (cachedirDenials): a pod pointing env into the
+// cachedir where a credential may be kept, as the spec sets it or as its
+// processes run with it (a Secret, a ConfigMap through envFrom), is not
+// captured, and not asked again; one that cannot be judged now is asked
+// again on a later event. So is a cachedir the workload pre-wired as a
+// volume of another name: the check judges the cachedir volume by name.
+func (a *Agent) cachedirCapturePrecheck(ctx context.Context, pod *corev1.Pod) (again bool, err error) {
+	if cls, ok := rootfsonly.CachedirVolume(&pod.Spec, 0, a.config.RootfsCapture.PodCacheDir); ok && cls.Name != webhook.CacheDirVolumeName {
+		return false, fmt.Errorf("the cachedir is the pod's own volume %q, which the credential check does not judge; not capturing it", cls.Name)
+	}
+	denied, err := a.cachedirDenials(ctx, pod)
+	if err != nil {
+		return errors.Is(err, errCachedirRetry), err
+	}
+	if len(denied) > 0 {
+		return false, fmt.Errorf("the pod points %v into the cachedir where a credential may be kept; not capturing it", denialNames(denied))
+	}
+	return false, nil
 }
 
 // errCachedirRetry is a judgment that could not be made now (the API did
@@ -1304,21 +1831,82 @@ func ended(err error) bool {
 // of the pod with uid (its source the volume's directory or one under it)
 // as the cachedir volume at its subtree, and every other mount as another
 // volume, so the deepest mount holding a path decides where it lands.
-// sees reports a mount of the cachedir.
-func processMounts(dir, uid string) (mounts []corev1.VolumeMount, sees bool, err error) {
+// cacheIDs holds the mount IDs of those cachedir mounts, including subpaths.
+func processMounts(dir, uid string) (mounts []corev1.VolumeMount, cacheIDs map[string]bool, err error) {
 	b, err := os.ReadFile(filepath.Join(dir, "mountinfo")) //nolint:gosec // a /proc entry of the node
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	want := "/" + uid + "/volumes/kubernetes.io~empty-dir/" + webhook.CacheDirVolumeName
 	for _, e := range parseMountinfo(string(b)) {
 		vm := corev1.VolumeMount{Name: "(other)", MountPath: e.MountPoint}
 		if _, sub, ok := strings.Cut(e.Root+"/", want+"/"); ok {
-			vm.Name, vm.SubPath, sees = webhook.CacheDirVolumeName, strings.TrimSuffix(sub, "/"), true
+			vm.Name, vm.SubPath = webhook.CacheDirVolumeName, strings.TrimSuffix(sub, "/")
+			if cacheIDs == nil {
+				cacheIDs = make(map[string]bool)
+			}
+			cacheIDs[e.ID] = true
 		}
 		mounts = append(mounts, vm)
 	}
-	return mounts, sees, nil
+	return mounts, cacheIDs, nil
+}
+
+// cachedirCredentialAlias supplements the lexical check. An external
+// symlink can place an arbitrary credential filename inside the volume.
+// Resolve in this process's root and compare mount IDs, not devices: a
+// private mount over the cache can share its device. Never read the file
+// or expose the value. Only processes with login paths need a root fd.
+func cachedirCredentialAlias(dir, cwd string, mounts []corev1.VolumeMount, cacheIDs map[string]bool, env []corev1.EnvVar) string {
+	root := -1
+	defer func() {
+		if root >= 0 {
+			_ = unix.Close(root)
+		}
+	}()
+	for i := range env {
+		key := env[i].Name
+		paths := webhook.CachedirLoginPaths(mounts, cwd, key, env[i].Value)
+		if len(paths) == 0 {
+			continue
+		}
+		if root < 0 {
+			var err error
+			root, err = unix.Open(filepath.Join(dir, "root"), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if ended(err) {
+				return "" // the process exited
+			}
+			if err != nil {
+				return key
+			}
+		}
+		for _, p := range paths {
+			if p == "" {
+				continue
+			}
+			if !filepath.IsAbs(p) {
+				// Join would collapse link/.. before the kernel follows link.
+				p = cwd + "/" + p
+			}
+			fd, err := unix.Openat2(root, p, &unix.OpenHow{
+				Flags:   unix.O_PATH | unix.O_CLOEXEC,
+				Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
+			})
+			if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
+				continue // no credential file exists here
+			}
+			if err != nil {
+				return key
+			}
+			var st unix.Statx_t
+			err = unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID, &st)
+			_ = unix.Close(fd)
+			if err != nil || st.Mask&unix.STATX_MNT_ID == 0 || cacheIDs[strconv.FormatUint(st.Mnt_id, 10)] {
+				return key
+			}
+		}
+	}
+	return ""
 }
 
 // denialNames are the env names of denied, never their values.
@@ -1343,7 +1931,9 @@ func inodeOf(fi os.FileInfo) inode {
 
 // copyConfinedFile copies rel, opened through root without blocking on
 // anything but a regular file, to dst; it returns the bytes copied, -1
-// when what was opened is not a regular file of one link.
+// when what was opened is not a regular file of one link. The copy is
+// written beside dst and renamed onto it: a reader of dst sees the file
+// that was there or the whole copy, never a partial one.
 func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo) (int64, error) {
 	in, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
 	if err != nil {
@@ -1357,32 +1947,54 @@ func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo) (int64, 
 	if sys, ok := st.Sys().(*syscall.Stat_t); !st.Mode().IsRegular() || !ok || sys.Nlink != 1 {
 		return -1, nil
 	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
+	// A short name of its own: dst's name may be as long as names go.
+	out, err := os.CreateTemp(filepath.Dir(dst), ".nvsnap-*")
 	if err != nil {
 		return 0, err
 	}
 	n, err := io.Copy(out, in)
+	midCachedirFileCopy(dst)
+	if err == nil {
+		err = out.Chmod(capturedPerm(info))
+	}
 	if cerr := out.Close(); err == nil {
 		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(out.Name(), dst)
+	}
+	if err != nil {
+		_ = os.Remove(out.Name())
 	}
 	return n, err
 }
 
-// keepOwner gives dst the owner and mode src had; best effort, as the seed
-// opens the copy to the engine's user anyway.
+// midCachedirFileCopy runs in copyConfinedFile once a file's bytes are
+// written, before the copy takes dst's place; tests set it.
+var midCachedirFileCopy = func(string) {}
+
+// capturedPerm is the mode a capture gives a copy of info: its
+// permissions, never writable by group or others (a pod's cache may have
+// them; the capture on the node is not opened to every writer).
+func capturedPerm(info os.FileInfo) os.FileMode {
+	return info.Mode().Perm() &^ 0o022
+}
+
+// keepOwner gives dst the owner and mode src had, past capturedPerm; best
+// effort, as the seed opens the copy to the engine's user anyway.
 func keepOwner(dst string, info os.FileInfo) {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		_ = os.Lchown(dst, int(st.Uid), int(st.Gid))
 	}
 	if info.Mode()&os.ModeSymlink == 0 {
-		_ = os.Chmod(dst, info.Mode().Perm())
+		_ = os.Chmod(dst, capturedPerm(info))
 	}
 }
 
 // readCachedirManifest returns the manifest of capture dir.
 func readCachedirManifest(dir string) (cachedirManifest, error) {
 	var man cachedirManifest
-	b, err := os.ReadFile(filepath.Join(dir, cachedirManifestFile))
+	b, err := readManifestFile(filepath.Join(dir, cachedirManifestFile))
 	if err != nil {
 		return man, err
 	}
@@ -1403,22 +2015,28 @@ func validCachedirCapture(dir string) (cachedirManifest, error) {
 	if man.Format != cachedirFormat {
 		return man, errors.New("a capture from when the cachedir was HOME, which may hold credentials")
 	}
+	// Nor a credential file, which every seed refuses (a capture from
+	// before they were left out): not valid, so it is recaptured.
+	allows := func(p string, dir bool) bool { return cachedirAllows(p, dir) && !cachedirlayout.CredentialFile(p) }
 	sizes := make(map[string]int64, len(man.Files))
 	for _, f := range man.Files {
-		if !cachedirAllows(f.Path, false) {
-			return man, fmt.Errorf("%s is outside the compile caches", f.Path)
+		if !allows(f.Path, false) {
+			return man, fmt.Errorf("%s is outside the compile caches or a credential file", f.Path)
 		}
 		sizes[f.Path] = f.Size
 	}
 	for l := range man.Links {
-		if !cachedirAllows(l, false) {
-			return man, fmt.Errorf("%s is outside the compile caches", l)
+		if !allows(l, false) {
+			return man, fmt.Errorf("%s is outside the compile caches or a credential file", l)
 		}
 	}
 	for _, d := range man.Dirs {
-		if !cachedirAllows(d, true) {
-			return man, fmt.Errorf("%s is outside the compile caches", d)
+		if !allows(d, true) {
+			return man, fmt.Errorf("%s is outside the compile caches or a credential file", d)
 		}
+	}
+	if err := checkCachedirManifest(man); err != nil {
+		return man, err
 	}
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
 	seen := 0
@@ -1474,14 +2092,25 @@ func (a *Agent) cachedirReadyDir(id string) string {
 	return filepath.Join(a.config.CheckpointDir, webhook.FallbackReadySubdir, id)
 }
 
-// markCachedirReady tells the pods seeded from capture id on this node
-// that it is whole.
-func (a *Agent) markCachedirReady(id string) error {
-	dir := a.cachedirReadyDir(id)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+// withdrawCachedirReady removes capture id's ready marker on this node.
+func (a *Agent) withdrawCachedirReady(id string) error {
+	if err := os.Remove(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, webhook.FallbackReadyFile), nil, 0o644)
+	return nil
+}
+
+// markCachedirReady tells the pods seeded from capture id on this node
+// that the generation its directory holds is whole, once it is checked to
+// be (publishCachedirLocked). Tests only: the agent marks the generation
+// it wrote or installed, never one read back.
+func (a *Agent) markCachedirReady(id string) error {
+	defer lockCachedirDir(id)()
+	gen, err := cachedirGeneration(filepath.Join(a.config.CheckpointDir, id))
+	if err != nil {
+		return err
+	}
+	return a.publishCachedirLocked(id, gen)
 }
 
 // considerFallbackFetch brings the capture a pod is seeded from to this
@@ -1500,17 +2129,20 @@ func (c *criuAutoRestorer) considerFallbackFetch(ctx context.Context, pod *corev
 		log.WithError(err).Warn("CRIU fallback: the pod names a capture that is not its own rank's; not fetching it")
 		return
 	}
-	if _, err := os.Stat(filepath.Join(c.a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err == nil {
-		if completeCachedirCapture(filepath.Join(c.a.config.CheckpointDir, id)) == nil {
-			return
+	// Ready only when the marker names the generation (the helper seeds
+	// nothing else): an empty legacy marker is repaired by the fetch.
+	if marked, err := os.ReadFile(filepath.Join(c.a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err == nil { //nolint:gosec // the agent's own ready directory
+		dir := filepath.Join(c.a.config.CheckpointDir, id)
+		if _, err := validCachedirCapture(dir); err == nil {
+			gen, gerr := cachedirGeneration(dir)
+			if want, werr := c.a.recordedCachedirGeneration(ctx, id); gerr == nil && werr == nil && gen == want && string(marked) == gen {
+				return
+			}
 		}
-		// Marked ready by an earlier agent, of a capture that may hold
-		// credentials: it goes, and the capture the record names now is
-		// fetched in its place.
-		log.Warn("CRIU fallback: withdrawing a capture this node holds from when the cachedir was HOME")
-		_ = os.Remove(filepath.Join(c.a.cachedirReadyDir(id), webhook.FallbackReadyFile))
-		_ = clearFiles(filepath.Join(c.a.config.CheckpointDir, id))
 	}
+	// A capture marked ready that is not whole (from when the cachedir was
+	// HOME, say) loses its marker in the fetch (publishHeldCachedir), which
+	// brings the capture the record names in its place.
 	go func() {
 		start := time.Now()
 		if err := c.a.fetchCachedirCapture(ctx, id); err != nil {
@@ -1521,18 +2153,10 @@ func (c *criuAutoRestorer) considerFallbackFetch(ctx context.Context, pod *corev
 	}()
 }
 
-// fetchCachedirCapture fetches capture id like a checkpoint, checks it
-// against its manifest and marks it ready.
+// fetchCachedirCapture brings capture id to this node, checked against
+// its manifest, and marks it ready (ensureCachedirLocal).
 func (a *Agent) fetchCachedirCapture(ctx context.Context, id string) error {
-	if err := a.EnsureLocal(ctx, id); err != nil {
-		return err
-	}
-	if err := completeCachedirCapture(filepath.Join(a.config.CheckpointDir, id)); err != nil {
-		// Not kept: a kept manifest would stop every later fetch.
-		_ = clearFiles(filepath.Join(a.config.CheckpointDir, id))
-		return fmt.Errorf("the fetched capture is not whole: %w", err)
-	}
-	return a.markCachedirReady(id)
+	return a.ensureCachedirLocal(ctx, id)
 }
 
 // cachedirCaptureComplete reports a cachedir capture that is whole and
@@ -1577,9 +2201,15 @@ func (a *Agent) cachedirServed(id string, fresh bool) (serves func(rel string, d
 	}
 	set, ok := cachedirServeSets.Load(dir)
 	if s, _ := set.(cachedirServeSet); fresh || !ok || s.manifest != inodeOf(fi) || !s.mtime.Equal(fi.ModTime()) {
+		judged, gerr := cachedirGeneration(dir)
 		man, err := validCachedirCapture(dir)
 		if err != nil {
 			cachedirServeSets.Delete(dir)
+			// Released only when the generation is the one judged, before
+			// and after the check: never one installed meanwhile.
+			if now, nerr := cachedirGeneration(dir); gerr == nil && nerr == nil && now == judged {
+				a.invalidateCachedirCapture(id, judged, err)
+			}
 			return nil, true
 		}
 		s = cachedirServeSet{manifest: inodeOf(fi), mtime: fi.ModTime(), files: map[string]bool{cachedirManifestFile: true}, dirs: map[string]bool{".": true}}
@@ -1723,4 +2353,84 @@ func firstFailedRun(pod *corev1.Pod) (name string, t *corev1.ContainerStateTermi
 		return name, t, cs.RestartCount == 1 && prev != nil && prev.ExitCode == 0 && prev.Signal == 0
 	}
 	return name, t, false
+}
+
+// cachedirInvalidated holds the captures (id@generation) this agent has
+// released as unusable, so a capture is released once, not per request.
+var cachedirInvalidated sync.Map
+
+// invalidateCachedirCapture releases the rank of capture id when its
+// capture of generation gen (the digest of its manifest, read by the
+// caller with the check) fails the check on read (validCachedirCapture): a
+// rank recorded complete whose capture nobody can use is captured again,
+// never kept complete-but-unusable. Only that generation is released (the
+// record's gen must be gen): a recapture recorded since, or a rank
+// recorded with no generation, is kept. A release that does not happen (an error, or a rank not
+// recorded complete yet) is tried again on the next read.
+func (a *Agent) invalidateCachedirCapture(id, gen string, why error) {
+	if gen == "" || a.kubeClient == nil {
+		return
+	}
+	k := id + "@" + gen
+	if _, done := cachedirInvalidated.LoadOrStore(k, struct{}{}); done {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	released, err := a.releaseCachedirRank(ctx, id, gen)
+	log := a.log.WithFields(logrus.Fields{"capture": id, "generation": gen})
+	switch {
+	case err != nil:
+		cachedirInvalidated.Delete(k) // asked again on the next read
+		log.WithError(err).Warn("cachedir: cannot release the rank of a capture that is not usable")
+	case released:
+		log.WithError(why).Warn("cachedir: the capture is not usable; its rank is released for a recapture")
+	default:
+		cachedirInvalidated.Delete(k) // not recorded complete of gen yet; asked again on the next read
+	}
+}
+
+// releaseCachedirRank clears the complete state of the rank capture id
+// names, if it is recorded complete of generation gen (a rank recorded
+// with no generation is never matched); whether it did.
+func (a *Agent) releaseCachedirRank(ctx context.Context, id, gen string) (bool, error) {
+	key, ordinal, ok := parseFallbackCaptureID(id)
+	if !ok {
+		return false, fmt.Errorf("%s is not a cachedir capture id", id)
+	}
+	n := strconv.Itoa(ordinal)
+	// Settled by reading back (writeCachedirRecord): a release whose
+	// response was lost but landed is released, not tried again.
+	out, err := a.writeCachedirRecord(ctx, key, func(d map[string]string, wrote bool) cachedirJudgement {
+		switch {
+		case d["rank."+n] == cachedirComplete && gen != "" && d["gen."+n] == gen:
+			return judgeWrite
+		case wrote && d["rank."+n] == "":
+			return judgeLanded
+		}
+		return judgeOther
+	}, func(d map[string]string) {
+		for _, f := range []string{"rank.", "node.", "startedAt.", "claim.", "bytes.", "format.", "gen."} {
+			delete(d, f+n)
+		}
+	})
+	if out == cachedirUnknown {
+		return false, err
+	}
+	return out == cachedirLanded, nil
+}
+
+// parseFallbackCaptureID is the group record key and rank of a capture id
+// (webhook.FallbackCaptureID).
+func parseFallbackCaptureID(id string) (key string, ordinal int, ok bool) {
+	rest, found := strings.CutPrefix(id, webhook.FallbackCapturePrefix)
+	i := strings.LastIndexByte(rest, '-')
+	if !found || i <= 0 {
+		return "", 0, false
+	}
+	ordinal, err := strconv.Atoi(rest[i+1:])
+	if err != nil || ordinal < 0 || webhook.FallbackCaptureID(rest[:i], ordinal) != id {
+		return "", 0, false
+	}
+	return rest[:i], ordinal, true
 }

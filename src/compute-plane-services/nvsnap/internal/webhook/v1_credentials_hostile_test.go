@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,6 +28,10 @@ func TestHostile_AdmissionExpandsEnvBeforeJudging(t *testing.T) {
 		"nested references":                             {env: []corev1.EnvVar{torch, {Name: "X", Value: "$(TORCHINDUCTOR_CACHE_DIR)/x"}, {Name: "NETRC", Value: "$(X)/.netrc"}}},
 		"literal path into a compile cache":             {env: []corev1.EnvVar{{Name: "HF_TOKEN_PATH", Value: "/opt/nvsnap/cache/torchinductor/token"}}},
 		"one entry of a path list":                      {env: []corev1.EnvVar{{Name: "KUBECONFIG", Value: "/etc/k:/opt/nvsnap/cache/.cache/vllm/k"}}},
+		"working directory in the model":                {dir: "/opt/nvsnap/model/work"},
+		"HOME in the model":                             {env: []corev1.EnvVar{{Name: "HOME", Value: "/opt/nvsnap/model/home"}}},
+		"expanded config in the model":                  {env: []corev1.EnvVar{{Name: "HF_HUB_CACHE", Value: "/opt/nvsnap/model/hub"}, {Name: "XDG_CONFIG_HOME", Value: "$(HF_HUB_CACHE)/config"}}},
+		"relative login directory":                      {dir: "/opt", env: []corev1.EnvVar{{Name: "NGC_CLI_HOME", Value: "nvsnap/model/ngc"}}},
 		"working directory in the cache":                {dir: "/opt/nvsnap/cache/torchinductor"},
 		"HOME onto the cache":                           {env: []corev1.EnvVar{{Name: "HOME", Value: "/opt/nvsnap/cache"}}},
 		// The kubelet leaves a reference to a name not yet defined, and an
@@ -49,7 +54,7 @@ func TestHostile_AdmissionExpandsEnvBeforeJudging(t *testing.T) {
 			pod.Spec.Containers[0].Env = tc.env
 			pod.Spec.Containers[0].WorkingDir = tc.dir
 			pod.Spec.Containers[0].EnvFrom = tc.from
-			if p := m.cacheDirCapturePatches(pod); (p != nil) != tc.inject {
+			if p := m.cacheDirCapturePatches(context.Background(), pod); (p != nil) != tc.inject {
 				t.Errorf("cachedir injected %v, want %v", p != nil, tc.inject)
 			}
 		})
@@ -87,7 +92,7 @@ func TestHostile_AdmissionJudgesWhereEachPathLands(t *testing.T) {
 				pod.Spec.Volumes = []corev1.Volume{claim}
 				pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "own", MountPath: tc.mount}}
 			}
-			if p := m.cacheDirCapturePatches(pod); (p != nil) != tc.inject {
+			if p := m.cacheDirCapturePatches(context.Background(), pod); (p != nil) != tc.inject {
 				t.Errorf("cachedir injected %v, want %v", p != nil, tc.inject)
 			}
 		})

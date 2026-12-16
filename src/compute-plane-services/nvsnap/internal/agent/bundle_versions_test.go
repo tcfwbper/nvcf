@@ -40,7 +40,9 @@ import (
 func bundleAgent(t *testing.T) *Agent {
 	t.Helper()
 	root := t.TempDir()
-	return &Agent{log: logrus.New(), config: Config{CheckpointDir: t.TempDir(), Webhook: WebhookConfig{HostBundleRoot: root}}}
+	a := &Agent{log: logrus.New(), config: Config{CheckpointDir: t.TempDir(), Webhook: WebhookConfig{HostBundleRoot: root}}}
+	recordWhatPeersHold(a)
+	return a
 }
 
 func stageVersion(t *testing.T, a *Agent, id string, age time.Duration) {

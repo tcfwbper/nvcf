@@ -36,6 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -49,6 +50,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sys/unix"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
@@ -69,14 +71,19 @@ import (
 // Copy calls on the same Copier would race on inodeMap and are not
 // supported (the orchestrator instantiates one Copier per source tree).
 type Copier struct {
-	excludes    map[string]struct{} // absolute paths (e.g. "/etc/hostname")
-	inodeMap    map[uint64]string   // dev<<32|ino → first dst path; second occurrence becomes hardlink
-	inodeMu     sync.Mutex          // guards inodeMap (called once per regular file — cheap contention)
-	bytesCopied atomic.Int64
-	filesCopied atomic.Int64
-	workers     int
-	faithful    bool // see faithful.go
-	log         logrus.FieldLogger
+	excludes     map[string]struct{} // absolute paths (e.g. "/etc/hostname")
+	inodeMap     map[uint64]string   // dev<<32|ino → first dst path; second occurrence becomes hardlink
+	inodeMu      sync.Mutex          // guards inodeMap (called once per regular file — cheap contention)
+	bytesCopied  atomic.Int64
+	filesCopied  atomic.Int64
+	regularKept  atomic.Int64
+	workers      int
+	faithful     bool // see faithful.go
+	cachedir     bool
+	beforeCommit func(context.Context) error
+	checkedFiles cachedirlayout.Files
+	source       *os.Root // pinned for the duration of a cachedir copy
+	log          logrus.FieldLogger
 	// root and base name the destination of the running Copy: base is a
 	// directory beneath root. Every destination entry is reached through
 	// root (destination.go), so nothing at the destination, a symlink
@@ -84,6 +91,10 @@ type Copier struct {
 	root *os.Root
 	base string
 }
+
+// CachedirFileCount returns the regular files kept in a filtered
+// cachedir. Copy also counts directories and symlinks in its result.
+func (c *Copier) CachedirFileCount() int64 { return c.regularKept.Load() }
 
 // TrustedOverlayXattrPrefix is the prefix tar's spike uses with
 // `--xattrs-exclude=trusted.overlay.*`. These overlayfs metadata xattrs
@@ -202,6 +213,53 @@ func (c *Copier) CopyInRoot(ctx context.Context, src string, root *os.Root, dst 
 	if !srcInfo.IsDir() {
 		return 0, 0, fmt.Errorf("src is not a directory: %s", src)
 	}
+	if c.cachedir {
+		// A failed writer may have left files on a reattached volume.
+		// A fresh filtered copy must not publish those files on retry.
+		entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(c.base))
+		if err != nil {
+			return 0, 0, err
+		}
+		for _, d := range entries {
+			if d.IsDir() && d.Name() == "lost+found" {
+				if files, err := fs.ReadDir(root.FS(), filepath.ToSlash(filepath.Join(c.base, d.Name()))); err == nil && len(files) == 0 {
+					continue
+				}
+			}
+			return 0, 0, errors.New("filtered capture requires an empty destination")
+		}
+		// The link scans, walk and workers must see the same source.
+		source, err := os.OpenRoot(src)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer func() { _ = source.Close() }()
+		actual, err := source.Stat(".")
+		if err != nil {
+			return 0, 0, err
+		}
+		if !os.SameFile(srcInfo, actual) {
+			return 0, 0, errors.New("filtered source root changed before copy")
+		}
+		c.source = source
+		if err := cachedirlayout.CheckCredentialLinks(ctx, source); err != nil {
+			return 0, 0, err
+		}
+		// The exclusive writer has an empty destination. Discard failed
+		// staging while the volume is mounted. A failed cleanup still
+		// leaves the next writer subject to the empty check above.
+		defer func() {
+			if retErr != nil {
+				entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(c.base))
+				retErr = errors.Join(retErr, err)
+				for _, e := range entries {
+					if e.Name() != "lost+found" {
+						retErr = errors.Join(retErr, root.RemoveAll(filepath.Join(c.base, e.Name())))
+					}
+				}
+			}
+		}()
+	}
 	// Apply src's mode to the dst root (best effort; ignore if dst
 	// already exists with different perms), and in faithful mode its
 	// owner and full mode as for every other entry.
@@ -253,12 +311,12 @@ func (c *Copier) CopyInRoot(ctx context.Context, src string, root *os.Root, dst 
 		}()
 	}
 
-	// Producer: filepath.Walk creates dirs/symlinks inline and
+	// The producer creates dirs/symlinks inline and
 	// dispatches regular files to the worker pool. Hardlink dedup
 	// runs in the producer too (mutex-protected inodeMap) — every
 	// file passes through the producer once before potentially
 	// being dispatched.
-	walkErr := filepath.Walk(src, func(path string, info os.FileInfo, walkErr error) error {
+	walkErr := c.walkSource(src, func(path string, info os.FileInfo, walkErr error) error {
 		// Walk-time error: typically ENOENT for an entry that vanished
 		// mid-walk, or EACCES for a directory we can't list. Log and
 		// continue — the live pod is allowed to mutate its own fs.
@@ -285,7 +343,7 @@ func (c *Copier) CopyInRoot(ctx context.Context, src string, root *os.Root, dst 
 		if rel == "." {
 			return nil
 		}
-		if c.isExcluded(rel) {
+		if c.isExcluded(rel) || !c.checkedFiles.Unchanged(filepath.ToSlash(rel), info) {
 			if info.IsDir() {
 				return filepath.SkipDir
 			}
@@ -314,7 +372,60 @@ func (c *Copier) CopyInRoot(ctx context.Context, src string, root *os.Root, dst 
 	if e := firstErr.Load(); e != nil {
 		return c.bytesCopied.Load(), c.filesCopied.Load(), e.(error)
 	}
-	return c.bytesCopied.Load(), c.filesCopied.Load(), nil
+	if c.cachedir {
+		retErr = cachedirlayout.CheckCredentialLinks(ctx, c.source)
+		if retErr == nil && c.beforeCommit != nil {
+			retErr = c.beforeCommit(ctx)
+		}
+		// A cachedir with no retained data cannot satisfy usableCapture.
+		// Publishing it would occupy the hash and block a later warm
+		// capture. Leave both local and L2 staging available for retry.
+		if retErr == nil && c.bytesCopied.Load() == 0 {
+			retErr = errors.New("no reusable data in the filtered cachedir")
+		}
+	}
+	return c.bytesCopied.Load(), c.filesCopied.Load(), retErr
+}
+
+// A mutable parent can point outside the source between listing its
+// children and obtaining their file info. Confine both operations.
+func (c *Copier) walkSource(src string, visit filepath.WalkFunc) error {
+	if !c.cachedir {
+		return filepath.Walk(src, visit)
+	}
+	return fs.WalkDir(c.source.FS(), ".", func(rel string, entry fs.DirEntry, walkErr error) error {
+		path := filepath.Join(src, rel)
+		if walkErr != nil {
+			return visit(path, nil, walkErr)
+		}
+		info, err := c.source.Lstat(rel)
+		if err == nil && entry.IsDir() != info.IsDir() {
+			return errors.New("filtered source type changed during walk")
+		}
+		if visitErr := visit(path, info, err); visitErr != nil {
+			return visitErr
+		}
+		if info == nil && entry.IsDir() {
+			return fs.SkipDir
+		}
+		return nil
+	})
+}
+
+// Open the parent beneath the pinned source. Open the leaf separately
+// because os.Root can resolve a final symlink within the root even when
+// O_NOFOLLOW is requested. The caller checks the inode against the walk.
+func (c *Copier) openCachedirEntry(rel string, flags int) (*os.File, error) {
+	parent, err := c.source.OpenFile(filepath.Dir(rel), os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = parent.Close() }()
+	fd, err := unix.Openat(int(parent.Fd()), filepath.Base(rel), flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: rel, Err: err}
+	}
+	return os.NewFile(uintptr(fd), rel), nil
 }
 
 // dispatch handles one walk entry. Directories, symlinks, devices,
@@ -329,7 +440,7 @@ func (c *Copier) dispatch(ctx context.Context, jobs chan<- fileJob, srcPath, dst
 			return err
 		}
 		return c.inDst(dstPath, func(p string) error {
-			if err := c.copyXattrs(srcPath, p); err != nil {
+			if err := c.copyDirXattrs(srcPath, p, dstPath, info); err != nil {
 				return err
 			}
 			if c.faithful {
@@ -409,6 +520,9 @@ func (c *Copier) dispatch(ctx context.Context, jobs chan<- fileJob, srcPath, dst
 // "etc/hostname") matches an exact exclude or is a descendant of an
 // excluded directory.
 func (c *Copier) isExcluded(rel string) bool {
+	if c.cachedir && (rel == "lost+found" || cachedirlayout.CredentialFile(filepath.ToSlash(rel))) {
+		return true
+	}
 	if len(c.excludes) == 0 {
 		return false
 	}
@@ -433,12 +547,18 @@ func (c *Copier) isExcluded(rel string) bool {
 // or one of the FDs is a special file type that sendfile can't
 // handle), we drop to io.CopyBuffer with a 1 MiB pooled buffer.
 func (c *Copier) copyRegular(srcPath, dstRel string, info os.FileInfo, directBuf []byte) error {
-	return c.inDst(dstRel, func(dstPath string) error { return c.copyRegularTo(srcPath, dstPath, info, directBuf) })
+	return c.inDst(dstRel, func(dstPath string) error { return c.copyRegularTo(srcPath, dstPath, dstRel, info, directBuf) })
 }
 
 // copyRegularTo copies srcPath to dstPath, a destination path from inDst.
-func (c *Copier) copyRegularTo(srcPath, dstPath string, info os.FileInfo, directBuf []byte) error {
-	in, err := os.Open(srcPath)
+func (c *Copier) copyRegularTo(srcPath, dstPath, dstRel string, info os.FileInfo, directBuf []byte) error {
+	var in *os.File
+	var err error
+	if c.cachedir {
+		in, err = c.openCachedirEntry(dstRel, os.O_RDONLY|syscall.O_NONBLOCK)
+	} else {
+		in, err = os.Open(srcPath)
+	}
 	if err != nil {
 		if IsTransientErr(err) {
 			c.log.WithError(err).WithField("path", srcPath).Debug("source removed mid-walk; skipping")
@@ -447,6 +567,17 @@ func (c *Copier) copyRegularTo(srcPath, dstPath string, info os.FileInfo, direct
 		return err
 	}
 	defer func() { _ = in.Close() }()
+	if c.cachedir {
+		actual, statErr := in.Stat()
+		if statErr != nil {
+			return statErr
+		}
+		if !os.SameFile(info, actual) || !actual.Mode().IsRegular() {
+			return errors.New("filtered source changed during copy")
+		}
+		// Direct I/O would re-open the path after this check.
+		directBuf = nil
+	}
 	// Never write into an inode already at the destination: it may be a
 	// hard link to a file outside it. Unlink the name and create a new
 	// file in its place.
@@ -465,6 +596,16 @@ func (c *Copier) copyRegularTo(srcPath, dstPath string, info os.FileInfo, direct
 		written, err = streamCopy(out, in, info.Size())
 	}
 	closeErr := out.Close()
+	if c.checkedFiles != nil {
+		// A writer can also change the inode in place during sendfile.
+		actual, statErr := in.Stat()
+		if statErr != nil {
+			return statErr
+		}
+		if !c.checkedFiles.Unchanged(filepath.ToSlash(dstRel), actual) {
+			return os.Remove(dstPath)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -474,9 +615,10 @@ func (c *Copier) copyRegularTo(srcPath, dstPath string, info os.FileInfo, direct
 
 	c.bytesCopied.Add(written)
 	c.filesCopied.Add(1)
-	if err := c.copyXattrs(srcPath, dstPath); err != nil {
-		return err
+	if c.cachedir {
+		c.regularKept.Add(1)
 	}
+	c.copyXattrs(srcPath, dstPath, in)
 	if c.faithful {
 		if err := keepOwnerAndMode(dstPath, info); err != nil {
 			return err
@@ -601,7 +743,13 @@ func (c *Copier) classifyHardlink(dstPath string, info os.FileInfo) (hardlinkSrc
 // link will be broken — that's correct for capture semantics (we
 // preserve what was there, not what it resolved to in the source pod).
 func (c *Copier) copySymlink(srcPath, dstRel string, info os.FileInfo) error {
-	target, err := os.Readlink(srcPath)
+	var target string
+	var err error
+	if c.cachedir {
+		target, err = c.source.Readlink(dstRel)
+	} else {
+		target, err = os.Readlink(srcPath)
+	}
 	if err != nil {
 		if IsTransientErr(err) {
 			return nil
@@ -625,28 +773,56 @@ func (c *Copier) makeSymlink(target, dstPath string, info os.FileInfo) error {
 	return preserveTimes(dstPath, info, true)
 }
 
-// copyXattrs copies extended attributes from srcPath to dstPath, skipping
-// trusted.overlay.* (overlayfs metadata that doesn't transfer).
-//
-// On filesystems / kernels that don't support listxattr, returns nil
-// silently — xattrs are best-effort.
-func (c *Copier) copyXattrs(srcPath, dstPath string) error {
-	names, err := xattrList(srcPath)
-	if err != nil {
-		// No xattrs supported / permission denied / file gone — skip.
-		return nil
-	}
-	for _, name := range names {
-		if strings.HasPrefix(name, TrustedOverlayXattrPrefix) {
-			continue
-		}
-		val, err := xattrGet(srcPath, name)
+// A cachedir directory can be replaced between the walk and dispatch.
+// Pin the walked inode before reading any attributes from it.
+func (c *Copier) copyDirXattrs(srcPath, dstPath, rel string, info os.FileInfo) error {
+	var dir *os.File
+	if c.cachedir {
+		var err error
+		dir, err = c.openCachedirEntry(rel, os.O_RDONLY|syscall.O_DIRECTORY)
 		if err != nil {
+			return err
+		}
+		defer func() { _ = dir.Close() }()
+		actual, err := dir.Stat()
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(info, actual) {
+			return errors.New("filtered directory changed during copy")
+		}
+	}
+	c.copyXattrs(srcPath, dstPath, dir)
+	return nil
+}
+
+// Attributes are best effort and trusted.overlay.* is local to overlayfs.
+// In cachedir mode use only the checked descriptor, even for size probes.
+// A path lookup here could follow a replacement symlink outside the cache.
+func (c *Copier) copyXattrs(srcPath, dstPath string, in *os.File) {
+	names, err := readXattr(func(buf []byte) (int, error) {
+		if c.cachedir {
+			return unix.Flistxattr(int(in.Fd()), buf)
+		}
+		return unix.Listxattr(srcPath, buf)
+	})
+	if err != nil {
+		return
+	}
+	for name := range strings.SplitSeq(string(names), "\x00") {
+		if name == "" || strings.HasPrefix(name, TrustedOverlayXattrPrefix) {
 			continue
 		}
-		_ = xattrSet(dstPath, name, val)
+		val, err := readXattr(func(buf []byte) (int, error) {
+			if c.cachedir {
+				return unix.Fgetxattr(int(in.Fd()), name, buf)
+			}
+			return unix.Getxattr(srcPath, name, buf)
+		})
+		if err == nil {
+			_ = unix.Lsetxattr(dstPath, name, val, 0)
+		}
 	}
-	return nil
 }
 
 // IsTransientErr returns true for errors that mean "the source pod
@@ -668,45 +844,17 @@ func IsTransientErr(err error) bool {
 	return false
 }
 
-// xattrList wraps unix.Listxattr with the standard "grow until fits" idiom.
-func xattrList(path string) ([]string, error) {
-	size, err := unix.Listxattr(path, nil)
-	if err != nil {
+// readXattr reads a name list or value in two calls. A concurrent
+// increase in size returns ERANGE and the attribute is skipped.
+func readXattr(read func([]byte) (int, error)) ([]byte, error) {
+	size, err := read(nil)
+	if err != nil || size == 0 {
 		return nil, err
-	}
-	if size == 0 {
-		return nil, nil
 	}
 	buf := make([]byte, size)
-	n, err := unix.Listxattr(path, buf)
-	if err != nil {
-		return nil, err
-	}
-	out := []string{}
-	for name := range strings.SplitSeq(string(buf[:n]), "\x00") {
-		if name != "" {
-			out = append(out, name)
-		}
-	}
-	return out, nil
-}
-
-func xattrGet(path, name string) ([]byte, error) {
-	size, err := unix.Getxattr(path, name, nil)
-	if err != nil {
-		return nil, err
-	}
-	if size == 0 {
-		return nil, nil
-	}
-	buf := make([]byte, size)
-	n, err := unix.Getxattr(path, name, buf)
+	n, err := read(buf)
 	if err != nil {
 		return nil, err
 	}
 	return buf[:n], nil
-}
-
-func xattrSet(path, name string, val []byte) error {
-	return unix.Lsetxattr(path, name, val, 0)
 }

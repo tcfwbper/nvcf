@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -45,6 +47,19 @@ func peerGet(h http.HandlerFunc, id, path string) (code int, body string) {
 	req := mux.SetURLVars(httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, http.NoBody), map[string]string{"id": id})
 	rec := httptest.NewRecorder()
 	h(rec, req)
+	return rec.Code, rec.Body.String()
+}
+
+// peerFileGet is a file request to a's peer API as a fetch makes it: of a
+// cachedir capture, asked of its current generation.
+func peerFileGet(a *Agent, id, path string) (code int, body string) {
+	target := "/v1/checkpoints/" + id + "?path=" + url.QueryEscape(path)
+	if g, err := cachedirGeneration(filepath.Join(a.config.CheckpointDir, id)); err == nil {
+		target += "&" + cachedirGenerationParam + "=" + g
+	}
+	req := mux.SetURLVars(httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, http.NoBody), map[string]string{"id": id})
+	rec := httptest.NewRecorder()
+	a.readCheckpointFileHandler(rec, req)
 	return rec.Code, rec.Body.String()
 }
 
@@ -102,7 +117,7 @@ func TestHostile_PeerAPIWithholdsWhatTheReaderRefuses(t *testing.T) {
 			if code, body := peerGet(a.listCheckpointFilesHandler, id, filepath.Dir(filepath.Join(webhook.FallbackCaptureTree, tc.planted))); code != http.StatusNotFound {
 				t.Errorf("listing request: %d %s, want 404", code, body)
 			}
-			if code, body := peerGet(a.readCheckpointFileHandler, id, filepath.Join(webhook.FallbackCaptureTree, tc.planted)); code != http.StatusNotFound || strings.Contains(body, "NETRC-SECRET") {
+			if code, body := peerFileGet(a, id, filepath.Join(webhook.FallbackCaptureTree, tc.planted)); code != http.StatusNotFound || strings.Contains(body, "NETRC-SECRET") {
 				t.Errorf("file request: %d %q, want 404", code, body)
 			}
 			if localCheckpointComplete(a.config.CheckpointDir, id) {
@@ -115,7 +130,7 @@ func TestHostile_PeerAPIWithholdsWhatTheReaderRefuses(t *testing.T) {
 	id := webhook.FallbackCaptureID("k", 1)
 	writeCapture(t, a, id, `{"format":"compile-caches","files":[{"path":"cache/torchinductor/k.py","size":6}]}`,
 		map[string]string{"cache/torchinductor/k.py": kernel})
-	if code, body := peerGet(a.readCheckpointFileHandler, id, filepath.Join(webhook.FallbackCaptureTree, filepath.FromSlash("cache/torchinductor/k.py"))); code != http.StatusOK || body != kernel {
+	if code, body := peerFileGet(a, id, filepath.Join(webhook.FallbackCaptureTree, filepath.FromSlash("cache/torchinductor/k.py"))); code != http.StatusOK || body != kernel {
 		t.Errorf("a valid capture's file: %d %q", code, body)
 	}
 	if code, body := peerGet(a.checkpointManifestHandler, id, ""); code != http.StatusOK || !strings.Contains(body, "cache/torchinductor/k.py") || !strings.Contains(body, webhook.FallbackManifestFile) {
@@ -227,6 +242,35 @@ func secretsIn(t *testing.T, root string) []string {
 	})
 	if _, serr := os.Lstat(root); err != nil && !errors.Is(serr, fs.ErrNotExist) { // a refused capture has no directory
 		t.Fatalf("cannot inspect %s for credentials: %v", root, err)
+	}
+	return found
+}
+
+// seededSecretsIn is secretsIn of a seeded cachedir, whose only links
+// are the seed's own: the current pointer to a generation, and each
+// compile cache path to itself in the current generation. Any other link,
+// and any credential in a generation, is found.
+func seededSecretsIn(t *testing.T, root string) []string {
+	t.Helper()
+	var found []string
+	for _, f := range secretsIn(t, root) {
+		p, isLink := strings.CutSuffix(f, " (not a regular file)")
+		rel, err := filepath.Rel(root, p)
+		if !isLink || err != nil {
+			found = append(found, f)
+			continue
+		}
+		rel = filepath.ToSlash(rel)
+		target, err := os.Readlink(p)
+		switch {
+		case err != nil:
+			found = append(found, f)
+		case rel == cachedirlayout.GenerationRoot+"/current" && strings.HasPrefix(target, "gen-") && !strings.Contains(target, "/"):
+		case slices.Contains(cachedirlayout.Consumers(), rel) &&
+			target == strings.Repeat("../", strings.Count(rel, "/"))+cachedirlayout.GenerationRoot+"/current/tree/"+rel:
+		default:
+			found = append(found, f+" -> "+target)
+		}
 	}
 	return found
 }
@@ -381,12 +425,21 @@ func TestHostile_SeedHelperInstallsNoCredential(t *testing.T) {
 			fakeProcs(t, pod, proc)
 			dir := captureHostile(t, pod)
 			to := filepath.Join(t.TempDir(), "nvsnap")
+			// As the agent marks it once the capture is here, and the
+			// webhook names the generation the record names.
+			gen, gerr := cachedirGeneration(dir)
+			if gerr != nil && !tc.refused {
+				t.Fatal(gerr)
+			}
+			marker := filepath.Join(t.TempDir(), webhook.FallbackReadyFile)
+			plant(t, marker, gen)
 			out, err := exec.CommandContext(t.Context(), helper, "seed", "--from", filepath.Join(dir, webhook.FallbackCaptureTree), "--to", to, //nolint:gosec // the test's own helper
-				"--links", filepath.Join(dir, webhook.FallbackManifestFile), "--label", "hostile").CombinedOutput()
+				"--links", filepath.Join(dir, webhook.FallbackManifestFile), "--marker", marker, "--deadline", "1", "--label", "hostile",
+				"--generation", gen).CombinedOutput()
 			if err != nil {
 				t.Fatalf("seed: %v\n%s", err, out)
 			}
-			if found := secretsIn(t, to); len(found) > 0 {
+			if found := seededSecretsIn(t, to); len(found) > 0 {
 				t.Errorf("the seed installed a credential: %v\n%s", found, out)
 			}
 			if b, err := os.ReadFile(filepath.Join(to, filepath.FromSlash("cache/torchinductor/k.py"))); !tc.refused && (err != nil || string(b) != "kernel") { //nolint:gosec // test temp
@@ -862,7 +915,7 @@ func TestHostile_PeerManifestAndListingJudgeTheTreeNow(t *testing.T) {
 			writeCapture(t, a, id, `{"format":"compile-caches","files":[{"path":"cache/torchinductor/k.py","size":6}]}`,
 				map[string]string{"cache/torchinductor/k.py": "kernel"})
 			kernel := filepath.Join(webhook.FallbackCaptureTree, filepath.FromSlash("cache/torchinductor/k.py"))
-			if code, body := peerGet(a.readCheckpointFileHandler, id, kernel); code != http.StatusOK {
+			if code, body := peerFileGet(a, id, kernel); code != http.StatusOK {
 				t.Fatalf("priming file request: %d %s", code, body)
 			}
 			if err := os.Remove(filepath.Join(a.config.CheckpointDir, id, kernel)); err != nil {

@@ -108,6 +108,7 @@ func receiverAgent(t *testing.T, catalogURL string) (agent *Agent, dumpDir strin
 	a.config.ListenAddr = ":8081"
 	// The catalog's peers here are local test servers, not agents on nodes.
 	a.peerURLCheck = func(context.Context, string, string) string { return "" }
+	recordWhatPeersHold(a)
 	return a, dir
 }
 

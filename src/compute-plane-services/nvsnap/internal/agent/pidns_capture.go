@@ -261,7 +261,7 @@ var criuNativeFS = map[string]bool{"proc": true, "sysfs": true, "devpts": true, 
 
 // mountinfoEntry is one line of /proc/<pid>/mountinfo.
 type mountinfoEntry struct {
-	Dev, Root, MountPoint, FSType string
+	ID, Dev, Root, MountPoint, FSType string
 	// Shared and Master are the mount's peer group and the peer group it
 	// receives propagation from (mountinfo's shared:N and master:N), 0 for
 	// none.
@@ -284,7 +284,7 @@ func parseMountinfo(data string) []mountinfoEntry {
 		if sep < 5 || sep+1 >= len(f) {
 			continue
 		}
-		e := mountinfoEntry{Dev: f[2], Root: unescapeMountinfo(f[3]), MountPoint: unescapeMountinfo(f[4]), FSType: f[sep+1]}
+		e := mountinfoEntry{ID: f[0], Dev: f[2], Root: unescapeMountinfo(f[3]), MountPoint: unescapeMountinfo(f[4]), FSType: f[sep+1]}
 		for _, opt := range f[6:sep] {
 			k, v, _ := strings.Cut(opt, ":")
 			n, err := strconv.Atoi(v)

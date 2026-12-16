@@ -304,6 +304,12 @@ func TestLeaseElector_VerifyStamp_BindConflict(t *testing.T) {
 		}
 		return true, nil, apierrors.NewConflict(coordinationv1.Resource("leases"), LeaseName(hash), errors.New("modified"))
 	})
+	// ExpireRefused uses this exact object on its next update. Returning
+	// the stale, unbound object can drop the binding or spend a retry.
+	lease, err := e.verifiedLeader(t.Context(), leader, hash)
+	if err != nil || lease.Annotations[LeaderUIDAnnotation] != "u1" {
+		t.Fatalf("verification returned a stale lease after a binding conflict: %v, %v", lease, err)
+	}
 	if err := e.VerifyStamp(context.Background(), leader, hash, "9.0"); err != nil {
 		t.Errorf("the leader must verify after a binding conflict: %v", err)
 	}
@@ -365,5 +371,98 @@ func TestSpecIdentity(t *testing.T) {
 	}
 	if SpecIdentity(nil, 0) != "" || SpecIdentity(modelPod("a"), 1) != "" || SpecIdentity(modelPod("a"), -1) != "" {
 		t.Error("no model container must yield an empty identity")
+	}
+}
+
+// The write may have landed even on an API error. No retry may expire
+// another election, delete a lease or lose its bound UID.
+func TestLeaseElector_ExpireRefused(t *testing.T) {
+	for _, fault := range []string{"ok", "503-401", "409", "500", "notfound", "bind-notfound", "replace", "persistent"} {
+		t.Run(fault, func(t *testing.T) {
+			ctx := context.Background()
+			p := modelPod("leader")
+			p.Name = "w-leader"
+			p.Labels = map[string]string{HashLabel: checkpointstore.ShortHash(hash)}
+			p.Annotations = map[string]string{HashAnnotation: hash, ElectionIDAnnotation: "e1"}
+			p.Spec.NodeSelector = ArchPin("9.0")
+			k := fake.NewSimpleClientset(p)
+			e := &LeaseElector{KubeClient: k, Namespace: "elections", NewID: func() string { return "e1" }}
+			if _, _, err := e.Elect(ctx, hash, modelPod("")); err != nil {
+				t.Fatal(err)
+			}
+			if fault != "ok" && fault != "bind-notfound" {
+				if err := e.VerifyStamp(ctx, p, hash, "9.0"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gvr := coordinationv1.SchemeGroupVersion.WithResource("leases")
+			gr := gvr.GroupResource()
+			name := LeaseName(hash)
+			reads, writes := 0, 0
+			k.PrependReactor("get", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+				reads++
+				switch {
+				case fault == "500":
+					return true, nil, apierrors.NewInternalError(errors.New("read failed"))
+				case writes > 0 && fault == "503-401":
+					return true, nil, apierrors.NewUnauthorized("read failed")
+				case writes > 0 && fault == "notfound", writes == 1 && reads == 2 && fault == "bind-notfound":
+					return true, nil, apierrors.NewNotFound(gr, name)
+				}
+				return false, nil, nil
+			})
+			k.PrependReactor("update", "leases", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				writes++
+				if fault == "ok" || fault == "bind-notfound" && writes > 1 {
+					return false, nil, nil
+				}
+				if fault == "persistent" {
+					return true, nil, apierrors.NewServiceUnavailable("no write")
+				}
+				l := a.(k8stesting.UpdateAction).GetObject().(*coordinationv1.Lease).DeepCopy()
+				if fault == "replace" {
+					l.Annotations[LeaderIDAnnotation] = "e2"
+					l.Annotations[LeaderUIDAnnotation] = "other"
+					l.Annotations[DeadlineAnnotation] = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+				}
+				if err := k.Tracker().Update(gvr, l, e.Namespace); err != nil {
+					t.Fatal(err)
+				}
+				if fault == "replace" || fault == "409" {
+					return true, nil, apierrors.NewConflict(gr, name, errors.New("modified"))
+				}
+				return true, nil, apierrors.NewServiceUnavailable("response lost")
+			})
+			events := 1
+			if fault == "persistent" {
+				events = 50
+			}
+			for range events {
+				err := e.ExpireRefused(ctx, p, hash)
+				if (err == nil) != (fault == "ok" || fault == "409" || fault == "bind-notfound") {
+					t.Fatalf("unexpected result: %v", err)
+				}
+			}
+			if reads == 0 || reads > events*5 || writes > events*5 {
+				t.Fatalf("reads=%d writes=%d", reads, writes)
+			}
+			obj, err := k.Tracker().Get(gvr, e.Namespace, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ann := obj.(*coordinationv1.Lease).Annotations
+			deadline, err := time.Parse(time.RFC3339, ann[DeadlineAnnotation])
+			wantExpired := fault != "replace" && fault != "500" && fault != "persistent"
+			if err != nil || time.Now().After(deadline) != wantExpired {
+				t.Errorf("wrong final deadline %v (%v)", deadline, err)
+			}
+			wantUID := "leader"
+			if fault == "replace" {
+				wantUID = "other"
+			}
+			if ann[LeaderUIDAnnotation] != wantUID {
+				t.Errorf("bound uid=%q, want %q", ann[LeaderUIDAnnotation], wantUID)
+			}
+		})
 	}
 }

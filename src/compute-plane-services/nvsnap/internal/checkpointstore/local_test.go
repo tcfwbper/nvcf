@@ -242,3 +242,70 @@ func TestLocal_ConcurrentPutDedup(t *testing.T) {
 		t.Fatalf("after concurrent Put: captures=%d tmps=%d entries=%v", captures, tmps, entries)
 	}
 }
+
+func TestLocal_FilteredCachedirCountsOnlyCommittedRegularFiles(t *testing.T) {
+	for _, keep := range []bool{false, true} {
+		src := t.TempDir()
+		mustMkdir(t, filepath.Join(src, "model"))
+		mustWrite(t, filepath.Join(src, "model", "token"), string(make([]byte, 100)))
+		var bytes, files int64
+		if keep {
+			mustWrite(t, filepath.Join(src, "model", "weights"), "0123456789")
+			bytes, files = 10, 1
+		}
+		store, err := NewLocal(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := Manifest{CaptureMethod: "cachedir", TotalSizeBytes: 100 + bytes, FileCount: 1 + files, Volumes: []VolumeMeta{
+			{Name: "cachedir", Type: "emptyDir", Subpath: SubpathAt(""), SizeBytes: 100 + bytes, FileCount: 1 + files},
+		}}
+		got, err := store.Put(t.Context(), "abc", []CaptureSource{{SrcPath: src, SkipCredentials: true}}, input)
+		if !keep {
+			if err == nil {
+				t.Error("accepted an empty filtered cache")
+			}
+			if _, err = store.Stat(t.Context(), "abc"); !errors.Is(err, ErrNotFound) {
+				t.Errorf("empty capture retained the hash: %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored, err := store.Stat(t.Context(), "abc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range []Manifest{got, stored} {
+			v := m.Volumes[0]
+			if m.FileCount != files || v.FileCount != files || m.TotalSizeBytes != bytes || v.SizeBytes != bytes {
+				t.Errorf("stored %d files (%d bytes), returned totals %d (%d bytes), volume %d (%d bytes)", files, bytes, m.FileCount, m.TotalSizeBytes, v.FileCount, v.SizeBytes)
+			}
+		}
+		if input.Volumes[0].FileCount != 1+files {
+			t.Error("Put modified the caller's manifest")
+		}
+	}
+}
+
+func TestLocal_UnfilteredLegacyMetadataIsPreserved(t *testing.T) {
+	src := t.TempDir()
+	mustWrite(t, filepath.Join(src, "marker"), "")
+	store, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := Manifest{FileCount: 7, TotalSizeBytes: 41}
+	got, err := store.Put(t.Context(), "old", []CaptureSource{{SrcPath: src}}, m)
+	if err != nil || got.FileCount != 7 || got.TotalSizeBytes != 41 {
+		t.Fatalf("legacy metadata changed: %+v, %v", got, err)
+	}
+	if _, err = store.Put(t.Context(), "old", []CaptureSource{{SrcPath: src, SkipCredentials: true}}, Manifest{}); !errors.Is(err, ErrExists) {
+		t.Fatalf("existing hash was not protected: %v", err)
+	}
+	got, err = store.Stat(t.Context(), "old")
+	if err != nil || got.FileCount != 7 || got.TotalSizeBytes != 41 {
+		t.Errorf("legacy metadata was overwritten: %+v, %v", got, err)
+	}
+}

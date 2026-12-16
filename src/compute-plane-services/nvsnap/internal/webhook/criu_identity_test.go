@@ -196,7 +196,7 @@ func TestCRIUHasNoCachedirCapture(t *testing.T) {
 	m := &Mutator{CRIUCapture: true, CacheDir: "/opt/nvsnap"}
 	pod := gpuRank("engine-0", metav1.OwnerReference{Kind: "StatefulSet", Name: "engine"})
 	pod.Labels = map[string]string{CaptureLabel: "true"}
-	if p := m.cacheDirCapturePatches(pod); p != nil {
+	if p := m.cacheDirCapturePatches(context.Background(), pod); p != nil {
 		t.Errorf("cachedir capture under CRIU: %v", p)
 	}
 	if p, err := m.electionPatches(context.Background(), pod); p != nil || err != nil {

@@ -1,0 +1,20 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "cachedirlayout",
+    srcs = [
+        "layout.go",
+        "manifest.go",
+    ],
+    importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout",
+    visibility = ["//src/compute-plane-services/nvsnap:__subpackages__"],
+)
+
+go_test(
+    name = "cachedirlayout_test",
+    srcs = [
+        "layout_test.go",
+        "manifest_test.go",
+    ],
+    embed = [":cachedirlayout"],
+)

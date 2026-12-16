@@ -1,0 +1,14 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "siteguard",
+    srcs = ["siteguard.go"],
+    importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/siteguard",
+    visibility = ["//src/compute-plane-services/nvsnap:__subpackages__"],
+)
+
+go_test(
+    name = "siteguard_test",
+    srcs = ["siteguard_test.go"],
+    embed = [":siteguard"],
+)

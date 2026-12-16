@@ -46,6 +46,9 @@ func read(t *testing.T, p string) string {
 }
 
 func TestMain(m *testing.M) {
+	if args := os.Getenv(seedChildEnv); args != "" {
+		runSeedChild(args) // the seed in a child process: never returns
+	}
 	terminationLog = filepath.Join(os.TempDir(), "nvsnap-helper-test-termination-log")
 	os.Exit(m.Run())
 }

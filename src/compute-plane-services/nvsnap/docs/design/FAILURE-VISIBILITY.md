@@ -90,7 +90,8 @@ Metric names below are the exported ones (`nvsnap_` prefix).
 | A capture whose restores stalled `criuGroupMaxStalls` times | not counted: `parseCRIUGroup` reports no capture, and its pods start cold uncounted | failed (§2) |
 | An admission error the webhook turned into "admit unchanged" | logged by `Handler.Decide` (`internal/webhook/admission.go`, "fail-open"), not counted; the API server sees a success | failed |
 | A lookup error `Mutate` logged and continued past (model volume, election) | logged, not counted | failed |
-| A cachedir restore whose cache seeding failed | not observed: the seed step runs in the pod, and in cachedir mode the agent's restore observer (`startCRIUAutoRestore`) does not run. Unverified: whether the seed step still exits 0 after a failed copy | failed |
+| A webhook patch dropped because the patched pod would be invalid, so the pod is admitted unchanged and starts cold | `nvsnap_webhook_patches_dropped_total{reason="invalid-pod"\|"unappliable"}`, plus the fail-open log | failed |
+| A cachedir restore whose cache seeding failed | not counted. The seed step always exits 0. It logs, in the pod's init container, any copy it removed because the capture was not whole or changed during the copy; the engine then starts cold | failed |
 | A pod admitted with the gpushare fallback | `nvsnap_admissions_total{decision="fallback",reason="gpushare-failed"}` | failed: follows a gpushare failure |
 | A rank of a captured instance admitted without nvsnap | `nvsnap_admissions_total{decision="missed"}`, with reason `opted-out` or not | failed unless opted out |
 | The webhook unreachable | nothing nvsnap counts; the API server's webhook metrics | failed (§4) |

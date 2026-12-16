@@ -80,7 +80,7 @@ func initNamed(p *corev1.Pod, name string) *corev1.Container {
 // capture once the agent has it on the node.
 func TestCRIUFallbackGPUShareFailedReader(t *testing.T) {
 	id := FallbackCaptureID("k", 0)
-	m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true)
+	m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id, Generation: testFallbackGen}, true)
 	got := admit(t, m, pod)
 	main := got.Spec.Containers[0]
 	if strings.Contains(fbEnv(main)["LD_PRELOAD"], GPUShareLibPath) {
@@ -110,7 +110,7 @@ func TestCRIUFallbackGPUShareFailedReader(t *testing.T) {
 	cmd := strings.Join(seed.Command, " ")
 	for _, want := range []string{"seed --from " + fallbackCaptureMount + "/" + FallbackCaptureTree + " --to /opt/nvsnap",
 		"--marker " + fallbackReadyMount + "/" + FallbackReadyFile, "--deadline 900",
-		"--links " + fallbackCaptureMount + "/" + FallbackManifestFile} {
+		"--links " + fallbackCaptureMount + "/" + FallbackManifestFile, "--generation " + testFallbackGen} {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("seed %q lacks %q", cmd, want)
 		}
@@ -163,10 +163,28 @@ func TestCRIUFallbackNoneLeavesCRIUAlone(t *testing.T) {
 // becomes a host path.
 func TestCRIUFallbackRefusesOtherPaths(t *testing.T) {
 	for _, bad := range []string{"../etc", "cachedir-k/../../x", "other-0", ".."} {
-		m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: "failed", Capture: bad}, true)
+		m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: "failed", Capture: bad, Generation: testFallbackGen}, true)
 		got := admit(t, m, pod)
 		if volumeNamed(got, fallbackCaptureVolume) != nil || got.Annotations[FallbackCaptureAnnotation] != "" {
 			t.Errorf("%q became a capture mount", bad)
+		}
+	}
+}
+
+// S3: the generation the rank record names at admission is the seed's only
+// gate. A capture the record names no generation of (the rank is being
+// captured again), or one of a malformed generation, is not seeded: the
+// pod starts cold, with no capture mount, no seed and no capture named.
+func TestS3FallbackSeedNeedsTheRecordedGeneration(t *testing.T) {
+	id := FallbackCaptureID("k", 0)
+	for name, gen := range map[string]string{"none": "", "short": "abc", "upper": strings.ToUpper(testFallbackGen), "path": "../" + testFallbackGen[3:]} {
+		m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id, Generation: gen}, true)
+		got := admit(t, m, pod)
+		if volumeNamed(got, fallbackCaptureVolume) != nil || initNamed(got, fallbackSeedInit) != nil || got.Annotations[FallbackCaptureAnnotation] != "" {
+			t.Errorf("%s: a capture with generation %q is seeded", name, gen)
+		}
+		if got.Annotations[FallbackReasonAnnotation] != FallbackGPUShareFailed {
+			t.Errorf("%s: the pod is not stamped as falling back: %v", name, got.Annotations)
 		}
 	}
 }
@@ -178,7 +196,7 @@ func TestCRIUFallbackWithoutModelVolume(t *testing.T) {
 	m := &Mutator{Backend: newBackend(t), CacheDir: "/opt/nvsnap", Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 610}, CRIUCapture: true,
 		CheckpointHostRoot: fbCheckpoints,
 		CRIUFallback: func(context.Context, string, string, int, string) (CRIUFallback, bool) {
-			return CRIUFallback{Reason: "restore-failed", Capture: id}, true
+			return CRIUFallback{Reason: "restore-failed", Capture: id, Generation: testFallbackGen}, true
 		}}
 	pod := gpuRank("engine-0", metav1.OwnerReference{Kind: "StatefulSet", Name: "engine"})
 	got := admit(t, m, pod)
@@ -238,7 +256,7 @@ func TestCRIUFallbackKeepsTheWorkloadsModelPath(t *testing.T) {
 		m := &Mutator{Backend: newBackend(t), CacheDir: "/opt/nvsnap", Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 610}, CRIUCapture: true,
 			CheckpointHostRoot: fbCheckpoints,
 			CRIUFallback: func(context.Context, string, string, int, string) (CRIUFallback, bool) {
-				return CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true
+				return CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id, Generation: testFallbackGen}, true
 			}}
 		pod := gpuRank("engine-0", metav1.OwnerReference{Kind: "StatefulSet", Name: "engine"})
 		pod.Spec.Containers[0].Env = c.env
@@ -274,7 +292,7 @@ func TestCRIUFallbackKeepsTheModelPathWithASlashedRoot(t *testing.T) {
 	m := &Mutator{Backend: newBackend(t), CacheDir: "/opt/nvsnap/", Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 610}, CRIUCapture: true,
 		CheckpointHostRoot: fbCheckpoints,
 		CRIUFallback: func(context.Context, string, string, int, string) (CRIUFallback, bool) {
-			return CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true
+			return CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id, Generation: testFallbackGen}, true
 		}}
 	pod := gpuRank("engine-0", metav1.OwnerReference{Kind: "StatefulSet", Name: "engine"})
 	pod.Spec.Volumes = []corev1.Volume{{Name: "models", VolumeSource: corev1.VolumeSource{
@@ -318,7 +336,7 @@ func TestCRIUFallbackModelPathUnderAnotherMount(t *testing.T) {
 		m := &Mutator{Backend: newBackend(t), CacheDir: "/opt/nvsnap", Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 610}, CRIUCapture: true,
 			CheckpointHostRoot: fbCheckpoints,
 			CRIUFallback: func(context.Context, string, string, int, string) (CRIUFallback, bool) {
-				return CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true
+				return CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id, Generation: testFallbackGen}, true
 			}}
 		pod := gpuRank("engine-0", metav1.OwnerReference{Kind: "StatefulSet", Name: "engine"})
 		pod.Spec.Volumes, pod.Spec.Containers[0].VolumeMounts = c.vols, c.mounts
@@ -340,7 +358,7 @@ func TestCachedirCaptureStillMovesTheModel(t *testing.T) {
 		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "model-cache"}}}}
 	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "models", MountPath: "/opt/models"}}
 	pod.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "HF_HOME", Value: "/opt/models"}}
-	got := applyPatches(t, pod, m.cacheDirCapturePatches(pod))
+	got := applyPatches(t, pod, m.cacheDirCapturePatches(context.Background(), pod))
 	if v := fbEnv(got.Spec.Containers[0])["HF_HOME"]; v != "/opt/nvsnap/model" {
 		t.Errorf("HF_HOME %q, want the cachedir's", v)
 	}
@@ -395,3 +413,6 @@ func TestCRIUFallbackDriverReader(t *testing.T) {
 		}
 	}
 }
+
+// testFallbackGen is a generation as the rank record names one.
+const testFallbackGen = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

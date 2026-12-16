@@ -15,6 +15,7 @@ package webhook
 
 import (
 	"path"
+	"slices"
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
@@ -117,6 +118,12 @@ func podHasVolume(pod *corev1.Pod, name string) bool {
 }
 
 func patchesAddVolume(patches []PatchOp, name string) bool {
+	_, ok := patchesAddedVolume(patches, name)
+	return ok
+}
+
+// patchesAddedVolume is the volume named name that patches add, if any.
+func patchesAddedVolume(patches []PatchOp, name string) (corev1.Volume, bool) {
 	for _, p := range patches {
 		if p.Op != "add" {
 			continue
@@ -124,23 +131,23 @@ func patchesAddVolume(patches []PatchOp, name string) bool {
 		switch v := p.Value.(type) {
 		case corev1.Volume:
 			if v.Name == name {
-				return true
+				return v, true
 			}
 		case []corev1.Volume:
 			for _, e := range v {
 				if e.Name == name {
-					return true
+					return e, true
 				}
 			}
 		case []any:
 			for _, e := range v {
 				if vv, ok := e.(corev1.Volume); ok && vv.Name == name {
-					return true
+					return vv, true
 				}
 			}
 		}
 	}
-	return false
+	return corev1.Volume{}, false
 }
 
 // helperWrite is the argv that runs a download into dir and records its
@@ -190,4 +197,20 @@ func hfDownloadArgs(id modelid.Identity) []string {
 // containerArgv is the command a container runs: its command and args.
 func containerArgv(c *corev1.Container) []string {
 	return append(append([]string{}, c.Command...), c.Args...)
+}
+
+// freeVolumeName returns base when pod declares no volume of that name and
+// it is not in also, else the first of base-2, base-3, … that is free: a
+// pod's own volume may carry a name the webhook uses, for a purpose of its
+// own, and two volumes of one name make the pod invalid.
+func freeVolumeName(pod *corev1.Pod, base string, also ...string) string {
+	taken := func(n string) bool { return podHasVolume(pod, n) || slices.Contains(also, n) }
+	if !taken(base) {
+		return base
+	}
+	for i := 2; ; i++ {
+		if n := base + "-" + strconv.Itoa(i); !taken(n) {
+			return n
+		}
+	}
 }

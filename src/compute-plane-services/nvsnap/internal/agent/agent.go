@@ -60,6 +60,7 @@ import (
 	_ "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime/crio" // register CRI-O factory
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tenant"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // Config holds agent configuration
@@ -481,6 +482,9 @@ type Agent struct {
 	// enabled; populated by startRootfsCapture before the webhook
 	// server starts.
 	kubeClient kubernetes.Interface
+	// recordedGen, when set (tests), stands in for the rank record a
+	// cachedir fetch reads its generation from (recordedCachedirGeneration).
+	recordedGen func(ctx context.Context, id string) (string, error)
 
 	// dynClient reads custom resources (grove_replicas.go); nil without
 	// a kube client.
@@ -941,7 +945,13 @@ func (a *Agent) deleteCheckpointHandler(w http.ResponseWriter, r *http.Request) 
 		fail(w, http.StatusConflict, codeConflict, why)
 		return
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	var removeErr error
+	if strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
+		_, removeErr = a.retireCachedirCapture(id, nil)
+	} else {
+		removeErr = os.RemoveAll(dir)
+	}
+	if err := removeErr; err != nil {
 		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
@@ -1308,6 +1318,25 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return
 	}
+	// A cachedir capture's listing names its generation: the fetch asks
+	// every file of that one (readCheckpointFileHandler). It is read
+	// before the manifest the serving rule comes from, so the check
+	// after the walk covers both.
+	cachedir := strings.HasPrefix(id, webhook.FallbackCapturePrefix)
+	var generation string
+	if cachedir {
+		var gerr error
+		if generation, gerr = cachedirGeneration(checkpointDir); gerr != nil {
+			fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
+			return
+		}
+	}
+	// A fetch names the generation its record names; any other is refused,
+	// listing included (S3: the peer serves only the generation asked for).
+	if want := r.URL.Query().Get(cachedirGenerationParam); cachedir && want != "" && want != generation {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("this node holds another generation of the capture"))
+		return
+	}
 	serves, ok := a.peerServes(w, r, id, true)
 	if !ok {
 		return
@@ -1356,14 +1385,27 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
+	if cachedir {
+		afterCachedirListed(id)
+		// The listing is of one generation only if it is the same after
+		// the walk as before it.
+		if after, gerr := cachedirGeneration(checkpointDir); gerr != nil || after != generation {
+			fail(w, http.StatusConflict, codeConflict, report.Msg("the capture changed while it was listed"))
+			return
+		}
+	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+	out := map[string]interface{}{
 		"checkpoint_id": id,
 		"total_size":    totalSize,
 		"file_count":    len(files),
 		"files":         files,
-	})
+	}
+	if cachedir {
+		out["generation"] = generation
+	}
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 // peerCachedirRefusedSpan traces a peer request refused for a cachedir
@@ -1391,6 +1433,7 @@ func (a *Agent) peerServes(w http.ResponseWriter, r *http.Request, id string, fr
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return nil, false
 	}
+	afterCachedirServesRead(id)
 	return serves, true
 }
 
@@ -1455,6 +1498,18 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return
 	}
+	// A file of a cachedir capture is served only of the generation the
+	// fetch asks for, checked before the manifest the serving rule
+	// comes from is read and after the file is opened
+	// (cachedirGeneration).
+	generation := ""
+	if strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
+		generation = r.URL.Query().Get(cachedirGenerationParam)
+		if g, gerr := cachedirGeneration(checkpointDir); generation == "" || gerr != nil || g != generation {
+			fail(w, http.StatusConflict, codeConflict, report.Msg("not the generation asked for"))
+			return
+		}
+	}
 	if serves, ok := a.peerServes(w, r, id, false); !ok {
 		return
 	} else if !serves(filepath.ToSlash(relPath), false) {
@@ -1499,6 +1554,18 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer func() { _ = f.Close() }()
+	if generation != "" {
+		afterCachedirFileOpened(id)
+		if g, gerr := cachedirGeneration(checkpointDir); gerr != nil || g != generation {
+			fail(w, http.StatusConflict, codeConflict, report.Msg("the capture changed while the file was opened"))
+			return
+		}
+		// What is served is what was opened.
+		if info, err = f.Stat(); err != nil {
+			fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
+			return
+		}
+	}
 	// Content type based on extension. Most CRIU images are
 	// application/octet-stream; small textual files get text/plain so
 	// the UI viewer (CheckpointDetail.tsx isViewable() set) and any

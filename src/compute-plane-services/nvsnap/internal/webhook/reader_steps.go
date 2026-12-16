@@ -18,6 +18,7 @@ limitations under the License.
 package webhook
 
 import (
+	"path"
 	"strconv"
 	"strings"
 
@@ -26,6 +27,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 )
 
 // The steps a pod needs when it reads a shared read-only volume, used by
@@ -59,6 +61,77 @@ const SeedIndexFile = ".nvsnap-seeded"
 type volumeAt struct {
 	Volume string
 	Path   string
+	// SubPath is the subtree of the volume mounted at Path: a step that
+	// writes the app's volume mounts exactly what the app mounts
+	// (cachedirWriteMount), never the volume's root.
+	SubPath string
+}
+
+// cachedirMount is the app's own mount of the cachedir volume at
+// cacheDir: its volume and subPath, writable. A mount the admission adds
+// itself (added) is the volume's root. ok is false when it cannot be
+// matched safely: none, more than one, read-only (the app reads a shared
+// volume no step may write), a subPathExpr (expanded from the app
+// container's env, which a step does not have), or a mount under it that
+// is not a view of the same subtree (unshadowed).
+func cachedirMount(main *corev1.Container, cacheDir string, added bool) (volumeAt, bool) {
+	at := volumeAt{Volume: cacheDirVolumeName, Path: cacheDir}
+	if !added {
+		var found []corev1.VolumeMount
+		for _, vm := range main.VolumeMounts {
+			if vm.Name == cacheDirVolumeName && path.Clean(vm.MountPath) == path.Clean(cacheDir) {
+				found = append(found, vm)
+			}
+		}
+		if len(found) != 1 {
+			return volumeAt{}, false
+		}
+		vm := found[0]
+		if vm.ReadOnly || vm.SubPathExpr != "" {
+			return volumeAt{}, false
+		}
+		at.SubPath = vm.SubPath
+	}
+	if !unshadowed(main, at) {
+		return volumeAt{}, false
+	}
+	return at, true
+}
+
+// unshadowed is rootfsonly.Unshadowed of main's mounts under at: the one
+// rule of election, capture and seed.
+func unshadowed(main *corev1.Container, at volumeAt) bool {
+	return rootfsonly.Unshadowed(main.VolumeMounts, at.Volume, at.SubPath, at.Path)
+}
+
+// cachedirWriteMount is the app's own mount of the cachedir
+// (cachedirMount), and only when its volume is an emptyDir of this pod:
+// the one patches add, or the pod's own. It is where a seed writes the
+// cachedir and the tree a rank is collected from, the agent's trust rule
+// (emptyDirTree) on the webhook's side. Any other volume is neither seeded
+// nor collected: a claim, a generic ephemeral volume (its storage class can
+// put every replica's claim in one shared directory), a host path or NFS.
+// A seed there could switch the generation, or rewrite the files, another
+// pod's running engine reads; the engine starts cold instead.
+func cachedirWriteMount(pod *corev1.Pod, main *corev1.Container, cacheDir string, patches []PatchOp) (volumeAt, bool) {
+	v, added := patchesAddedVolume(patches, cacheDirVolumeName)
+	at, ok := cachedirMount(main, cacheDir, added)
+	if !ok {
+		return volumeAt{}, false
+	}
+	if !added {
+		// A volume the pod does not declare stays the zero Volume: refused.
+		for i := range pod.Spec.Volumes {
+			if pod.Spec.Volumes[i].Name == at.Volume {
+				v = pod.Spec.Volumes[i]
+				break
+			}
+		}
+	}
+	if v.EmptyDir == nil {
+		return volumeAt{}, false
+	}
+	return at, true
 }
 
 // sweepResources give the sweep real cores and no memory ceiling. Page
@@ -156,7 +229,7 @@ func seedStep(name string, main *corev1.Container, src volumeAt, srcSubdir strin
 		Command: []string{HelperBin, "seed", "--from", from, "--to", to, "--label", label, "--index", SeedIndexFile},
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: src.Volume, MountPath: src.Path, ReadOnly: true},
-			{Name: dst.Volume, MountPath: dst.Path},
+			{Name: dst.Volume, MountPath: dst.Path, SubPath: dst.SubPath},
 			helperMount(),
 		},
 	}

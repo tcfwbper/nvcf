@@ -43,7 +43,27 @@ func newTestAgent(t *testing.T, dir string) *Agent {
 	a.config.CheckpointDir = dir
 	// Peers in these tests are local test servers, not agents on nodes.
 	a.peerURLCheck = func(context.Context, string, string) string { return "" }
+	recordWhatPeersHold(a)
 	return a
+}
+
+// recordWhatPeersHold stands in for the rank record of a cachedir capture
+// in tests that are not about it: the record names the generation the
+// catalog's first answering peer lists, or, with none, the one this node
+// holds. Tests of the record itself use a real ConfigMap.
+func recordWhatPeersHold(a *Agent) {
+	a.recordedGen = func(ctx context.Context, id string) (string, error) {
+		if a.config.CatalogURL != "" {
+			if src, err := a.fetchCheckpointSources(ctx, id); err == nil {
+				for _, p := range src.Peers {
+					if m, err := getPeerManifest(context.Background(), p.AgentURL, id); err == nil && m.Generation != "" {
+						return m.Generation, nil
+					}
+				}
+			}
+		}
+		return cachedirGeneration(filepath.Join(a.config.CheckpointDir, id))
+	}
 }
 
 // makeCheckpointDir populates a temp dir with files mimicking a CRIU
@@ -261,4 +281,14 @@ func TestReadCheckpointFileHandler_RangeRequest(t *testing.T) {
 	if string(got) != "abcdefghij" {
 		t.Errorf("range body = %q, want %q", got, "abcdefghij")
 	}
+}
+
+// genOf is the generation of the cachedir capture in dir.
+func genOf(t *testing.T, dir string) string {
+	t.Helper()
+	g, err := cachedirGeneration(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g
 }

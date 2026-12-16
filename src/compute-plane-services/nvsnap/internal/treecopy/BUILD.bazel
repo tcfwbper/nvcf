@@ -10,6 +10,7 @@ go_library(
     importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/treecopy",
     visibility = ["//src/compute-plane-services/nvsnap:__subpackages__"],
     deps = [
+        "//src/compute-plane-services/nvsnap/internal/cachedirlayout",
         "//src/compute-plane-services/nvsnap/internal/tracing",
         "@com_github_sirupsen_logrus//:logrus",
         "@io_opentelemetry_go_otel//attribute",
@@ -26,5 +27,9 @@ go_test(
         "faithful_test.go",
     ],
     embed = [":treecopy"],
-    deps = ["@org_golang_x_sys//unix"],
+    deps = [
+        "//src/compute-plane-services/nvsnap/internal/cachedirlayout",
+        "@com_github_sirupsen_logrus//:logrus",
+        "@org_golang_x_sys//unix",
+    ],
 )

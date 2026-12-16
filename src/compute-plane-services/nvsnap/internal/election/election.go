@@ -30,6 +30,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -189,36 +190,8 @@ func (e *LeaseElector) deadline() time.Duration {
 // container, the same spec. The compute capability the hash was composed
 // for is the one admission pinned the pod to.
 func (e *LeaseElector) VerifyStamp(ctx context.Context, pod *corev1.Pod, hash, nodeCC string) error {
-	if e.KubeClient == nil {
-		return fmt.Errorf("no kube client")
-	}
-	if pod == nil {
-		return fmt.Errorf("nil pod")
-	}
-	lease, err := e.KubeClient.CoordinationV1().Leases(e.Namespace).Get(ctx, LeaseName(hash), metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return fmt.Errorf("no live election for the hash")
-		}
-		return fmt.Errorf("read the election: %w", err)
-	}
-	id := pod.Annotations[ElectionIDAnnotation]
-	switch {
-	case lease.Annotations[HashAnnotation] != hash:
-		return fmt.Errorf("the election is for another hash")
-	case id == "" || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != id || lease.Annotations[LeaderIDAnnotation] != id:
-		return fmt.Errorf("the pod is not the election's leader")
-	case lease.Annotations[LeaderNamespaceAnnotation] != pod.Namespace:
-		return fmt.Errorf("the election's leader is in another namespace")
-	case lease.Annotations[LeaderSpecAnnotation] == "" || lease.Annotations[LeaderSpecAnnotation] != SpecIdentity(pod, e.MainContainer):
-		return fmt.Errorf("the pod does not run what the election's leader was admitted with")
-	}
-	uid, err := e.bindLeader(ctx, lease)
-	if err != nil {
+	if _, err := e.verifiedLeader(ctx, pod, hash); err != nil {
 		return err
-	}
-	if uid == "" || pod.UID != uid {
-		return fmt.Errorf("the pod is not the election's leader pod")
 	}
 	pinned := PinnedComputeCapability(pod)
 	switch {
@@ -228,6 +201,69 @@ func (e *LeaseElector) VerifyStamp(ctx context.Context, pod *corev1.Pod, hash, n
 		return fmt.Errorf("the node's compute capability %q is not the elected %q", nodeCC, pinned)
 	}
 	return nil
+}
+
+// ErrNotLeader distinguishes a missing or mismatched election from an
+// API failure. Only the latter needs another expiry attempt.
+var ErrNotLeader = errors.New("no matching election leader")
+
+// ExpireRefused advances the deadline only for a verified leader.
+// Re-read and verify on conflict, including a bind by verifiedLeader.
+// The Lease resourceVersion protects a replacement election.
+func (e *LeaseElector) ExpireRefused(ctx context.Context, pod *corev1.Pod, hash string) error {
+	transient := func(err error) bool {
+		// A bind can land despite a lost reply. A single stale NotFound
+		// on re-read must not strand the newly bound leader's followers.
+		return apierrors.IsNotFound(err) || apierrors.IsConflict(err) || apierrors.IsServiceUnavailable(err) || apierrors.IsServerTimeout(err) || apierrors.IsTimeout(err) || apierrors.IsTooManyRequests(err)
+	}
+	return retry.OnError(retry.DefaultRetry, transient, func() error {
+		l, err := e.verifiedLeader(ctx, pod, hash)
+		if err != nil {
+			return err
+		}
+		const expired = "1970-01-01T00:00:00Z"
+		if l.Annotations[DeadlineAnnotation] == expired {
+			return nil
+		}
+		l.Annotations[DeadlineAnnotation] = expired
+		_, err = e.KubeClient.CoordinationV1().Leases(e.Namespace).Update(ctx, l, metav1.UpdateOptions{})
+		return err
+	})
+}
+
+func (e *LeaseElector) verifiedLeader(ctx context.Context, pod *corev1.Pod, hash string) (*coordinationv1.Lease, error) {
+	if e.KubeClient == nil {
+		return nil, fmt.Errorf("no kube client")
+	}
+	if pod == nil {
+		return nil, fmt.Errorf("nil pod")
+	}
+	lease, err := e.KubeClient.CoordinationV1().Leases(e.Namespace).Get(ctx, LeaseName(hash), metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: no live election for the hash: %w", ErrNotLeader, err)
+		}
+		return nil, fmt.Errorf("read the election: %w", err)
+	}
+	id := pod.Annotations[ElectionIDAnnotation]
+	switch {
+	case lease.Annotations[HashAnnotation] != hash:
+		return nil, fmt.Errorf("%w: the election is for another hash", ErrNotLeader)
+	case id == "" || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != id || lease.Annotations[LeaderIDAnnotation] != id:
+		return nil, fmt.Errorf("%w: the pod is not the election's leader", ErrNotLeader)
+	case lease.Annotations[LeaderNamespaceAnnotation] != pod.Namespace:
+		return nil, fmt.Errorf("%w: the election's leader is in another namespace", ErrNotLeader)
+	case lease.Annotations[LeaderSpecAnnotation] == "" || lease.Annotations[LeaderSpecAnnotation] != SpecIdentity(pod, e.MainContainer):
+		return nil, fmt.Errorf("%w: the pod does not run what the election's leader was admitted with", ErrNotLeader)
+	}
+	uid, err := e.bindLeader(ctx, lease)
+	if err != nil {
+		return nil, err
+	}
+	if uid == "" || pod.UID != uid {
+		return nil, fmt.Errorf("%w: the pod is not the election's leader pod", ErrNotLeader)
+	}
+	return lease, nil
 }
 
 // bindLeader returns the UID of the election's leader pod, recording it on
@@ -248,12 +284,16 @@ func (e *LeaseElector) bindLeader(ctx context.Context, lease *coordinationv1.Lea
 			return fmt.Errorf("list the election's leader candidates: %w", err)
 		}
 		leader, err := ResolveLeader(lease, pods.Items)
-		if err != nil || leader == nil {
-			return err
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrNotLeader, err)
+		}
+		if leader == nil {
+			return nil
 		}
 		next := lease.DeepCopy()
 		next.Annotations[LeaderUIDAnnotation] = string(leader.UID)
-		if _, err := leases.Update(ctx, next, metav1.UpdateOptions{}); err != nil {
+		updated, err := leases.Update(ctx, next, metav1.UpdateOptions{})
+		if err != nil {
 			if apierrors.IsConflict(err) {
 				// Another check bound it, or the Lease was renewed or
 				// replaced: re-read and decide again.
@@ -262,12 +302,13 @@ func (e *LeaseElector) bindLeader(ctx context.Context, lease *coordinationv1.Lea
 					return gerr
 				}
 				if cur.UID != lease.UID {
-					return fmt.Errorf("the election was replaced")
+					return fmt.Errorf("%w: the election was replaced", ErrNotLeader)
 				}
-				lease = cur
+				*lease = *cur
 			}
 			return err
 		}
+		*lease = *updated
 		bound = leader.UID
 		return nil
 	})

@@ -51,10 +51,13 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -62,6 +65,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
@@ -84,6 +88,11 @@ const (
 	// model (<CacheDir>/model) stays RO from the rox (never copied).
 	// See ember-cache-env.md "On a shared read-only (ROX) store".
 	cacheRWVolumeName = "nvsnap-cache-rw"
+	// cacheScratchVolumeName is the writable emptyDir a cachedir restore
+	// mounts over each scratch place of the read-only rox
+	// (CachedirScratchDirs), one subPath per place, empty at start: the
+	// capture holds nothing of them.
+	cacheScratchVolumeName = "nvsnap-cache-scratch"
 
 	// cacheSeedSrcPath is where the seed-cache init container mounts the
 	// rox (RO) to copy the cache subtree from.
@@ -136,32 +145,50 @@ func defaultCacheEnvTemplate() []cacheEnvEntry {
 // points there: an engine or its user keeps credentials there (.netrc,
 // .ssh, .aws, .config, the Hugging Face token), and the cache is captured
 // and seeded into pods of other namespaces.
-var CachedirCompileDirs = map[string]string{
-	"TORCHINDUCTOR_CACHE_DIR": "cache/torchinductor", "TRITON_CACHE_DIR": "cache/.triton/cache",
-	"VLLM_CACHE_ROOT": "cache/.cache/vllm", "CUDA_CACHE_PATH": "cache/.nv/ComputeCache",
-}
+var CachedirCompileDirs = cachedirlayout.CompileDirs
 
-// cacheEnvSafe reports whether e, resolved under root, may be set: HOME
-// never; a path in the cachedir outside its model subtree only for a
-// compile cache at its own place.
+// CachedirScratchDirs are places in the cachedir beside its cache
+// subtree, by the env name nvsnap points there: writable whatever the
+// pod's root filesystem, never in a fallback capture (which reads only
+// CachedirCompileDirs) or a cache set (cache/ only), and made writable
+// again at a read-only cachedir restore (cacheScratchFor).
+// Transformers' module cache, which must leave a read-only model landing,
+// is one.
+var CachedirScratchDirs = map[string]string{"HF_MODULES_CACHE": "hf_modules"}
+
+// An operator template cannot set HOME or place an arbitrary path in
+// the shared volume. The final pod check also resolves relative paths.
 func cacheEnvSafe(e corev1.EnvVar, root string) bool {
 	if e.Name == "HOME" {
 		return false
 	}
-	rel, err := filepath.Rel(root, e.Value)
-	if !filepath.IsAbs(e.Value) || err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
-		return true
+	for _, value := range filepath.SplitList(e.Value) {
+		rel, err := filepath.Rel(root, value)
+		if !filepath.IsAbs(value) || err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+			continue
+		}
+		if !cachedirPathSafe(e.Name, filepath.ToSlash(rel)) {
+			return false
+		}
 	}
-	return cachedirPathSafe(e.Name, filepath.ToSlash(rel))
+	return true
 }
 
-// cachedirPathSafe reports whether env name may point at rel, a path in
-// the cachedir volume: in the model subtree (never captured nor seeded),
-// or a compile cache at its own place.
+// The whole-volume writer shares model/ across namespaces. Only known
+// cache and model locations belong there. A working directory, HOME or
+// an arbitrary tool's config may put a login file there under any name.
 func cachedirPathSafe(name, rel string) bool {
-	under := func(rel, d string) bool { return rel == d || strings.HasPrefix(rel, d+"/") }
-	d := CachedirCompileDirs[name]
-	return under(rel, "model") || d != "" && under(rel, d)
+	under := func(d string) bool { return d != "" && (rel == d || strings.HasPrefix(rel, d+"/")) }
+	if under("model") {
+		switch name {
+		case "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_DATASETS_CACHE",
+			"HF_ASSETS_CACHE", "HUGGINGFACE_ASSETS_CACHE", "HF_XET_CACHE", "TRANSFORMERS_CACHE",
+			"NIM_CACHE_PATH", "MODEL_PATH", "MODEL_DIR":
+			return true
+		}
+		return false
+	}
+	return under(CachedirCompileDirs[name]) || under(CachedirScratchDirs[name])
 }
 
 // expandEnvRefs expands s as the kubelet expands a container's env value:
@@ -262,6 +289,73 @@ func CachedirMounts(c *corev1.Container) []corev1.VolumeMount {
 	return mounts
 }
 
+// CachedirLoginPaths names the paths a launcher or a running process can
+// use for credentials. Its private home can itself contain links into a
+// cache mount. Keep link/.. intact for the lookup in the process's root.
+func CachedirLoginPaths(mounts []corev1.VolumeMount, cwd, key, value string) []string {
+	if value == "" {
+		return nil
+	}
+	paths := []string{value}
+	var files []string
+	switch key {
+	case "KUBECONFIG":
+		return filepath.SplitList(value)
+	case "HOME":
+		files = []string{".netrc", ".git-credentials", ".gitconfig", ".npmrc", ".pypirc", ".boto", ".s3cfg", ".curlrc", ".wgetrc",
+			".ssh", ".gnupg", ".aws", ".aws/config", ".aws/credentials", ".azure", ".kube", ".kube/config",
+			".docker/config.json", ".ngc/config", ".config", ".config/gh/hosts.yml", ".config/gcloud/application_default_credentials.json",
+			".cache/huggingface/token", ".cache/huggingface/stored_tokens", ".huggingface/token", ".huggingface/stored_tokens"}
+	case "XDG_CONFIG_HOME":
+		files = []string{"gh/hosts.yml", "gcloud/application_default_credentials.json", "git/credentials"}
+	case "HF_HOME":
+		// The normal model home is intentional. Its token names and
+		// links are already handled by the capture and seed filters.
+		rel, in, known := inCachedirVolume(mounts, cachedirEnvPath(value, cwd))
+		// A symlink before ".." can make the actual home differ from
+		// the cleaned path. Let the kernel resolve that case below.
+		if known && in && cachedirPathSafe(key, rel) && !strings.Contains("/"+value+"/", "/../") {
+			return nil
+		}
+		files = []string{"token", "stored_tokens"}
+	case "XDG_CACHE_HOME":
+		paths = nil // the cache directory itself can be shared
+		files = []string{"huggingface/token", "huggingface/stored_tokens"}
+	case "GH_CONFIG_DIR":
+		files = []string{"hosts.yml"}
+	case "NGC_CLI_HOME":
+		files = []string{"config"}
+	case "DOCKER_CONFIG":
+		files = []string{"config.json"}
+	case "CLOUDSDK_CONFIG":
+		files = []string{"application_default_credentials.json"}
+	case "HF_TOKEN_PATH", "HF_STORED_TOKENS_PATH", "NETRC", "AWS_CONFIG_FILE",
+		"AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_CONFIG_DIR",
+		"GNUPGHOME", "GIT_CONFIG_GLOBAL", "NPM_CONFIG_USERCONFIG":
+	default:
+		return nil
+	}
+	for _, f := range files {
+		paths = append(paths, value+"/"+f)
+	}
+	return paths
+}
+
+// cachedirEnvPath resolves an env path as the engine opens it. An
+// unspecified working directory defaults to / when the image sets none.
+func cachedirEnvPath(p, workingDir string) string {
+	if p == "" {
+		return ""
+	}
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	if workingDir == "" {
+		workingDir = "/"
+	}
+	return filepath.Join(workingDir, p)
+}
+
 // CachedirJudge is the one rule, at admission and at capture: the value
 // each env name ends with (a path list, split) and the working directory
 // (one path) of a container, given all of its mounts, that lands in the
@@ -272,6 +366,12 @@ func CachedirMounts(c *corev1.Container) []corev1.VolumeMount {
 // a name whose last binding is not known: ValueFrom, or none) denies. A
 // binding with ValueFrom is a value not known here, and is not judged.
 func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir string) []CachedirDenial {
+	return cachedirJudge(mounts, env, workingDir, nil)
+}
+
+// Test possible paths too, without using uncertain bindings to expand
+// SubPathExpr. The actual value may name another subtree entirely.
+func cachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir string, possible []corev1.EnvVar) []CachedirDenial {
 	final, order := map[string]corev1.EnvVar{}, []string{}
 	for _, e := range env {
 		if _, ok := final[e.Name]; !ok {
@@ -298,7 +398,7 @@ func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir 
 	}
 	var out []CachedirDenial
 	judge := func(name, p string) {
-		rel, in, known := inCachedirVolume(resolved, p)
+		rel, in, known := inCachedirVolume(resolved, cachedirEnvPath(p, workingDir))
 		switch {
 		case !known:
 			out = append(out, CachedirDenial{Name: name, Path: "(subtree unresolved)"})
@@ -312,6 +412,11 @@ func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir 
 		}
 		for _, p := range filepath.SplitList(final[n].Value) {
 			judge(n, p)
+		}
+	}
+	for _, e := range possible {
+		for _, p := range filepath.SplitList(e.Value) {
+			judge(e.Name, p)
 		}
 	}
 	judge("workingDir", workingDir)
@@ -409,7 +514,7 @@ func (m *Mutator) cacheEnvVars(root string) []corev1.EnvVar {
 		if cacheEnvSafe(e, root) {
 			kept = append(kept, e)
 		} else {
-			m.logger().WithField("name", e.Name).Warn("cachedir: the env template points a variable into the cache other than a compile cache at its place; not setting it")
+			m.logger().WithField("name", e.Name).Warn("cachedir: skipping an unsafe env template path")
 		}
 	}
 	return kept
@@ -435,14 +540,14 @@ func sortedEnvVars(env map[string]string) []corev1.EnvVar {
 // writes its caches + model there; the agent's cachedir capture grabs the
 // whole dir as the rox PVC root. No-op when cachedir mode is off or the
 // main-container index is out of range.
-func (m *Mutator) cacheDirCapturePatches(pod *corev1.Pod) []PatchOp {
-	return m.cacheDirCapturePatchesFor(pod, false)
+func (m *Mutator) cacheDirCapturePatches(ctx context.Context, pod *corev1.Pod) []PatchOp {
+	return m.cacheDirCapturePatchesFor(ctx, pod, false)
 }
 
 // cacheDirCapturePatchesFor is cacheDirCapturePatches with the opt-in
 // label check skipped for an elected leader, which is chosen by the
 // election rather than by the chart author.
-func (m *Mutator) cacheDirCapturePatchesFor(pod *corev1.Pod, elected bool) []PatchOp {
+func (m *Mutator) cacheDirCapturePatchesFor(ctx context.Context, pod *corev1.Pod, elected bool) []PatchOp {
 	// With CRIU capture a pod is captured whole; no cachedir capture runs.
 	if m.CacheDir == "" || m.CRIUCapture {
 		return nil
@@ -453,6 +558,16 @@ func (m *Mutator) cacheDirCapturePatchesFor(pod *corev1.Pod, elected bool) []Pat
 	// anything not meant for capture) are left untouched. See CaptureLabel.
 	if !elected && pod.Labels[CaptureLabel] != "true" {
 		return nil
+	}
+	// The scratch decision the restore reads (cacheScratchFor): a pod
+	// whose scratch path cannot be read here is no cachedir candidate, as
+	// its restore could not know which place to make writable.
+	if m.MainContainer >= 0 && m.MainContainer < len(pod.Spec.Containers) {
+		if d := m.cacheScratchFor(ctx, pod.Namespace, &pod.Spec.Containers[m.MainContainer], m.cacheEnvFor(m.CacheDir+"/cache", m.CacheDir+"/model")); d.skip != "" {
+			m.logger().WithFields(map[string]any{"pod": pod.Namespace + "/" + pod.Name, "code": d.skip, "env": d.name}).
+				Info("cachedir: the scratch path cannot be read at admission; not a cachedir candidate")
+			return nil
+		}
 	}
 	return m.cacheDirPatches(pod)
 }
@@ -477,7 +592,7 @@ func (m *Mutator) fallbackCacheDirPatches(pod *corev1.Pod, fb CRIUFallback) []Pa
 	if patches == nil {
 		return nil
 	}
-	return append(patches, m.fallbackPatches(pod, &main, fb)...)
+	return append(patches, m.fallbackPatches(pod, &main, fb, patches)...)
 }
 
 // ownModelEnv names the model-path variables of the cachedir env (HF_HOME,
@@ -527,12 +642,18 @@ func pathUnder(p, base string) bool {
 }
 
 // cacheDirHides reports whether a mount the cachedir adds (its root, and
-// its cache and model directories) holds clean path p and lies over at, the
+// its directories, cachedirSubdirs) holds clean path p and lies over at, the
 // pod's own mount holding p: a mount lies over every mount above it, and
 // the cachedir adds none where the pod mounts its own.
 func (m *Mutator) cacheDirHides(p, at string) bool {
 	root := path.Clean(m.CacheDir)
-	for _, mp := range []string{root, path.Join(root, cacheSubdir), path.Join(root, "model")} {
+	subs := cachedirSubdirs()
+	mps := make([]string, 0, 1+len(subs))
+	mps = append(mps, root)
+	for _, sub := range subs {
+		mps = append(mps, path.Join(root, sub))
+	}
+	for _, mp := range mps {
 		if pathUnder(p, mp) && !pathUnder(at, mp) {
 			return true
 		}
@@ -590,11 +711,17 @@ func (m *Mutator) cacheDirPatchesKeeping(pod *corev1.Pod, keep map[string]bool) 
 	main := pod.Spec.Containers[m.MainContainer]
 
 	// Idempotency: if the cache volume/mount is already present (re-admit,
-	// or the workload pre-wired it), don't double-inject.
+	// or the workload pre-wired it), don't double-inject. A volume of the
+	// pod under the cachedir's name is left alone too: the agent finds the
+	// cachedir by that name, and two volumes of one name make the pod
+	// invalid.
 	for _, vm := range main.VolumeMounts {
 		if vm.Name == cacheDirVolumeName || vm.MountPath == m.CacheDir {
 			return nil
 		}
+	}
+	if podHasVolume(pod, cacheDirVolumeName) {
+		return nil
 	}
 
 	var envs []corev1.EnvVar // what the patch sets: the template less what the pod keeps
@@ -618,7 +745,7 @@ func (m *Mutator) cacheDirPatchesKeeping(pod *corev1.Pod, keep map[string]bool) 
 			names = append(names, d.Name)
 		}
 		m.logger().WithFields(map[string]any{"pod": pod.Namespace + "/" + pod.Name, "env": names}).
-			Warn("cachedir: the pod points env into the cache other than a compile cache at its place; not injecting the cachedir")
+			Warn("cachedir: skipping cachedir injection for unsafe pod paths")
 		return nil
 	}
 	patches := make([]PatchOp, 0, 5+len(envs))
@@ -659,8 +786,16 @@ func (m *Mutator) cacheDirPatchesKeeping(pod *corev1.Pod, keep map[string]bool) 
 	return patches
 }
 
-// cacheDirSubdirMounts mounts <CacheDir>/cache and <CacheDir>/model of the
-// cachedir emptyDir into the main container as subPath mounts. An emptyDir
+// cachedirSubdirs are the directories the cachedir volume always holds:
+// cache, model and each scratch place (CachedirScratchDirs). A capture of
+// the volume then holds each of them, so a restore that mounts the
+// capture read-only has a mount point for every writable mount it adds.
+func cachedirSubdirs() []string {
+	return append([]string{cacheSubdir, "model"}, slices.Sorted(maps.Values(CachedirScratchDirs))...)
+}
+
+// cacheDirSubdirMounts mounts each of cachedirSubdirs of the cachedir
+// emptyDir into the main container as subPath mounts. An emptyDir
 // starts empty, and NIM refuses to start when NIM_CACHE_PATH does not exist
 // ("Unable to read from NIM_CACHE_PATH", dev1 2026-09-28). The kubelet
 // creates a subPath directory before the container starts, with the mode of
@@ -672,7 +807,7 @@ func (m *Mutator) cacheDirPatchesKeeping(pod *corev1.Pod, keep map[string]bool) 
 // for another architecture, crash-looped in the init. A mount runs nothing.
 func (m *Mutator) cacheDirSubdirMounts(main *corev1.Container) []PatchOp {
 	var patches []PatchOp
-	for _, sub := range []string{cacheSubdir, "model"} {
+	for _, sub := range cachedirSubdirs() {
 		path := filepath.Join(m.CacheDir, sub)
 		taken := false
 		for _, vm := range main.VolumeMounts {
@@ -726,7 +861,7 @@ func (m *Mutator) tryL2CacheDir(ctx context.Context, pod *corev1.Pod, hash strin
 	} else {
 		envs = cacheDirEnvVars(m.CacheDir)
 	}
-	return m.cacheDirRestorePatches(pod, pm.Volume, envs)
+	return m.cacheDirRestorePatches(ctx, pod, pm.Volume, envs)
 }
 
 // cacheDirVolumeMeta is the L2 mount request for the cachedir rox.
@@ -739,12 +874,18 @@ func cacheDirVolumeMeta(cacheDir, namespace string) checkpointstore.VolumeMeta {
 	}
 }
 
+// errCachedirNotDecorated: the pod's own cachedir wiring (or a volume or
+// mount where the restore puts its own) refuses the cachedir restore. The
+// pod is left without any cachedir restore, L1 included: a caller must not
+// fall through to another restore of the same capture.
+var errCachedirNotDecorated = errors.New("the pod is not decorated with a cachedir restore")
+
 // cacheDirRestorePatches builds the cachedir restore decoration around a
 // rox volume: the rox mounted read-only at m.CacheDir, a writable emptyDir
 // shadowing the cache subtree seeded from the rox, the page-cache prewarm,
 // and the cache env. The volume may name a claim that does not exist yet
 // (an election follower); nothing here checks the cluster.
-func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, envs []corev1.EnvVar) ([]PatchOp, error) {
+func (m *Mutator) cacheDirRestorePatches(ctx context.Context, pod *corev1.Pod, roxVol corev1.Volume, envs []corev1.EnvVar) ([]PatchOp, error) {
 	if m.MainContainer < 0 || m.MainContainer >= len(pod.Spec.Containers) {
 		return nil, fmt.Errorf("MainContainer index %d out of range (have %d containers)",
 			m.MainContainer, len(pod.Spec.Containers))
@@ -755,11 +896,26 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 	}
 
 	main := pod.Spec.Containers[m.MainContainer]
+	cacheSub := filepath.Join(m.CacheDir, "cache")
 	for _, vm := range main.VolumeMounts {
 		if vm.Name == cacheDirVolumeName || vm.MountPath == m.CacheDir {
-			return nil, nil // already wired
+			return nil, fmt.Errorf("%w: main already mounts the cachedir", errCachedirNotDecorated)
+		}
+		// The workload mounts its own volume where the restore puts the
+		// writable cache: a second mount there is rejected.
+		if path.Clean(vm.MountPath) == cacheSub {
+			return nil, fmt.Errorf("%w: main mounts its own volume at %s", errCachedirNotDecorated, cacheSub)
 		}
 	}
+	// The rox keeps its name (the agent and the seed find the cachedir by
+	// it): a pod that declares a volume of that name is not decorated.
+	if podHasVolume(pod, cacheDirVolumeName) {
+		return nil, fmt.Errorf("%w: the pod declares a volume named %s", errCachedirNotDecorated, cacheDirVolumeName)
+	}
+	// The restore's own emptyDirs take a name no volume of the pod has:
+	// a second volume of one name makes the pod invalid.
+	rwName := freeVolumeName(pod, cacheRWVolumeName)
+	scratchName := freeVolumeName(pod, cacheScratchVolumeName, rwName)
 
 	patches := make([]PatchOp, 0, 11+len(envs))
 	if pod.Spec.Volumes == nil {
@@ -782,8 +938,22 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 
 	// Volumes:
 	//   - roxVol: rox PVC (RO) — the captured cache+model tree.
-	cacheRWVol := corev1.Volume{Name: cacheRWVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+	cacheRWVol := corev1.Volume{Name: rwName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
 	vols := []corev1.Volume{roxVol, cacheRWVol}
+	// The capture's scratch decision (cacheScratchFor): a place the engine
+	// writes is made writable whatever its path came from, and a path that
+	// cannot be read here leaves the pod without a cachedir restore.
+	sd := m.cacheScratchFor(ctx, pod.Namespace, &main, envs)
+	if sd.skip != "" {
+		return nil, fmt.Errorf("%w: %s %s", errCachedirNotDecorated, sd.skip, sd.name)
+	}
+	scratch := sd.mounts
+	for i := range scratch {
+		scratch[i].Name = scratchName
+	}
+	if len(scratch) > 0 {
+		vols = append(vols, corev1.Volume{Name: scratchName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+	}
 	for i := range vols {
 		patches = append(patches, PatchOp{Op: "add", Path: "/spec/volumes/-", Value: vols[i]})
 	}
@@ -791,11 +961,11 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 	// <CacheDir> first (model RO), then the writable emptyDir shadowing
 	// <CacheDir>/cache (the JIT cache, RW). The model under
 	// <CacheDir>/model stays read-only from the rox.
-	cacheSub := filepath.Join(m.CacheDir, "cache")
-	for _, vm := range []corev1.VolumeMount{
+	mounts := append([]corev1.VolumeMount{
 		{Name: cacheDirVolumeName, MountPath: m.CacheDir, ReadOnly: true},
-		{Name: cacheRWVolumeName, MountPath: cacheSub},
-	} {
+		{Name: rwName, MountPath: cacheSub},
+	}, scratch...)
+	for _, vm := range mounts {
 		patches = append(patches, PatchOp{
 			Op:    "add",
 			Path:  fmt.Sprintf("/spec/containers/%d/volumeMounts/-", m.MainContainer),
@@ -810,12 +980,12 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 	// the engine. The model is never copied; it stays read-only from the rox.
 	// Both run as root: the rox files are root-owned (the engine wrote them at
 	// capture), so a non-root image user cannot even stat them; cp -a keeps
-	// that ownership and the chmod opens the per-pod scratch copy to whatever
+	// that ownership and the seed opens the per-pod scratch copy to whatever
 	// UID the engine runs as. Whether the sweep runs is a property of the
 	// volume (70B A/B in docs/results/PREWARM-2026-09.md): the storage profile decides, and
 	// the pod's own NVSNAP_PREWARM=0/1 wins.
 	rox := volumeAt{Volume: cacheDirVolumeName, Path: cacheSeedSrcPath}
-	inits := []corev1.Container{seedStep("nvsnap-seed-cache", &main, rox, "cache", volumeAt{Volume: cacheRWVolumeName, Path: cacheSeedDstPath}, "", "restore cache", rootPosture, false)}
+	inits := []corev1.Container{seedStep("nvsnap-seed-cache", &main, rox, "cache", volumeAt{Volume: rwName, Path: cacheSeedDstPath}, "", "restore cache", rootPosture, false)}
 	if sweep, ok := m.sweepStep("nvsnap-prewarm", &main, rox, rootPosture); ok {
 		inits = append(inits, sweep)
 	}

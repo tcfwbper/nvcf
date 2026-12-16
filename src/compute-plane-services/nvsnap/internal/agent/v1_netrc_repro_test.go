@@ -41,7 +41,7 @@ func TestV1CachedirCapture_NoCredentials(t *testing.T) {
 	a := bundleAgent(t)
 	src, creds, caches := v1CacheTree(t)
 	id := webhook.FallbackCaptureID("k", 0)
-	man, err := a.writeCachedirCapture(src, id, nil)
+	man, err := a.writeCachedirCapture(src, src, id, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

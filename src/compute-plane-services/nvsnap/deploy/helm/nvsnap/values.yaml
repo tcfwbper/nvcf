@@ -258,8 +258,9 @@ agent:
   # Restore replays the env stamped in each capture's manifest (the SoT),
   # so edits only affect FUTURE captures. Mirrors the agent's built-in
   # default; an unreadable/empty file falls back to that default.
-  # Only compile caches point into {cache}; the agent drops HOME and any
-  # other name pointed there, as the cache is seeded into other namespaces.
+  # Both subtrees are shared. Only compile caches belong in {cache}.
+  # Use known cache and model names (HF_HOME, NIM_CACHE_PATH, MODEL_PATH)
+  # in {model}. The agent drops unknown names pointing into either tree.
   cacheEnvTemplate: |
     TORCHINDUCTOR_CACHE_DIR={cache}/torchinductor
     TRITON_CACHE_DIR={cache}/.triton/cache

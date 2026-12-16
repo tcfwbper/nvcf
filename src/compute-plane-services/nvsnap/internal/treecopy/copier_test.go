@@ -27,8 +27,12 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 )
 
 // mustWrite writes a regular file or fails the test.
@@ -366,13 +370,7 @@ func TestTreeCopier_TrustedOverlayXattrsDropped(t *testing.T) {
 		t.Errorf("trusted.overlay.* should be dropped on destination")
 	}
 	// user.* SHOULD be present.
-	got, err := xattrGet(dstP, "user.preserved")
-	if err != nil {
-		t.Errorf("user.* xattr should be preserved: %v", err)
-	}
-	if string(got) != "yes" {
-		t.Errorf("user.* value: got %q, want yes", string(got))
-	}
+	assertXattr(t, dstP, "user.preserved", "yes")
 }
 
 func TestTreeCopier_StatsAccurate(t *testing.T) {
@@ -444,5 +442,289 @@ func TestTreeCopier_ReportsTheWorkerErrorNotTheCancel(t *testing.T) {
 	}
 	if errors.Is(err, context.Canceled) {
 		t.Errorf("reported the cancellation, not the cause: %v", err)
+	}
+}
+
+// Present the worker with the file info captured by the producer. The
+// name may have changed owners, or the original inode's bytes may differ.
+func TestCachedirChangedSourceAfterWalk(t *testing.T) {
+	for _, change := range []string{"replace", "rewrite"} {
+		t.Run(change, func(t *testing.T) {
+			dir := t.TempDir()
+			src, dst := filepath.Join(dir, "x"), filepath.Join(t.TempDir(), "x")
+			mustWriteRegular(t, src, "public", 0o600)
+			initial := time.Unix(42, 0)
+			if err := os.Chtimes(src, initial, initial); err != nil {
+				t.Fatal(err)
+			}
+			checked, err := cachedirlayout.BeforeCheck(t.Context(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			walked, err := os.Stat(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if change == "replace" {
+				if err = os.Rename(src, src+".old"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mustWriteRegular(t, src, "secret", 0o600)
+			copier := NewCopier(nil, nil)
+			copier.SetCachedir(checked, nil)
+			copier.source = testSourceRoot(t, dir)
+			err = copier.copyRegularTo(src, dst, "x", walked, nil)
+			if (err != nil) != (change == "replace") {
+				t.Errorf("replacement must fail and rewrite must be omitted, got %v", err)
+			}
+			if _, err := os.Lstat(dst); !errors.Is(err, os.ErrNotExist) || copier.CachedirFileCount() != 0 {
+				t.Errorf("changed source retained, err=%v", err)
+			}
+		})
+	}
+}
+
+// Dispatch logs the skipped FIFO synchronously during the walk. Plant a
+// link at that point without adding test callbacks to the copier.
+type linkOnSkip struct{ fifo, link string }
+
+func (linkOnSkip) Levels() []logrus.Level { return []logrus.Level{logrus.DebugLevel} }
+func (h linkOnSkip) Fire(e *logrus.Entry) error {
+	if e.Data["path"] == h.fifo {
+		return os.Symlink("public", h.link)
+	}
+	return nil
+}
+
+func TestCachedirAliasScanBeforeAndAfterCopy(t *testing.T) {
+	for _, when := range []string{"before", "during"} {
+		t.Run(when, func(t *testing.T) {
+			src, dst := t.TempDir(), t.TempDir()
+			mustWriteRegular(t, filepath.Join(src, "public"), "bytes", 0o600)
+			h := linkOnSkip{filepath.Join(src, "fifo"), filepath.Join(src, ".ssh")}
+			log := logrus.New()
+			if when == "before" {
+				if err := os.Symlink("public", h.link); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := unix.Mkfifo(h.fifo, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				log.SetLevel(logrus.DebugLevel)
+				log.AddHook(h)
+			}
+			copier := NewCopier(nil, log)
+			copier.SetCachedir(nil, nil)
+			if _, _, err := copier.Copy(t.Context(), src, dst); !errors.Is(err, cachedirlayout.ErrCredentialAlias) {
+				t.Fatalf("alias %s copy: %v", when, err)
+			}
+			if when == "before" && copier.CachedirFileCount() != 0 {
+				t.Error("read a source with an existing alias")
+			}
+			if entries, err := os.ReadDir(dst); err != nil || len(entries) != 0 {
+				t.Errorf("left staged files %v: %v", entries, err)
+			}
+		})
+	}
+}
+
+func testSourceRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	return root
+}
+
+func assertXattr(t *testing.T, path, name, want string) {
+	t.Helper()
+	buf := make([]byte, len(want))
+	n, err := unix.Lgetxattr(path, name, buf)
+	if err != nil {
+		t.Errorf("read %s from %s: %v", name, path, err)
+	} else if string(buf[:n]) != want {
+		t.Errorf("%s on %s: got %q, want %q", name, path, buf[:n], want)
+	}
+}
+
+func setTestXattr(t *testing.T, path, value string) {
+	t.Helper()
+	err := unix.Setxattr(path, "user.test", []byte(value), 0)
+	if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EPERM) {
+		t.Skipf("user xattrs unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Force a name swap without racing a worker. Using the same name for
+// both paths makes the worker itself unlink and replace the source after
+// opening it. Only the original descriptor still carries the attribute.
+func TestCachedirXattrsFollowOpenFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	mustWriteRegular(t, path, "public", 0o600)
+	setTestXattr(t, path, "original")
+	walked, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewCopier(nil, nil)
+	c.SetCachedir(nil, nil)
+	c.source = testSourceRoot(t, filepath.Dir(path))
+	if err := c.copyRegularTo(path, path, "file", walked, nil); err != nil {
+		t.Fatal(err)
+	}
+	if dst, err := os.Lstat(path); err != nil || os.SameFile(walked, dst) {
+		t.Fatalf("source name was not replaced: %v", err)
+	}
+	assertXattr(t, path, "user.test", "original")
+}
+
+func TestCachedirDirectoryXattrsRejectReplacement(t *testing.T) {
+	for _, replacement := range []string{"symlink", "directory"} {
+		t.Run(replacement, func(t *testing.T) {
+			src := filepath.Join(t.TempDir(), "dir")
+			if err := os.Mkdir(src, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			walked, err := os.Lstat(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.Rename(src, src+".old"); err != nil {
+				t.Fatal(err)
+			}
+			other := t.TempDir()
+			setTestXattr(t, other, "outside")
+			if replacement == "symlink" {
+				err = os.Symlink(other, src)
+			} else {
+				err = os.Rename(other, src)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			dst := t.TempDir()
+			root, err := os.OpenRoot(dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = root.Close() }()
+			c := NewCopier(nil, nil)
+			c.SetCachedir(nil, nil)
+			c.root, c.base = root, "."
+			c.source = testSourceRoot(t, filepath.Dir(src))
+			if err := c.dispatch(t.Context(), nil, src, "dir", walked); err == nil {
+				t.Error("accepted a replacement directory")
+			}
+			if _, err := unix.Lgetxattr(filepath.Join(dst, "dir"), "user.test", nil); !errors.Is(err, unix.ENODATA) && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("expected no attribute from the replacement, got %v", err)
+			}
+		})
+	}
+}
+
+func TestTreeCopierDirectoryXattrs(t *testing.T) {
+	for _, mode := range []string{"normal", "cachedir"} {
+		t.Run(mode, func(t *testing.T) {
+			src, dst := t.TempDir(), t.TempDir()
+			mustWriteRegular(t, filepath.Join(src, "dir", "file"), "data", 0o600)
+			setTestXattr(t, filepath.Join(src, "dir"), "directory")
+			setTestXattr(t, filepath.Join(src, "dir", "file"), "file")
+			c := NewCopier(nil, nil)
+			if mode == "cachedir" {
+				c.SetCachedir(nil, nil)
+			}
+			if _, _, err := c.Copy(t.Context(), src, dst); err != nil {
+				t.Fatal(err)
+			}
+			assertXattr(t, filepath.Join(dst, "dir"), "user.test", "directory")
+			assertXattr(t, filepath.Join(dst, "dir", "file"), "user.test", "file")
+		})
+	}
+}
+
+// The walk has listed p's children and dispatched p by the time it logs
+// the skipped FIFO. Replace p before it examines the next child. Checking
+// only the child's inode would now approve an object outside the source.
+type swapParentOnSkip struct {
+	fifo, outside string
+	err           error
+	swapped       bool
+}
+
+func (*swapParentOnSkip) Levels() []logrus.Level { return []logrus.Level{logrus.DebugLevel} }
+
+func (h *swapParentOnSkip) Fire(e *logrus.Entry) error {
+	if e.Data["path"] != h.fifo {
+		return nil
+	}
+	parent := filepath.Dir(h.fifo)
+	h.err = os.Rename(parent, parent+".old")
+	if h.err == nil {
+		h.err = os.Symlink(h.outside, parent)
+	}
+	h.swapped = h.err == nil
+	return h.err
+}
+
+func TestCachedirRejectsSwappedSourceParent(t *testing.T) {
+	for _, kind := range []string{"directory", "file", "symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			src, dst, outside := t.TempDir(), t.TempDir(), t.TempDir()
+			parent := filepath.Join(src, "cache", "p")
+			mustWriteRegular(t, filepath.Join(src, "cache", "data"), "public", 0o600)
+			if err := os.Mkdir(parent, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			hook := &swapParentOnSkip{fifo: filepath.Join(parent, "a"), outside: outside}
+			if err := unix.Mkfifo(hook.fifo, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, dir := range []string{parent, outside} {
+				child := filepath.Join(dir, "z")
+				switch kind {
+				case "directory":
+					if err := os.Mkdir(child, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if dir == outside {
+						setTestXattr(t, child, "outside")
+					}
+				case "file":
+					mustWriteRegular(t, child, filepath.Base(dir), 0o600)
+				case "symlink":
+					if err := os.Symlink(filepath.Base(dir), child); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			logger := logrus.New()
+			logger.SetLevel(logrus.DebugLevel)
+			logger.AddHook(hook)
+			c := NewCopier(nil, logger)
+			c.SetCachedir(nil, nil)
+			_, _, err := c.Copy(t.Context(), src, dst)
+			if !hook.swapped {
+				t.Fatalf("failed to replace parent: %v", hook.err)
+			}
+			if err == nil {
+				t.Error("accepted the replacement parent")
+			}
+			if kind == "directory" {
+				buf := make([]byte, 32)
+				if n, getErr := unix.Lgetxattr(filepath.Join(dst, "cache", "p", "z"), "user.test", buf); getErr == nil {
+					t.Errorf("staged an outside directory attribute %q", buf[:n])
+				}
+			}
+			if entries, readErr := os.ReadDir(dst); readErr != nil || len(entries) != 0 {
+				t.Errorf("failed capture left staged entries %v: %v", entries, readErr)
+			}
+		})
 	}
 }

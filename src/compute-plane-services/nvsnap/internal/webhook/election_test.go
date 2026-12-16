@@ -24,11 +24,16 @@ type fakeElector struct {
 	err    error
 	called int
 	hash   string
+	// onElect runs when the election is held (a test reads its state then).
+	onElect func()
 }
 
 func (f *fakeElector) Elect(_ context.Context, hash string, _ *corev1.Pod) (election.Role, string, error) {
 	f.called++
 	f.hash = hash
+	if f.onElect != nil {
+		f.onElect()
+	}
 	if f.role == election.RoleLeader {
 		return f.role, "id-1", f.err
 	}
