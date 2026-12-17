@@ -3619,6 +3619,8 @@ async fn retryable_application_errors_preserve_response_after_retries_stop() {
                 post(move || {
                     let body = response_body.clone();
                     async move {
+                        // Let the short retry budget expire before the first rejection.
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                         Response::builder()
                             .status(status)
                             .header("content-type", "application/json")
@@ -3660,7 +3662,13 @@ async fn retryable_application_errors_preserve_response_after_retries_stop() {
         }
         fixture.wait_for_clusters(model, 2).await;
 
-        for budget in [Some("0"), None] {
+        for (budget, retries, reason) in [
+            (Some("0"), 0.0, "retry_budget_exhausted"),
+            (Some("1"), 0.0, "retry_budget_exhausted"),
+            (Some("60000"), 1.0, "upstream_unavailable"),
+            (None, 1.0, "upstream_unavailable"),
+        ] {
+            eprintln!("application rejection {status}, retry budget {budget:?}");
             let before = fixture.metrics();
             let request = fixture.chat_request(model, "application-retry-request");
             let request = if let Some(budget) = budget {
@@ -3681,15 +3689,14 @@ async fn retryable_application_errors_preserve_response_after_retries_stop() {
             assert_eq!(response.text().await.unwrap(), expected_body);
             let after = fixture.metrics();
             assert_delta!(
-                &before, &after, "stargate_proxy_retries_total", if budget.is_some() { 0.0 } else { 1.0 };
+                &before, &after, "stargate_proxy_attempts_total", 1.0 + retries;
+                r#"model="application-error-model""#
+            );
+            assert_delta!(
+                &before, &after, "stargate_proxy_retries_total", retries;
                 r#"model="application-error-model""#,
                 r#"reason="upstream_unavailable""#
             );
-            let reason = if budget.is_some() {
-                "retry_budget_exhausted"
-            } else {
-                "upstream_unavailable"
-            };
             assert_delta!(
                 &before, &after, "stargate_proxy_retry_exhausted_total", 1.0;
                 r#"model="application-error-model""#,

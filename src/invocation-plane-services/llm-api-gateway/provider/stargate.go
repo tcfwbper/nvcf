@@ -63,6 +63,7 @@ const (
 	headerInputTokens        = "X-Input-Tokens"
 	headerTokenEstimate      = "X-Token-Estimate"
 	headerStargateErrorCode  = "X-Stargate-Error-Code"
+	headerStargateMaxWaitMS  = "X-Stargate-Max-Wait-Ms"
 	overloadErrorCode        = "overloaded_error"
 	statusOverloaded         = 529
 
@@ -153,6 +154,15 @@ func NewStargateProvider(cfg config.StargateConfig) (*StargateProvider, error) {
 // up. Without that transport the client would return a 307 or 308 unfollowed
 // when the request body cannot be replayed, and any 3xx without a Location.
 func (p *StargateProvider) do(req *http.Request) (*http.Response, error) {
+	if err := setStargateRetryBudget(req); err != nil {
+		// Client.Do normally closes the request body, including on failure.
+		if req.Body != nil {
+			if closeErr := req.Body.Close(); closeErr != nil {
+				return nil, fmt.Errorf("%w (failed to close unsent request body)", err)
+			}
+		}
+		return nil, err
+	}
 	resp, err := p.client.Do(req)
 	if err != nil {
 		// A refused redirect comes back as a *url.Error naming the redirect
@@ -169,6 +179,24 @@ func (p *StargateProvider) do(req *http.Request) (*http.Response, error) {
 		return nil, redirectStatusError(resp.StatusCode)
 	}
 	return resp, nil
+}
+
+func setStargateRetryBudget(req *http.Request) error {
+	ctx := req.Context()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return nil
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return context.DeadlineExceeded
+	}
+	// A positive fraction rounds down to zero so Stargate skips retries after a rejection.
+	req.Header.Set(headerStargateMaxWaitMS, strconv.FormatInt(remaining.Milliseconds(), 10))
+	return nil
 }
 
 // rejectRedirectTransport turns any 3xx response into an error. The client
