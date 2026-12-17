@@ -36,6 +36,13 @@ pub(crate) use headers::{RequiredTunnelHeaders, validate_required_tunnel_headers
 pub(crate) use tunnel::TunnelRequestObserver;
 
 const MAX_TRACKED_CHAT_CHOICES: usize = 128;
+/// Shortest gap between two streamed-output progress observations of one
+/// request. A stream can carry one SSE event per token, and every observation
+/// logs, updates shared state and metrics, and feeds the stats collector, so
+/// per-token observations can use a whole CPU at a few hundred concurrent
+/// streams. Phase changes and terminal states are always observed at once,
+/// and the terminal observation carries the final counts.
+const OUTPUT_PROGRESS_OBSERVATION_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestObservationState {
@@ -188,6 +195,23 @@ pub(crate) struct RequestObserver {
     chat_calibration: Option<ChatCalibrationState>,
     state: RequestLifecycleState,
     runtime_state: PylonRuntimeState,
+    /// State of the last emitted observation. An observation in a new state
+    /// logs at info; repeated progress in the same state logs at debug.
+    last_emitted_state: Option<RequestObservationState>,
+    last_progress_emit_at: Option<Instant>,
+    output_progress_interval: Duration,
+    /// Set while one upstream event is applied. Emits are held until the
+    /// event's fields are all applied, so one observation carries them all.
+    applying_event: bool,
+    held_emit: Option<HeldEmit>,
+}
+
+/// An emit held while an upstream event is applied. `Unthrottled` wins over
+/// `Progress` because it must not be coalesced away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum HeldEmit {
+    Progress,
+    Unthrottled,
 }
 
 impl RequestObserver {
@@ -226,6 +250,11 @@ impl RequestObserver {
                 .then(ChatCalibrationState::default),
             state: RequestLifecycleState::UpstreamConnecting,
             runtime_state,
+            last_emitted_state: None,
+            last_progress_emit_at: None,
+            output_progress_interval: OUTPUT_PROGRESS_OBSERVATION_INTERVAL,
+            applying_event: false,
+            held_emit: None,
         };
         observer.emit();
         observer
@@ -292,7 +321,7 @@ impl RequestObserver {
         if token_bearing {
             backend.first_token_at.get_or_insert(observed_at);
         }
-        self.emit();
+        self.emit_output_progress();
     }
 
     pub(crate) fn observe_upstream_event(&mut self, observed_at: Instant) {
@@ -348,7 +377,7 @@ impl RequestObserver {
         }
         backend.output_tokens = output_tokens;
         backend.output_tokens_explicit = false;
-        self.emit();
+        self.emit_output_progress();
     }
 
     pub(crate) fn observe_output_calibration_details(
@@ -468,7 +497,7 @@ impl RequestObserver {
         backend.output_tokens_explicit = true;
         backend.output_tokens_from_chunk_usage = chunk_usage_observed;
         if emit_live_update && should_emit {
-            self.emit();
+            self.emit_output_progress();
         }
     }
 
@@ -503,6 +532,8 @@ impl RequestObserver {
             RequestLifecycleState::Terminal { .. } => return,
         };
         self.state = RequestLifecycleState::Terminal { outcome, backend };
+        self.applying_event = false;
+        self.held_emit = None;
         self.emit();
     }
 
@@ -523,7 +554,61 @@ impl RequestObserver {
             ),
         }
     }
+    #[cfg(test)]
+    fn set_output_progress_interval(&mut self, interval: Duration) {
+        self.output_progress_interval = interval;
+    }
+
+    /// Holds emits until `finish_upstream_event`, so an event that updates
+    /// several fields publishes one observation with all of them applied.
+    pub(crate) fn begin_upstream_event(&mut self) {
+        self.applying_event = true;
+    }
+
+    pub(crate) fn finish_upstream_event(&mut self) {
+        self.applying_event = false;
+        match self.held_emit.take() {
+            Some(HeldEmit::Unthrottled) => self.emit(),
+            Some(HeldEmit::Progress) => self.emit_output_progress(),
+            None => {}
+        }
+    }
+
+    fn hold_emit(&mut self, emit: HeldEmit) -> bool {
+        if self.applying_event {
+            self.held_emit = self.held_emit.max(Some(emit));
+        }
+        self.applying_event
+    }
+
+    /// Emits progress at most once per output progress interval while the
+    /// observation state is unchanged, in any phase. A state change, such as
+    /// the first output, is always emitted.
+    fn emit_output_progress(&mut self) {
+        if self.hold_emit(HeldEmit::Progress) {
+            return;
+        }
+        let now = Instant::now();
+        let state = self.state.observation_state();
+        if self.last_emitted_state == Some(state)
+            && self.last_progress_emit_at.is_some_and(|last| {
+                now.saturating_duration_since(last) < self.output_progress_interval
+            })
+        {
+            return;
+        }
+        self.last_progress_emit_at = Some(now);
+        self.publish();
+    }
+
     fn emit(&mut self) {
+        if self.hold_emit(HeldEmit::Unthrottled) {
+            return;
+        }
+        self.publish();
+    }
+
+    fn publish(&mut self) {
         let backend = self.state.backend();
         let input_interval = backend.and_then(|backend| {
             backend
@@ -563,7 +648,9 @@ impl RequestObserver {
                 .map(|instant| instant.saturating_duration_since(self.started_at)),
             total_duration: self.started_at.elapsed(),
         };
-        log_observation(&observation);
+        let state_changed = self.last_emitted_state != Some(observation.state);
+        self.last_emitted_state = Some(observation.state);
+        log_observation(&observation, state_changed);
         self.runtime_state.observe_request_for_generation(
             RequestObservationEvent {
                 observation,
@@ -586,8 +673,17 @@ impl RequestObserver {
     }
 }
 
-fn log_observation(observation: &RequestObservation) {
-    if !observation_logs_at_info(&observation.request_id) {
+fn log_observation(observation: &RequestObservation, state_changed: bool) {
+    if !state_changed {
+        tracing::debug!(
+            request_id = observation.request_id,
+            model_id = observation.model_id.as_str(),
+            state = ?observation.state,
+            output_messages = observation.output_messages,
+            output_tokens = observation.output_tokens,
+            "client request progress"
+        );
+    } else if !observation_logs_at_info(&observation.request_id) {
         tracing::debug!(
             request_id = observation.request_id,
             model_id = observation.model_id,
@@ -1129,6 +1225,7 @@ mod tests {
     fn input_interval_is_repeated_on_cumulative_output_and_terminal_events() {
         let (runtime_state, rx) = observed_runtime(8);
         let mut observer = test_observer("req-input-interval", runtime_state);
+        observer.set_output_progress_interval(Duration::ZERO);
         rx.try_recv().unwrap();
 
         let submitted_at = Instant::now();
@@ -1166,6 +1263,113 @@ mod tests {
         observer.complete();
         let terminal = rx.try_recv().unwrap();
         assert_eq!(terminal.input_interval(), output.input_interval());
+    }
+
+    #[tokio::test]
+    async fn streamed_output_progress_is_coalesced_until_the_terminal_observation() {
+        let (mut observer, rx, _) = responding_observer("req-output-progress").await;
+        observer.set_output_progress_interval(Duration::from_secs(3600));
+
+        observer.observe_generated_output(Instant::now(), true, 1, false);
+        let first = recv_observation(&rx, "first output should be emitted").await;
+        assert_eq!(first.state, RequestObservationState::OutputGeneration);
+        assert_eq!(first.output_messages, 1);
+
+        for output_tokens in 2..=50 {
+            observer.observe_generated_output(Instant::now(), true, output_tokens, false);
+            observer.observe_estimated_output_tokens_total(output_tokens);
+        }
+        observer.observe_output_tokens_generated_so_far(50);
+        assert!(
+            rx.try_recv().is_err(),
+            "progress inside the interval should not be emitted"
+        );
+
+        observer.complete();
+        let terminal = recv_observation(&rx, "terminal observation should be emitted").await;
+        assert_eq!(terminal.state, RequestObservationState::Complete);
+        assert_eq!(terminal.output_messages, 50);
+        assert_eq!(terminal.output_tokens, 50);
+        assert!(terminal.output_tokens_explicit);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn streamed_output_progress_is_emitted_once_the_interval_elapses() {
+        let (mut observer, rx, _) = responding_observer("req-output-progress-interval").await;
+        observer.set_output_progress_interval(Duration::ZERO);
+
+        observer.observe_generated_output(Instant::now(), true, 1, false);
+        recv_observation(&rx, "first output should be emitted").await;
+        observer.observe_generated_output(Instant::now(), true, 2, false);
+        let second = recv_observation(&rx, "progress after the interval should be emitted").await;
+        assert_eq!(second.state, RequestObservationState::OutputGeneration);
+        assert_eq!(second.output_messages, 2);
+    }
+
+    #[tokio::test]
+    async fn usage_only_progress_before_output_is_coalesced() {
+        let (mut observer, rx, _) = responding_observer("req-usage-only-progress").await;
+        observer.set_output_progress_interval(Duration::from_secs(3600));
+
+        observer.observe_output_tokens_generated_so_far(1);
+        let first = recv_observation(&rx, "first usage progress should be emitted").await;
+        assert_eq!(first.state, RequestObservationState::InputProcessing);
+        assert_eq!(first.output_tokens, 1);
+
+        for output_tokens in 2..=20 {
+            observer.observe_output_tokens_generated_so_far(output_tokens);
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "usage-only progress inside the interval should not be emitted"
+        );
+
+        observer.observe_generated_output(Instant::now(), true, 21, false);
+        let output = recv_observation(&rx, "first output should be emitted at once").await;
+        assert_eq!(output.state, RequestObservationState::OutputGeneration);
+        assert_eq!(output.output_tokens, 20);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn an_upstream_event_emits_once_with_all_of_its_fields() {
+        let (mut observer, rx, _) = responding_observer("req-upstream-event").await;
+        observer.set_output_progress_interval(Duration::from_millis(100));
+
+        observer.begin_upstream_event();
+        observer.observe_generated_output(Instant::now(), true, 1, false);
+        observer.observe_input_usage(42, None);
+        observer.observe_output_tokens_generated_so_far(1);
+        observer.finish_upstream_event();
+        let first = recv_observation(&rx, "first output should be emitted").await;
+        assert_eq!(first.state, RequestObservationState::OutputGeneration);
+        assert_eq!(first.output_tokens, 1);
+        assert_eq!(first.input_tokens, 42);
+        assert!(rx.try_recv().is_err(), "one event should emit once");
+
+        observer.last_progress_emit_at = Instant::now().checked_sub(Duration::from_millis(200));
+        observer.begin_upstream_event();
+        observer.observe_generated_output(Instant::now(), true, 10, false);
+        observer.observe_output_tokens_generated_so_far(10);
+        observer.finish_upstream_event();
+        let second = recv_observation(&rx, "progress after the interval should be emitted").await;
+        assert_eq!(second.output_messages, 2);
+        assert_eq!(second.output_tokens, 10);
+        assert!(rx.try_recv().is_err(), "one event should emit once");
+    }
+
+    #[tokio::test]
+    async fn a_new_observation_state_is_emitted_inside_the_interval() {
+        let (mut observer, rx, _) = responding_observer("req-output-progress-phase").await;
+        observer.set_output_progress_interval(Duration::from_secs(3600));
+
+        observer.observe_generated_output(Instant::now(), true, 1, false);
+        let first = recv_observation(&rx, "first output should be emitted").await;
+        assert_eq!(first.state, RequestObservationState::OutputGeneration);
+        observer.fail();
+        let terminal = recv_observation(&rx, "failure should be emitted").await;
+        assert_eq!(terminal.state, RequestObservationState::Failed);
     }
 
     #[test]
@@ -1386,6 +1590,7 @@ mod tests {
     #[tokio::test]
     async fn explicit_output_counter_corrects_prior_estimated_tokens() {
         let (mut observer, rx, _) = responding_observer("req-explicit-output").await;
+        observer.set_output_progress_interval(Duration::ZERO);
 
         observer.observe_estimated_output_tokens_total(5);
         let estimated =
@@ -1420,6 +1625,7 @@ mod tests {
     #[tokio::test]
     async fn output_calibration_facts_accumulate_through_terminal_observation() {
         let (mut observer, rx, _) = responding_observer("req-output-calibration-facts").await;
+        observer.set_output_progress_interval(Duration::ZERO);
 
         observer.observe_output_calibration_details(None, true);
         observer.observe_generated_output(Instant::now(), true, 4, true);
@@ -1515,6 +1721,7 @@ mod tests {
     #[tokio::test]
     async fn chunk_usage_counter_before_output_controls_live_token_accounting() {
         let (mut observer, rx, _) = responding_observer("req-early-chunk-usage").await;
+        observer.set_output_progress_interval(Duration::ZERO);
 
         observer.observe_output_tokens_generated_so_far(0);
         assert!(
