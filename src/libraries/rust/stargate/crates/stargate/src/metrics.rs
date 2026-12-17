@@ -105,6 +105,7 @@ define_stargate_metrics! {
         routing_session_selections_total("routing_session_selections_total", "Total number of cluster choices for session-classified requests by session state and whether the session's primary target was chosen", ["routing_key", "model", "algorithm", "session_state", "selection"]);
         proxy_retry_exhausted_total("proxy_retry_exhausted_total", "Total number of proxy requests that exhausted retry options", ["routing_key", "model", "reason"]);
         proxy_ambiguous_delivery_total("proxy_ambiguous_delivery_total", "Total number of proxy requests stopped because delivery may have occurred", ["routing_key", "model"]);
+        proxy_tunnel_loss_recovery_total("proxy_tunnel_loss_recovery_total", "Total number of proxy requests selected for tunnel-loss recovery, by final outcome", ["outcome"]);
         admission_rejections_total("admission_rejections_total", "Total number of requests rejected by local admission control", ["routing_key", "model", "reason"]);
         quic_connection_evictions_total("quic_connection_evictions_total", "Total number of QUIC connection pool evictions", ["inference_server_id", "reason"]);
         quic_hot_path_reconnect_total("quic_hot_path_reconnect_total", "Total number of direct QUIC reconnects attempted on the proxy hot path", ["inference_server_id", "result"]);
@@ -156,6 +157,11 @@ impl StargateMetrics {
         metrics.requests_total(None, "", "", "404").inc_by(0);
         metrics.reverse_tunnel_closes_total().inc_by(0);
         metrics.reverse_tunnel_replacements_total().inc_by(0);
+        for outcome in crate::http_proxy::TunnelLossRecoveryOutcome::ALL {
+            metrics
+                .proxy_tunnel_loss_recovery_total(outcome.as_str())
+                .inc_by(0);
+        }
         for outcome in stargate_tls::TlsReloadOutcome::ALL {
             metrics
                 .tls_reloads_total
@@ -216,6 +222,7 @@ impl StargateMetrics {
         GenericCounter<AtomicU64>, routing_session_selections_total(routing_key: Option<&str>, model: &str, algorithm: &str, session_state: &str, selection: &str) => [routing_key.unwrap_or(""), model, algorithm, session_state, selection];
         GenericCounter<AtomicU64>, proxy_retry_exhausted_total(routing_key: Option<&str>, model: &str, reason: &str) => [routing_key.unwrap_or(""), model, reason];
         GenericCounter<AtomicU64>, proxy_ambiguous_delivery_total(routing_key: Option<&str>, model: &str) => [routing_key.unwrap_or(""), model];
+        GenericCounter<AtomicU64>, proxy_tunnel_loss_recovery_total(outcome: &str) => [outcome];
         GenericCounter<AtomicU64>, admission_rejections_total(routing_key: Option<&str>, model: &str, reason: &str) => [routing_key.unwrap_or(""), model, reason];
         GenericCounter<AtomicU64>, quic_connection_evictions_total(inference_server_id: &str, reason: &str) => [inference_server_id, reason];
         GenericCounter<AtomicU64>, quic_hot_path_reconnect_total(inference_server_id: &str, result: &str) => [inference_server_id, result];
@@ -248,18 +255,21 @@ impl StargateMetrics {
     }
 
     /// Creates the routing target's failure series at 0, so a scrape tells "no
-    /// events" from "not scraped". Retry reasons are an open set, so only the
-    /// queue-estimate reason is created.
+    /// events" from "not scraped".
     pub(crate) fn init_routing_target_series(&self, routing_key: Option<&str>, model: &str) {
         for reason in crate::http_proxy::ADMISSION_REJECTION_REASONS {
             self.admission_rejections_total(routing_key, model, reason)
                 .inc_by(0);
         }
-        let retry_reason = stargate_protocol::tunnel_contract::RETRY_REASON_QUEUE_ESTIMATE_MISMATCH;
-        self.proxy_retries_total(routing_key, model, retry_reason)
-            .inc_by(0);
-        self.proxy_retry_exhausted_total(routing_key, model, retry_reason)
-            .inc_by(0);
+        for reason in [
+            stargate_protocol::tunnel_contract::RETRY_REASON_QUEUE_ESTIMATE_MISMATCH,
+            crate::http_proxy::RETRY_REASON_TUNNEL_LOST,
+        ] {
+            self.proxy_retries_total(routing_key, model, reason)
+                .inc_by(0);
+            self.proxy_retry_exhausted_total(routing_key, model, reason)
+                .inc_by(0);
+        }
         self.proxy_ambiguous_delivery_total(routing_key, model)
             .inc_by(0);
     }
@@ -419,6 +429,21 @@ mod tests {
     }
 
     #[test]
+    fn tunnel_loss_recovery_series_start_at_zero_in_each_namespace() {
+        for prefix in [DEFAULT_PREFIX, "llm_request_router_"] {
+            let metrics =
+                StargateMetrics::new_with_prefix(prefix).expect("metrics should initialize");
+            let body = metrics.gather_text().expect("metrics should encode");
+            for outcome in ["success", "failure", "cancelled"] {
+                let series = format!(
+                    "{prefix}proxy_tunnel_loss_recovery_total{{outcome=\"{outcome}\"}} 0\n"
+                );
+                assert!(body.contains(&series), "missing {series}in:\n{body}");
+            }
+        }
+    }
+
+    #[test]
     fn routing_expression_series_start_at_zero() {
         let metrics = StargateMetrics::new().expect("metrics should initialize");
         let mut series = metrics
@@ -490,6 +515,12 @@ mod tests {
             ),
             format!(
                 r#"stargate_proxy_retry_exhausted_total{{{label_prefix}"queue_estimate_mismatch",routing_key="routing-a"}} 0"#
+            ),
+            format!(
+                r#"stargate_proxy_retries_total{{{label_prefix}"tunnel_lost",routing_key="routing-a"}} 0"#
+            ),
+            format!(
+                r#"stargate_proxy_retry_exhausted_total{{{label_prefix}"tunnel_lost",routing_key="routing-a"}} 0"#
             ),
             r#"stargate_proxy_ambiguous_delivery_total{model="model-a",routing_key="routing-a"} 0"#
                 .to_owned(),

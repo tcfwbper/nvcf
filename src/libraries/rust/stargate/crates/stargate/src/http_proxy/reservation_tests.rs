@@ -38,6 +38,7 @@ use stargate_protocol::tunnel_contract::{
     HEADER_STARGATE_EXPECTED_QUEUE_MS, HEADER_STARGATE_RETRY_REASON, HEADER_STARGATE_RETRYABLE,
 };
 use stargate_protocol::{RecvStream, SendStream, TunnelTransportProtocol};
+use tokio::sync::Notify;
 
 use super::test_support::test_proxy_app_state;
 use super::{OpenAiProxyEndpoint, ProxyAppState, proxy_openai_request};
@@ -45,9 +46,9 @@ use crate::auth::OpenAuthenticator;
 use crate::routing_state::{RegistrationIdentity, RoutingTargetKey, RunningRegistration};
 use crate::tunnel::{QuicHttpProxy, QuicTunnelConfig};
 
-const MODEL: &str = "model-reservation";
+pub(super) const MODEL: &str = "model-reservation";
 const CLUSTER: &str = "cluster-reservation";
-const INPUT_TOKENS: u64 = 37;
+pub(super) const INPUT_TOKENS: u64 = 37;
 const BASE_QUEUE_MS: u64 = 5;
 const LAST_MEAN_INPUT_TPS: f64 = 100.0;
 /// Queue time one reservation adds: 37 tokens at 100 tokens/s.
@@ -56,47 +57,71 @@ const RESERVATION_QUEUE_MS: u64 = 370;
 const UNEXPIRING_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy)]
-enum MockReply {
+pub(super) enum MockReply {
     Respond {
         status: u16,
         headers: &'static [(&'static str, &'static str)],
     },
     ResetStream,
+    /// Reads the request, then closes the connection without a response.
+    LoseTunnel,
+    /// Reads the request and sends 200 response headers, then closes the
+    /// connection.
+    LoseTunnelAfterHeaders,
 }
 
-const OK_REPLY: MockReply = MockReply::Respond {
+pub(super) const OK_REPLY: MockReply = MockReply::Respond {
     status: 200,
     headers: &[],
 };
 
+/// Optional points where a mock tunnel waits for the test to notify it.
+#[derive(Clone, Default)]
+pub(super) struct MockGates {
+    /// Holds each incoming connection before its handshake.
+    pub(super) accept: Option<Arc<Notify>>,
+    /// Holds each tunnel loss until the test is ready for it.
+    pub(super) loss: Option<Arc<Notify>>,
+    /// Grants each connection no request streams until notified.
+    pub(super) credit: Option<Arc<Notify>>,
+    /// Holds each response until the test is ready for it.
+    pub(super) response: Option<Arc<Notify>>,
+}
+
 /// Raw QUIC tunnel endpoint standing in for Pylon. It records every request
 /// header block Stargate sends and answers with a fixed reply.
-struct MockTunnel {
+pub(super) struct MockTunnel {
     endpoint: quinn::Endpoint,
     received: Arc<Mutex<Vec<HeaderMap>>>,
 }
 
 impl MockTunnel {
-    fn start(reply: MockReply) -> Self {
-        Self::start_with_stream_limit(reply, None)
+    pub(super) fn start(reply: MockReply) -> Self {
+        Self::start_gated(reply, MockGates::default())
     }
 
     /// Accepts connections but grants no request streams, so Stargate's
     /// stream open blocks until it times out or is cancelled.
     fn start_without_stream_capacity() -> Self {
-        Self::start_with_stream_limit(OK_REPLY, Some(0))
+        Self::start_gated(
+            OK_REPLY,
+            MockGates {
+                credit: Some(Arc::new(Notify::new())),
+                ..MockGates::default()
+            },
+        )
     }
 
-    fn start_with_stream_limit(reply: MockReply, max_bidi_streams: Option<u32>) -> Self {
+    pub(super) fn start_gated(reply: MockReply, gates: MockGates) -> Self {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut server_config = stargate_tls::build_quic_server_config(
             &stargate_tls::ServerTlsIdentity::SelfSigned,
             TunnelTransportProtocol::RawQuic.alpn_protocols(),
         )
         .expect("mock tunnel server config should build");
-        if let Some(max_bidi_streams) = max_bidi_streams {
+        if gates.credit.is_some() {
             let mut transport = quinn::TransportConfig::default();
-            transport.max_concurrent_bidi_streams(max_bidi_streams.into());
+            transport.max_concurrent_bidi_streams(0_u8.into());
             server_config.transport_config(Arc::new(transport));
         }
         let endpoint = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
@@ -106,13 +131,28 @@ impl MockTunnel {
         let accept_received = Arc::clone(&received);
         tokio::spawn(async move {
             while let Some(incoming) = accept_endpoint.accept().await {
+                if let Some(gate) = &gates.accept {
+                    gate.notified().await;
+                }
                 let received = Arc::clone(&accept_received);
+                let gates = gates.clone();
                 tokio::spawn(async move {
                     let Ok(connection) = incoming.await else {
                         return;
                     };
+                    if let Some(gate) = &gates.credit {
+                        gate.notified().await;
+                        connection.set_max_concurrent_bi_streams(1_u8.into());
+                    }
                     while let Ok((send, recv)) = connection.accept_bi().await {
-                        tokio::spawn(serve_stream(send, recv, reply, Arc::clone(&received)));
+                        tokio::spawn(serve_stream(
+                            connection.clone(),
+                            send,
+                            recv,
+                            reply,
+                            Arc::clone(&received),
+                            gates.clone(),
+                        ));
                     }
                 });
             }
@@ -129,7 +169,7 @@ impl MockTunnel {
         )
     }
 
-    fn request_count(&self) -> usize {
+    pub(super) fn request_count(&self) -> usize {
         self.received.lock().len()
     }
 
@@ -154,10 +194,12 @@ impl Drop for MockTunnel {
 }
 
 async fn serve_stream(
+    connection: quinn::Connection,
     mut quinn_send: quinn::SendStream,
     quinn_recv: quinn::RecvStream,
     reply: MockReply,
     received: Arc<Mutex<Vec<HeaderMap>>>,
+    gates: MockGates,
 ) {
     let mut recv = RecvStream::new(quinn_recv);
     let Ok(request_headers) = recv.recv_header().await else {
@@ -170,11 +212,19 @@ async fn serve_stream(
             return;
         }
         MockReply::Respond { status, headers } => (status, headers),
+        MockReply::LoseTunnel | MockReply::LoseTunnelAfterHeaders => (200, &[][..]),
     };
     while let Ok(frame) = recv.recv_body().await {
         if frame.into_body().is_none() {
             break;
         }
+    }
+    if matches!(reply, MockReply::LoseTunnel) {
+        lose_tunnel(&connection, gates.loss.as_deref()).await;
+        return;
+    }
+    if let Some(gate) = &gates.response {
+        gate.notified().await;
     }
     let mut response_headers = HeaderMap::new();
     response_headers.insert(
@@ -188,6 +238,12 @@ async fn serve_stream(
         );
     }
     let mut send = SendStream::new(quinn_send);
+    if matches!(reply, MockReply::LoseTunnelAfterHeaders) {
+        if send.send_header(response_headers).await.is_ok() {
+            lose_tunnel(&connection, gates.loss.as_deref()).await;
+        }
+        return;
+    }
     if send.send_header(response_headers).await.is_ok()
         && send
             .send_body(bytes::Bytes::from_static(b"{}"))
@@ -198,7 +254,14 @@ async fn serve_stream(
     }
 }
 
-fn proxy_app(ttl_min: Duration, ttl_max: Duration) -> ProxyAppState {
+async fn lose_tunnel(connection: &quinn::Connection, gate: Option<&Notify>) {
+    if let Some(gate) = gate {
+        gate.notified().await;
+    }
+    connection.close(0u32.into(), b"tunnel lost");
+}
+
+pub(super) fn proxy_app(ttl_min: Duration, ttl_max: Duration) -> ProxyAppState {
     proxy_app_with_request_timeout(ttl_min, ttl_max, Duration::from_secs(5))
 }
 
@@ -238,7 +301,7 @@ fn target() -> RoutingTargetKey {
 }
 
 /// Registers one active direct backend in the shared test cluster.
-async fn register_backend(
+pub(super) async fn register_backend(
     app: &ProxyAppState,
     inference_server_id: &str,
     tunnel: &MockTunnel,

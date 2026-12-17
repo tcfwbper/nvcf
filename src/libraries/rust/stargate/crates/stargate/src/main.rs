@@ -225,7 +225,7 @@ struct Args {
         value_name = "N"
     )]
     proxy_max_connect_retries: u32,
-    /// Maximum retries for explicit retryable upstream responses
+    /// Maximum retries shared by retryable upstream responses and opted-in tunnel loss
     #[arg(
         long,
         default_value_t = 2,
@@ -233,6 +233,17 @@ struct Args {
         value_name = "N"
     )]
     proxy_max_request_retries: u32,
+    /// Maximum retries of a buffered POST on another backend after its tunnel
+    /// fails before response headers. Each retry also counts toward
+    /// --proxy-max-request-retries. 0 disables; 1 is recommended. The original
+    /// backend may already have processed the request.
+    #[arg(
+        long,
+        default_value_t = 0,
+        env = "STARGATE_PROXY_MAX_TUNNEL_LOSS_RETRIES",
+        value_name = "N"
+    )]
+    proxy_max_tunnel_loss_retries: u32,
     /// Maximum request body bytes buffered for proxy retry replay
     #[arg(
         long,
@@ -1124,6 +1135,10 @@ mod tests {
         let args = parse_args("");
         let retry = proxy_retry_config_from_args(&args).expect("retry config should parse");
         assert_eq!(
+            retry.max_tunnel_loss_retries, 0,
+            "tunnel-loss replay is opt-in"
+        );
+        assert_eq!(
             retry_values(&retry),
             retry_values(&ProxyRetryConfig::default())
         );
@@ -1133,11 +1148,13 @@ mod tests {
     fn proxy_retry_cli_overrides_are_applied() {
         let args = parse_args(
             "--proxy-max-connect-retries 7 --proxy-max-request-retries 9 \
+             --proxy-max-tunnel-loss-retries 3 \
              --proxy-max-replay-body-bytes 12345 \
              --proxy-require-pylon-retry-signal=false \
              --proxy-retry-budget-header x-test-budget-ms",
         );
         let retry = proxy_retry_config_from_args(&args).expect("retry config should parse");
+        assert_eq!(retry.max_tunnel_loss_retries, 3);
         assert_eq!(
             retry_values(&retry),
             (7, 9, 12345, false, Some("x-test-budget-ms"))

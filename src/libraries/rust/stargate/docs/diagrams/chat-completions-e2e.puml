@@ -67,12 +67,13 @@ QuicProxy -> TunnelSvr: finish (half-close)
 
 note over Proxy,QuicProxy
   Transport failures may be retried before body submission.
-  After submission, a transport failure returns an error:
-  the backend may already have applied the POST.
-  Local buffered writes do not prove backend receipt.
-  A dead peer can therefore cause a 502 even when it
-  never received the POST, including during rollouts.
-  This conservative choice prevents duplicate submissions.
+  After submission, the backend may have applied the POST.
+  By default, a transport failure ends the request.
+  With STARGATE_PROXY_MAX_TUNNEL_LOSS_RETRIES=1, Stargate can retry
+  a fully buffered POST once on another backend if the original
+  tunnel fails before response headers. Stargate checks admission
+  again and opens the stream within the shared retry budget.
+  Registration loss alone does not interrupt a live stream.
   Explicit retryable pylon rejections can still be replayed
   within the configured retry limits.
 end note

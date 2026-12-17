@@ -30,13 +30,14 @@ use crate::routing_state::{RoutedInferenceServerSnapshot, RoutingReservation};
 
 use super::ProxyAppState;
 use super::retry::{
-    FinalRetryDisposition, RetryDecision, UpstreamRetry, decide_proxy_error_retry,
+    FinalRetryDisposition, ProxyError, ProxyRetry, RETRY_REASON_BUDGET_EXHAUSTED,
+    RETRY_REASON_TUNNEL_LOST, RetryDecision, UpstreamRetry, decide_proxy_error_retry,
     decide_upstream_response_retry, header_str, is_internal_capacity_rejection,
     is_model_server_error_reason, retry_budget_has_remaining,
     should_release_queue_mismatch_reservation,
 };
 use super::routing::overloaded_response;
-use super::run::{ProxyRequestRun, SelectedClusterRun};
+use super::run::{ProxyRequestRun, SelectedClusterRun, TunnelLossRecovery};
 use super::upstream::{
     UpstreamStreamingResponse, copy_forwardable_headers, headers_for_upstream_attempt,
     proxy_via_quic_streaming,
@@ -60,6 +61,7 @@ pub(super) struct ProxyAttemptCounters {
     pub(super) attempt: u32,
     connect_retries: u32,
     request_retries: u32,
+    tunnel_loss_retries: u32,
     has_non_overload_retry: bool,
 }
 
@@ -69,6 +71,7 @@ pub(super) enum ProxyAttemptOutcome {
     RetrySameBackend(Arc<RoutedInferenceServerSnapshot>),
     RetryAlternateBackend(String),
     RetryAlternateCluster(String),
+    RetryRoutingWithoutBackend(String),
 }
 
 impl ProxyRequestRun<'_> {
@@ -124,6 +127,15 @@ impl ProxyRequestRun<'_> {
                 }
             }
         }
+        // Routing waits and reconnects can outlast the deadline checked when
+        // the replay was allowed.
+        let replay_deadline = self
+            .request
+            .retry_deadline
+            .filter(|_| self.attempt_counters.tunnel_loss_retries > 0);
+        if !retry_budget_has_remaining(replay_deadline) {
+            return finish_unsent_replay(self);
+        }
 
         let reservation: Option<RoutingReservation> =
             selected.cluster.reserve_backend_with_rtt_ttl(
@@ -160,13 +172,13 @@ impl ProxyRequestRun<'_> {
             selected.expected_queue_ms,
         );
         let upstream_start = Instant::now();
-        let mut request_body_started = false;
         let upstream = proxy_via_quic_streaming(
             self.app,
             &chosen.registration,
             self.request.method.clone(),
             &self.request.path_and_query,
             attempt_headers,
+            replay_deadline,
             || {
                 // The tunnel calls this after opening the stream and sending
                 // the request head, so the soft expiry starts only once the
@@ -175,11 +187,7 @@ impl ProxyRequestRun<'_> {
                 if let Some(reservation) = &reservation {
                     reservation.arm();
                 }
-                let body = self.request.replay_body.body_for_attempt()?;
-                // After handing the body to the tunnel, a transport failure
-                // cannot establish whether the backend applied this POST.
-                request_body_started = true;
-                Ok(body)
+                self.request.replay_body.body_for_attempt()
             },
         )
         .instrument(upstream_span.clone())
@@ -188,19 +196,44 @@ impl ProxyRequestRun<'_> {
 
         let upstream = match upstream {
             Ok(upstream) => upstream,
-            Err(status) => {
+            Err(ProxyError::BeforeSubmission(_))
+                if !retry_budget_has_remaining(replay_deadline) =>
+            {
+                return finish_unsent_replay(self);
+            }
+            Err(error) => {
                 match decide_proxy_error_retry(
-                    status,
+                    error,
                     &self.app.retry,
                     retry_budget_has_remaining(self.request.retry_deadline),
                     self.attempt_counters.connect_retries,
-                    request_body_started,
+                    self.attempt_counters.request_retries,
+                    self.attempt_counters.tunnel_loss_retries,
                     self.request.replay_body.replay_readiness(),
                 ) {
                     RetryDecision::Final(disposition) => {
-                        return finish_attempt(self, chosen, disposition, Err(status));
+                        return finish_attempt(self, chosen, disposition, Err(error.status()));
                     }
-                    RetryDecision::Retry(()) => {}
+                    RetryDecision::Retry(ProxyRetry::TunnelLost) => {
+                        // Rerouted admission must not count this request twice.
+                        if let Some(reservation) = reservation {
+                            reservation.release();
+                        }
+                        self.attempt_counters.tunnel_loss_retries += 1;
+                        let metrics = &self.app.metrics;
+                        self.tunnel_loss_recovery
+                            .get_or_insert_with(|| TunnelLossRecovery::new(metrics));
+                        self.record_request_retry(
+                            chosen,
+                            error.status(),
+                            RETRY_REASON_TUNNEL_LOST,
+                            "retrying submitted request after tunnel loss before response headers",
+                        );
+                        return ProxyAttemptOutcome::RetryRoutingWithoutBackend(
+                            chosen.inference_server_id.clone(),
+                        );
+                    }
+                    RetryDecision::Retry(ProxyRetry::Connect) => {}
                 }
 
                 self.attempt_counters.connect_retries += 1;
@@ -269,20 +302,31 @@ impl ProxyRequestRun<'_> {
                 "retrying request after retryable upstream response",
             ),
         };
+        self.record_request_retry(chosen, upstream.status, &retry_reason, message);
+        outcome
+    }
+
+    fn record_request_retry(
+        &mut self,
+        chosen: &RoutedInferenceServerSnapshot,
+        status: StatusCode,
+        retry_reason: &str,
+        message: &str,
+    ) {
         self.attempt_counters.request_retries += 1;
         if retry_reason != RETRY_REASON_UPSTREAM_OVERLOADED {
             self.attempt_counters.has_non_overload_retry = true;
         }
-        self.record_retry(&retry_reason);
+        self.record_retry(retry_reason);
         warn!(
+            request_id = %self.request.request_inputs.request_id,
             inference_server_id = %chosen.inference_server_id,
             cluster_id = %chosen.cluster_id,
-            status = %upstream.status,
+            status = %status,
             request_retries = self.attempt_counters.request_retries,
             retry_reason = %retry_reason,
             "{message}"
         );
-        outcome
     }
 
     fn record_retry(&self, reason: &str) {
@@ -361,7 +405,7 @@ fn proxy_upstream_attempt_span(
 fn record_proxy_attempt_result(
     run: &ProxyRequestRun<'_>,
     chosen: &RoutedInferenceServerSnapshot,
-    upstream: &Result<UpstreamStreamingResponse, StatusCode>,
+    upstream: &Result<UpstreamStreamingResponse, ProxyError>,
     upstream_span: &Span,
     upstream_start: Instant,
 ) {
@@ -375,7 +419,7 @@ fn record_proxy_attempt_result(
     record_upstream_result_to_span(upstream_span, upstream, upstream_start.elapsed(), true);
     let attempt_result = match upstream {
         Ok(response) => format!("upstream_{}", response.status.as_u16()),
-        Err(status) => format!("proxy_{}", status.as_u16()),
+        Err(error) => format!("proxy_{}", error.status().as_u16()),
     };
     metrics
         .proxy_attempts_total(
@@ -453,7 +497,7 @@ fn finish_attempt(
         )
         .inc();
     if let Some(failure) = failure {
-        failure.log(run, chosen, status);
+        failure.log(run, Some(chosen), status);
     }
     if capacity_rejected {
         return ProxyAttemptOutcome::ReturnFinal(overloaded_response());
@@ -462,6 +506,26 @@ fn finish_attempt(
         Ok(response) => ProxyAttemptOutcome::ReturnFinal(response),
         Err(status) => ProxyAttemptOutcome::ProxyError(status),
     }
+}
+
+/// The alternate never received the replay, so the final status names no backend.
+fn finish_unsent_replay(run: &ProxyRequestRun<'_>) -> ProxyAttemptOutcome {
+    let status = StatusCode::BAD_GATEWAY;
+    let disposition = FinalRetryDisposition::Exhausted(RETRY_REASON_BUDGET_EXHAUSTED.to_string());
+    let metrics = &run.app.metrics;
+    Span::current().record("proxy.retry_reason", RETRY_REASON_BUDGET_EXHAUSTED);
+    metrics
+        .proxy_retry_exhausted_total(
+            run.routing_key(),
+            run.model_id(),
+            RETRY_REASON_BUDGET_EXHAUSTED,
+        )
+        .inc();
+    metrics
+        .requests_total(run.routing_key(), run.model_id(), "", status.as_str())
+        .inc();
+    RequestFailureContext::new(&disposition, &Err(status)).log(run, None, status);
+    ProxyAttemptOutcome::ProxyError(status)
 }
 
 /// Client errors passed through unchanged are the caller's problem; every
@@ -510,14 +574,14 @@ impl RequestFailureContext {
     fn log(
         &self,
         run: &ProxyRequestRun<'_>,
-        chosen: &RoutedInferenceServerSnapshot,
+        chosen: Option<&RoutedInferenceServerSnapshot>,
         status: StatusCode,
     ) {
         warn!(
             routing_key = ?run.routing_key(),
             model_id = %run.model_id(),
-            inference_server_id = %chosen.inference_server_id,
-            cluster_id = %chosen.cluster_id,
+            inference_server_id = %chosen.map_or("", |chosen| chosen.inference_server_id.as_str()),
+            cluster_id = %chosen.map_or("", |chosen| chosen.cluster_id.as_str()),
             status = status.as_u16(),
             source = %self.source,
             disposition = %self.disposition,
@@ -587,12 +651,14 @@ fn pylon_error_code(status: StatusCode, headers: &HeaderMap) -> Option<HeaderVal
 
 fn record_upstream_result_to_span(
     span: &Span,
-    result: &Result<UpstreamStreamingResponse, StatusCode>,
+    result: &Result<UpstreamStreamingResponse, ProxyError>,
     ttfb: std::time::Duration,
     error_field: bool,
 ) {
     span.record("proxy.time_to_first_byte_ms", ttfb.as_secs_f64() * 1000.0);
-    let status = upstream_status(result);
+    let status = result
+        .as_ref()
+        .map_or_else(|error| error.status(), |response| response.status);
     let field = if result.is_err() && error_field {
         "proxy.error"
     } else {

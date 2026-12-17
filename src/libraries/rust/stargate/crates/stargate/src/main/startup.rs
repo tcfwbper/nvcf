@@ -324,6 +324,7 @@ pub(super) fn proxy_retry_config_from_args(args: &Args) -> Result<ProxyRetryConf
     Ok(ProxyRetryConfig {
         max_connect_retries: args.proxy_max_connect_retries,
         max_request_retries: args.proxy_max_request_retries,
+        max_tunnel_loss_retries: args.proxy_max_tunnel_loss_retries,
         max_replay_body_bytes: args.proxy_max_replay_body_bytes,
         require_pylon_retry_signal: args.proxy_require_pylon_retry_signal,
         request_retry_budget_ms_header,

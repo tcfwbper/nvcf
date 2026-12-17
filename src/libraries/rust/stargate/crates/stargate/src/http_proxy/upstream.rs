@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Instant;
+
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use stargate_protocol::common::{connection_header_names, is_hop_by_hop_header};
@@ -26,6 +28,7 @@ use crate::routing_state::RegistrationGeneration;
 use crate::telemetry::inject_trace_context;
 use crate::tunnel::ResponseHeaderTimeout;
 
+use super::retry::{ProxyError, retry_budget_has_remaining};
 use super::{HEADER_ROUTING_METHOD, ProxyAppState};
 
 pub(super) struct UpstreamStreamingResponse {
@@ -40,26 +43,50 @@ pub(super) async fn proxy_via_quic_streaming(
     method: Method,
     path_and_query: &str,
     forwarded_headers: HeaderMap,
+    send_deadline: Option<Instant>,
     request_body: impl FnOnce() -> Result<Body, StatusCode> + Send,
-) -> Result<UpstreamStreamingResponse, StatusCode> {
+) -> Result<UpstreamStreamingResponse, ProxyError> {
     let inference_server_id = registration.inference_server_id();
-    let streaming_resp = app
-        .quic_proxy
-        .open_streaming_request(registration, method, path_and_query, forwarded_headers)
-        .await
-        .map_err(|error| {
-            warn!(inference_server_id = %inference_server_id, error = %error, "quic upstream request failed");
-            StatusCode::BAD_GATEWAY
-        })?
-        .send_body_and_recv_response(request_body()?)
-        .await
-        .map_err(|error| {
-            warn!(inference_server_id = %inference_server_id, error = %error, "quic upstream request failed");
-            if error.is::<ResponseHeaderTimeout>() {
-                StatusCode::GATEWAY_TIMEOUT
-            } else {
-                StatusCode::BAD_GATEWAY
+    let track_tunnel_loss = app.retry.max_tunnel_loss_retries > 0 && method == Method::POST;
+    let open = app.quic_proxy.open_streaming_request(
+        registration,
+        method,
+        path_and_query,
+        forwarded_headers,
+        track_tunnel_loss,
+    );
+    let opened = match send_deadline {
+        // If credit and expiry arrive together, do not poll the stream open
+        // first: it also sends the request headers.
+        Some(deadline) => tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline.into()) => {
+                return Err(ProxyError::BeforeSubmission(StatusCode::BAD_GATEWAY));
             }
+            result = open => result,
+        },
+        None => open.await,
+    };
+    let (request, tunnel) = opened.map_err(|error| {
+        warn!(inference_server_id = %inference_server_id, error = %error, "quic upstream request failed");
+        ProxyError::BeforeSubmission(StatusCode::BAD_GATEWAY)
+    })?;
+    if !retry_budget_has_remaining(send_deadline) {
+        return Err(ProxyError::BeforeSubmission(StatusCode::BAD_GATEWAY));
+    }
+    let streaming_resp = request
+        .send_body_and_recv_response(request_body().map_err(ProxyError::BeforeSubmission)?)
+        .await
+        .map_err(|error| {
+            let failure = if error.is::<ResponseHeaderTimeout>() {
+                ProxyError::Submitted(StatusCode::GATEWAY_TIMEOUT)
+            } else if tunnel.is_lost() {
+                ProxyError::TunnelLost
+            } else {
+                ProxyError::Submitted(StatusCode::BAD_GATEWAY)
+            };
+            warn!(inference_server_id = %inference_server_id, error = %error, "quic upstream request failed");
+            failure
         })?;
 
     let status = streaming_resp.status;
@@ -75,8 +102,6 @@ pub(super) async fn proxy_via_quic_streaming(
         while let Some(chunk) = body_stream.recv_body().await.transpose() {
             let failed = chunk.is_err();
             if let Err(error) = &chunk {
-                // A mid-stream failure is the only router-side signal that an
-                // in-flight request died with its backend.
                 attempt_span.in_scope(|| {
                     warn!(
                         inference_server_id = %registration.inference_server_id(),
@@ -292,11 +317,15 @@ mod tests {
             Method::POST,
             "/v1/chat/completions",
             HeaderMap::new(),
+            None,
             || replay_body.body_for_attempt(),
         )
         .await;
 
-        assert_eq!(result.err(), Some(StatusCode::BAD_GATEWAY));
+        assert_eq!(
+            result.err(),
+            Some(ProxyError::BeforeSubmission(StatusCode::BAD_GATEWAY))
+        );
 
         let attempt_body = replay_body.body_for_attempt().unwrap();
         let attempt_bytes = axum::body::to_bytes(attempt_body, 1024).await.unwrap();

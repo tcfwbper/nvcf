@@ -43,6 +43,16 @@ use super::{QuicTunnelConfig, StreamingResponse};
 /// timeout, which is sized for queued inference.
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
+// A registration can retire, replace its tunnel, or keep other connections
+// alive while this stream is in flight. Only its own connection proves loss.
+pub(crate) struct AttemptTunnel(Option<TunnelConnection>);
+
+impl AttemptTunnel {
+    pub(crate) fn is_lost(&self) -> bool {
+        self.0.as_ref().is_some_and(|tunnel| !tunnel.is_healthy())
+    }
+}
+
 pub(super) fn health_request_headers(inference_server_id: &str) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -220,8 +230,8 @@ impl QuicHttpProxy {
         headers: HeaderMap,
         body: Body,
     ) -> Result<StreamingResponse> {
-        let request = self
-            .open_streaming_request(registration, method, path_and_query, headers)
+        let (request, _) = self
+            .open_streaming_request(registration, method, path_and_query, headers, false)
             .await?;
         request.send_body_and_recv_response(body).await
     }
@@ -232,7 +242,8 @@ impl QuicHttpProxy {
         method: Method,
         path_and_query: &str,
         headers: HeaderMap,
-    ) -> Result<OpenStreamingRequest> {
+        track_tunnel_loss: bool,
+    ) -> Result<(OpenStreamingRequest, AttemptTunnel)> {
         let _span = info_span!("quic_http_proxy");
         let request =
             OpenTunnelRequest::new(method, path_and_query, headers, self.config.request_timeout);
@@ -248,12 +259,14 @@ impl QuicHttpProxy {
             .choose_healthy()
             .ok_or_else(|| anyhow!("connection to inference server '{server_id}' is closed"))?;
 
-        tokio::time::timeout(
+        let tunnel = AttemptTunnel(track_tunnel_loss.then(|| connection.clone()));
+        let stream = tokio::time::timeout(
             self.config.request_timeout,
             connection.open_streaming_request(request),
         )
         .await
-        .map_err(|_| anyhow!("quic request timed out"))?
+        .map_err(|_| anyhow!("quic request timed out"))??;
+        Ok((stream, tunnel))
     }
 }
 

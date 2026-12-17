@@ -34,7 +34,8 @@ backends on loopback, and checks the reverse tunnel QUIC liveness flags
   3. One Pylon is frozen with SIGSTOP, so its tunnel goes silent without a
      close. Within the idle timeout plus 3 s, Stargate must close that
      tunnel, remove the Pylon from routing, and count one tunnel close in
-     stargate_reverse_tunnel_closes_total. The other backend keeps serving.
+     stargate_reverse_tunnel_closes_total. With --proxy-max-tunnel-loss-retries 1,
+     the other backend completes the POST sent to the frozen Pylon.
   4. The frozen Pylon resumes with SIGCONT, reconnects, and serves again.
 
 Before the cases, Stargate must refuse to start with a keep-alive interval
@@ -222,7 +223,7 @@ tunnel_close_count() {
 # a final [DONE], then prints the Pylon that served it.
 chat_request() {
     local request_id="$1" body="${run_dir}/response-$1.txt" status events backend
-    status=$(curl -sS -N --max-time 20 -o "${body}" -D "${body}.headers" -w '%{http_code}' \
+    status=$(curl -sS -N --max-time "$((detect_limit_seconds + 5))" -o "${body}" -D "${body}.headers" -w '%{http_code}' \
         "http://127.0.0.1:${sg_http}/v1/chat/completions" \
         -H 'content-type: application/json' \
         -H "x-request-id: ${request_id}" \
@@ -278,6 +279,7 @@ start_stack() {
     while IFS= read -r line; do args+=("${line}"); done < <(stargate_args "${protocol}")
     start "${run_dir}/stargate.log" env RUST_LOG=info NO_COLOR=1 \
         "${release_dir}/stargate" "${args[@]}" \
+        --proxy-max-tunnel-loss-retries 1 \
         --reverse-tunnel-keep-alive-interval-ms "${keep_alive_ms}" \
         --reverse-tunnel-max-idle-timeout-ms "${idle_timeout_ms}"
 
@@ -354,6 +356,11 @@ run_case() {
     close_count=$(tunnel_close_count)
     [[ -n "${close_count}" ]] || fail "stargate does not export stargate_reverse_tunnel_closes_total"
     kill -STOP "${pylon_pids[1]}"
+    local request_pids=() request
+    for request in in-flight-1 in-flight-2; do
+        chat_request "${request}" >"${run_dir}/${request}.backend" &
+        request_pids+=("$!")
+    done
     until [[ "$(tunnel_closes b)" -gt "${closes_b}" ]]; do
         elapsed=$((SECONDS - started))
         [[ ${elapsed} -le ${detect_limit_seconds} ]] ||
@@ -372,6 +379,21 @@ run_case() {
     [[ "$(tunnel_close_count)" == "$((close_count + 1))" ]] ||
         fail "stargate_reverse_tunnel_closes_total should be $((close_count + 1)), got $(tunnel_close_count)"
     echo "PASS: stargate removed pylon-b from routing and counted one tunnel close"
+
+    for request in "${request_pids[@]}"; do
+        wait "${request}"
+    done
+    for request in in-flight-1 in-flight-2; do
+        [[ "$(<"${run_dir}/${request}.backend")" == pylon-a ]] ||
+            fail "pylon-a did not complete ${request}"
+    done
+    grep -Eq 'proxying request .*request_id=in-flight-[12] .*inference_server_id=pylon-b ' \
+        "${run_dir}/stargate.log" || fail "neither request reached the frozen tunnel"
+    curl -sf "http://127.0.0.1:${sg_metrics}/metrics" |
+        awk '/^stargate_proxy_retries_total\{.*reason="tunnel_lost"/ { retries += $2 }
+             /^stargate_proxy_tunnel_loss_recovery_total\{outcome="success"/ { recovered += $2 }
+             END { exit retries != 1 || recovered != 1 }' || fail "expected one retry and one completed recovery"
+    echo "PASS: pylon-a completed both requests with one tunnel loss retry"
 
     # pylon-b is out of routing, so every request must be a complete stream
     # from pylon-a.

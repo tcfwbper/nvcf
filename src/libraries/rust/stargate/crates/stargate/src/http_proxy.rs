@@ -43,6 +43,8 @@ mod routing;
 mod routing_method_drift_tests;
 mod run;
 mod trace;
+#[cfg(test)]
+mod tunnel_loss_tests;
 mod unread_body;
 mod upstream;
 pub(crate) use diagnostics::DebugConfig;
@@ -52,8 +54,10 @@ use request::{
     validate_load_balancer_request_requirements,
 };
 pub use retry::ProxyRetryConfig;
+pub(crate) use retry::RETRY_REASON_TUNNEL_LOST;
 use retry::{ReplayableRequestBody, retry_budget_deadline};
 pub(crate) use routing::ADMISSION_REJECTION_REASONS;
+pub(crate) use run::TunnelLossRecoveryOutcome;
 use run::{PreparedProxyRequest, ProxyRequestRun};
 use trace::{RequestTraceFields, proxy_openai_request_span, record_request_to_span};
 use unread_body::track_unread_body;
