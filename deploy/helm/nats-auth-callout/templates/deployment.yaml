@@ -63,7 +63,7 @@ spec:
         {{- if .Values.imagePullSecrets }}
         {{- toYaml .Values.imagePullSecrets | nindent 8 }}
         {{- end }}
-        {{- if or .Values.registry.existingSecret .Values.registry.username }}
+        {{- if or .Values.registry.existingSecret (and .Values.registry.server .Values.registry.username) }}
         - name: {{ .Values.registry.existingSecret | default (printf "%s-registry" (include "app.fullname" .)) }}
         {{- end }}
       containers:

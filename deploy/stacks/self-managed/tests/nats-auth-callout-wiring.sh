@@ -101,6 +101,27 @@ expected_image="$expected_repository:$chart_app_version"
 test "$actual_image" = "$expected_image" ||
   fail "rendered image is $actual_image, expected $expected_image"
 
+check_registry() {
+  local expected_secret="$1" expected_pulls="$2" manifest="$work_dir/registry.yaml"
+  shift 2
+  helm template nats-auth-callout-service "$stack_dir/../../helm/nats-auth-callout" \
+    --values "$values_file" --set fullnameOverride=callout "$@" >"$manifest"
+
+  local secret pulls
+  secret="$(yq -r 'select(.type == "kubernetes.io/dockerconfigjson") | .metadata.name' "$manifest")"
+  pulls="$(yq -r 'select(.kind == "Deployment") | .spec.template.spec.imagePullSecrets | map(.name) | join(",")' "$manifest")"
+  test "$secret" = "$expected_secret" || fail "registry Secret '$secret', expected '$expected_secret'"
+  test "$pulls" = "$expected_pulls" || fail "imagePullSecrets '$pulls', expected '$expected_pulls'"
+}
+
+check_registry "" ""
+check_registry "" "" --set registry.username=user,registry.password=pass
+check_registry callout-registry "" --set registry.server=example.com
+check_registry callout-registry callout-registry \
+  --set registry.server=example.com,registry.username=user,registry.password=pass
+check_registry "" "shared,existing" --set 'imagePullSecrets[0].name=shared,registry.existingSecret=existing'
+check_registry "" existing --set registry.server=example.com,registry.username=user,registry.existingSecret=existing
+
 config_manifest_file="$work_dir/nats-auth-callout-config-manifest.yaml"
 helm template nats-auth-callout-service \
   "$stack_dir/../../helm/nats-auth-callout" \
