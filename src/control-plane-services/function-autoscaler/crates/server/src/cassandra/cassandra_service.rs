@@ -270,7 +270,7 @@ impl CassandraServiceManager {
         verify_peer: bool,
     ) -> Result<SslContextBuilder> {
         use openssl::pkey::PKey;
-        use openssl::x509::X509;
+        use openssl::x509::{verify::X509VerifyFlags, X509};
 
         tracing::info!("Creating SSL context from memory");
 
@@ -297,6 +297,9 @@ impl CassandraServiceManager {
         context_builder.set_certificate(&client_cert)?;
         context_builder.set_private_key(&private_key)?;
         if verify_peer {
+            context_builder
+                .verify_param_mut()
+                .set_flags(X509VerifyFlags::PARTIAL_CHAIN)?;
             context_builder.set_verify(SslVerifyMode::PEER);
         } else {
             tracing::warn!(
@@ -1014,6 +1017,29 @@ mod tests {
                 &server_cert,
                 &server_key
             ));
+        }
+
+        #[test]
+        fn tls_trusts_only_the_configured_intermediate_ca() {
+            let mut pki = pki();
+            let root = (&pki.ca, &pki.ca_key);
+            let issuer_key = key();
+            let issuer = cert("cluster-ca", &issuer_key, Some(root), true);
+            pki.client_certs.tls_cert = b64(issuer.to_pem().unwrap());
+
+            let server_key = key();
+            let server = cert(
+                "cassandra",
+                &server_key,
+                Some((&issuer, &issuer_key)),
+                false,
+            );
+            assert!(handshake(&pki.client_certs, true, &server, &server_key));
+
+            let other_key = key();
+            let other = cert("other-cluster-ca", &other_key, Some(root), true);
+            let rogue = cert("cassandra", &server_key, Some((&other, &other_key)), false);
+            assert!(!handshake(&pki.client_certs, true, &rogue, &server_key));
         }
 
         #[test]
