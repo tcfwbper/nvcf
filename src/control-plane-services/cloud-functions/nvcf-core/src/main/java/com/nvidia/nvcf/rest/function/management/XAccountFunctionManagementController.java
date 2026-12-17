@@ -272,6 +272,7 @@ public class XAccountFunctionManagementController {
         NvcfUtils.addTagsToCurrentSpan(tracer, Map.of(SPAN_TAG_NCA_ID, ncaId));
         rateLimiterService.verifyLimits(ncaId);
         accountService.assertAccountExistsOrThrow(ncaId);
+        accountService.assertAccountIdFromPathMatches(ncaId, authentication);
         azpsService.verifyNotAPublicFunction(functionId, functionVersionId,
                                              () -> MESG_INVALID_PF_DELETE
                                                      .formatted(functionId, functionVersionId));
