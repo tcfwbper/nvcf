@@ -18,8 +18,11 @@ limitations under the License.
 package audit
 
 import (
+	"io"
 	"os"
+	"time"
 
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -44,22 +47,38 @@ type logAuditor struct {
 	logger *zap.Logger
 }
 
-func (l *logAuditor) RecordEvent(payload *AuditPayload) {
-	l.logger.Info("AuditEvent", zap.Any("payload", payload))
+// NewLogAuditor returns an auditor that writes one JSON line per event to stdout.
+// It generates missing event IDs and timestamps. Callers supply redacted fields.
+func NewLogAuditor() Auditor {
+	return newLogAuditor(os.Stdout)
 }
 
-func NewLogAuditor() (Auditor, error) {
-	logSyncer := zapcore.AddSync(os.Stdout)
+func newLogAuditor(w io.Writer) Auditor {
+	cfg := zap.NewProductionEncoderConfig()
+	cfg.EncodeLevel = AuditLevelEncoder
+	cfg.EncodeTime = func(t time.Time, enc zapcore.PrimitiveArrayEncoder) {
+		zapcore.ISO8601TimeEncoder(t.UTC(), enc)
+	}
+	logSyncer := zapcore.Lock(zapcore.AddSync(w))
+	core := zapcore.NewCore(zapcore.NewJSONEncoder(cfg), logSyncer, zapcore.InfoLevel)
+	return &logAuditor{logger: zap.New(core)}
+}
 
-	cfg := zap.NewProductionConfig()
-	cfg.EncoderConfig.EncodeLevel = AuditLevelEncoder
-	cfg.EncoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
-	cfg.EncoderConfig.EncodeLevel = zapcore.CapitalLevelEncoder
-	cfg.EncoderConfig.EncodeDuration = zapcore.MillisDurationEncoder
-	core := zapcore.NewCore(
-		zapcore.NewConsoleEncoder(cfg.EncoderConfig),
-		logSyncer,
-		zap.LevelEnablerFunc(func(lvl zapcore.Level) bool { return true }),
-	)
-	return &logAuditor{logger: zap.New(core)}, nil
+func (l *logAuditor) RecordEvent(payload *AuditPayload) {
+	l.logger.Info("[AUDIT] AuditEvent", zap.Any("payload", payload.forLog()))
+}
+
+func (p *AuditPayload) forLog() *AuditPayload {
+	if p == nil {
+		return nil
+	}
+	event := *p
+	if event.ID == "" {
+		event.ID = uuid.NewString()
+	}
+	if event.Timestamp.IsZero() {
+		event.Timestamp = time.Now()
+	}
+	event.Timestamp = event.Timestamp.UTC()
+	return &event
 }

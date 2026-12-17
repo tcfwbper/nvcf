@@ -43,13 +43,16 @@ type AuditLog struct {
 	Hmac    string       `json:"hmac"`
 }
 
-// AuditPayload contains the actual information provided by the component generating the audit event
+// AuditPayload describes an action by ActorID on the resource identified by ObjectID.
+// Callers supply the operation, result and service nSpect ID and redact sensitive values.
 type AuditPayload struct {
 	Timestamp       time.Time        `json:"timestamp"`
 	ParentAuditID   string           `json:"parentAuditId"`
 	ID              string           `json:"id"`
+	NSpectID        string           `json:"nspectId,omitempty"`
 	MachineID       string           `json:"machineId"`
 	Operation       string           `json:"operation"`
+	Result          string           `json:"result,omitempty"`
 	Type            string           `json:"type"`
 	ActorID         string           `json:"actorId"`
 	ActorLocation   string           `json:"actorLocation"`
