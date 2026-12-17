@@ -97,6 +97,7 @@ public class XAccountAssetController {
         rateLimiterService.verifyLimits(ncaId);
         try {
             accountService.assertAccountExistsOrThrow(ncaId);
+            accountService.assertAccountIdFromPathMatches(ncaId, authentication);
             return assetManagementFacade.createAsset(assetRequest, ncaId);
         } catch (Exception ex) {
             log.error(MESG_FAILED_TO_CREATE_PRE_SIGNED_URL, ex.getMessage());
@@ -119,6 +120,7 @@ public class XAccountAssetController {
         NvcfUtils.addTagsToCurrentSpan(tracer, Map.of(SPAN_TAG_NCA_ID, ncaId));
         rateLimiterService.verifyLimits(ncaId);
         accountService.assertAccountExistsOrThrow(ncaId);
+        accountService.assertAccountIdFromPathMatches(ncaId, authentication);
         return assetManagementFacade.getAssets(ncaId);
     }
 
@@ -141,6 +143,7 @@ public class XAccountAssetController {
         NvcfUtils.addTagsToCurrentSpan(tracer, Map.of(SPAN_TAG_NCA_ID, ncaId));
         rateLimiterService.verifyLimits(ncaId);
         accountService.assertAccountExistsOrThrow(ncaId);
+        accountService.assertAccountIdFromPathMatches(ncaId, authentication);
         return assetManagementFacade.getAsset(ncaId, assetId);
     }
 
@@ -164,6 +167,7 @@ public class XAccountAssetController {
         NvcfUtils.addTagsToCurrentSpan(tracer, Map.of(SPAN_TAG_NCA_ID, ncaId));
         rateLimiterService.verifyLimits(ncaId);
         accountService.assertAccountExistsOrThrow(ncaId);
+        accountService.assertAccountIdFromPathMatches(ncaId, authentication);
         return assetManagementFacade.downloadAsset(ncaId, assetId);
     }
 
@@ -187,6 +191,7 @@ public class XAccountAssetController {
         NvcfUtils.addTagsToCurrentSpan(tracer, Map.of(SPAN_TAG_NCA_ID, ncaId));
         rateLimiterService.verifyLimits(ncaId);
         accountService.assertAccountExistsOrThrow(ncaId);
+        accountService.assertAccountIdFromPathMatches(ncaId, authentication);
         assetManagementFacade.deleteAsset(ncaId, assetId);
     }
 
