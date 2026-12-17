@@ -36,10 +36,11 @@ editions:
             - 7040758936fd6510fe6687576027ab2e98a43cfe
     - version: 1.1.1
       ref: docs/versions/1.1.1
-      commit: 4871271fccf00fc64f5341c303c4dd0a1058b377
+      commit: 678c14d704c1ba1c0a8fd5099d3e6b13c0d8c24d
       mode: umbrella
       umbrella:
         product_commit: 2034fdcabd36f9119d4be9ff1ecd4ca9dd3e06b6
         manifest_sha256: sha256:e05095b005c18c091655a5f37fb796cd20ca420d48f0f7875c1f8f4f318fe9ec
         revisions:
             - 4871271fccf00fc64f5341c303c4dd0a1058b377
+            - 678c14d704c1ba1c0a8fd5099d3e6b13c0d8c24d
