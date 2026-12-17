@@ -117,6 +117,15 @@ stargate-protocol = { path = "crates/protocol" }
 mock-engine = { path = "crates/mock-engine" }
 pylon-lib = { path = "crates/pylon-lib" }
 
+# quinn-proto 0.11 keeps a pooled receive buffer for every remote stream ID the
+# stream limit allows, so a long-lived tunnel connection holds memory for all
+# MAX_CONCURRENT_TUNNEL_STREAMS streams until it closes. The upstream fix
+# (quinn-rs/quinn#2601) is only on quinn's unreleased main branch. This pins
+# its backport to the 0.11.x branch (quinn-rs/quinn#3121). Remove this patch
+# and update to the crates.io release once a 0.11 release includes it.
+[patch.crates-io]
+quinn-proto = { git = "https://github.com/estroz/quinn", rev = "48a7b08437cf8d7caa0227830e81a99e1a3c816d" }
+
 [profile.integration]
 inherits = "release"
 # Tilt validates behavior rather than release-code performance, so favor fast

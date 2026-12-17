@@ -1,7 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+load("@rules_python//python:defs.bzl", "py_test")
+
 exports_files(
     ["image_entrypoint_mode_test.sh"],
     visibility = ["//visibility:public"],
+)
+
+# Fails when Cargo.lock does not resolve a git [patch.crates-io] entry from
+# the revision in Cargo.toml, for example after `cargo update`.
+py_test(
+    name = "cargo_patch_lock_test",
+    size = "small",
+    srcs = ["cargo_patch_lock_test.py"],
+    args = [
+        "$(location //src/libraries/rust/stargate:Cargo.toml)",
+        "$(location //src/libraries/rust/stargate:Cargo.lock)",
+    ],
+    data = [
+        "//src/libraries/rust/stargate:Cargo.lock",
+        "//src/libraries/rust/stargate:Cargo.toml",
+    ],
+    python_version = "3.11",
 )
