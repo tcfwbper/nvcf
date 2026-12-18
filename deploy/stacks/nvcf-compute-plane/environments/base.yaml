@@ -44,7 +44,8 @@ global:
     # Optional Bring Your Own Observability (BYOO) sidecar settings, passed to
     # the nvca-operator chart as its byoo values: resources (collector),
     # fluentbit.resources, logChunking, otelCollector, and
-    # additionalResourceOverhead. The collector and Fluent Bit sidecars run in
+    # additionalResourceOverhead (node capacity reserved for DaemonSets; see
+    # docs/self-managed/byoo.md). The collector and Fluent Bit sidecars run in
     # every BYOO workload. Leave unset to keep the agent defaults. Quote
     # plain-number quantities.
     #

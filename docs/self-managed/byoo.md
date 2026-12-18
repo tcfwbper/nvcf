@@ -112,7 +112,7 @@ unchanged.
 | `byoo.fluentbit.resources` | Requests and limits for the Fluent Bit container. |
 | `byoo.logChunking` | Log chunking overrides: `maxPayloadBytes` and `dryRun`. |
 | `byoo.otelCollector` | Structured collector rendering overrides, including [platform metrics federation](#platform-metrics-federation). |
-| `byoo.additionalResourceOverhead` | Cluster capacity reserved for BYOO and related DaemonSet overhead. |
+| `byoo.additionalResourceOverhead` | Node capacity reserved for DaemonSets and other cluster infrastructure. Refer to [Reserving capacity for DaemonSets](#reserving-capacity-for-daemonsets). |
 
 Example values for the `nvca-operator` release:
 
@@ -140,6 +140,74 @@ byoo:
 You can also tune the collector through `agentConfig.mergeConfig`. For
 examples, refer to
 [Agent Config Merging](../compute-plane/cluster-management/configuration.md#agent-config-merging).
+
+### Reserving capacity for DaemonSets
+
+NVCA sizes dynamically discovered instance types from node allocatable
+resources. Allocatable does not subtract the requests of pods already running
+on the node, such as DaemonSet pods for logging, monitoring, storage, or
+networking. Set `byoo.additionalResourceOverhead` so instance types do not
+advertise capacity that those pods already hold. The value is not specific to
+BYOO and applies with or without BYOO enabled.
+
+```yaml
+byoo:
+  additionalResourceOverhead:
+    cpu: "1"
+    memory: 2Gi
+    ephemeral-storage: 10Gi
+```
+
+Sizing:
+
+- For each resource, add up the requests of the DaemonSet pods on one GPU node.
+  Include init containers and pod overhead when they are larger.
+- Use the largest total across your GPU node types. The value applies to the
+  whole cluster.
+- Update the value when you add, remove, or resize DaemonSets. NVCA does not
+  track DaemonSet changes.
+
+To list the DaemonSet pods on a node with their requests:
+
+```bash
+kubectl get pods -A --field-selector spec.nodeName=<node> -o json \
+  | jq -r '.items[]
+      | select(any(.metadata.ownerReferences[]?; .kind == "DaemonSet"))
+      | [.metadata.namespace + "/" + .metadata.name,
+         ([.spec.containers[].resources.requests // {}] | tostring)]
+      | @tsv'
+```
+
+How NVCA applies the value:
+
+- It takes effect only when the `InfraResourceOverhead` feature gate is on. The
+  compute-plane stack enables it by default, and any `Enforce*ResourceLimits`
+  gate turns it on.
+- NVCA adds it to the other infrastructure overhead (utils, BYOO sidecars, and
+  shared storage) and subtracts the total from every dynamically discovered
+  instance type. Static instance types are not changed.
+- The value is subtracted from each instance type after NVCA divides a
+  multi-GPU node into smaller instance types. Each smaller type pays the full
+  value, so small types are reserved more than they need.
+
+For example, an 8-GPU node has 100Gi of allocatable ephemeral storage and
+`ephemeral-storage: 10Gi` is set:
+
+| Instance type | Share of node | Registered storage |
+|---|---|---|
+| 8x | 100Gi | 90Gi |
+| 4x | 50Gi | 40Gi |
+| 2x | 25Gi | 15Gi |
+| 1x | 12.5Gi | 2.5Gi |
+
+The full-node instance gets exactly the capacity left after the DaemonSets.
+Smaller types get less than their share. If the value is larger than a type's
+share, NVCA leaves that type out of the registration. Keep the value close to
+what DaemonSets request, especially on nodes with little local storage.
+
+The operator does not apply a value that leaves no room in an instance type
+with active instances. The NVCFBackend reports Unhealthy until those instances
+are gone or the value is lowered.
 
 ### Platform metrics federation
 
