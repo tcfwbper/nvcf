@@ -164,7 +164,7 @@ func RenderOtelConfig(telemetryConfig TelemetryConfig, tmplConfig TemplateConfig
 		return nil, fmt.Errorf("failed to unmarshal backend config: %v", err)
 	}
 
-	if err := generateExportersAndService(telemetryConfig, otelConfig, tmplConfig); err != nil {
+	if err := generateExportersAndService(withEscapedEndpoints(telemetryConfig), otelConfig, tmplConfig); err != nil {
 		return nil, fmt.Errorf("failed to generate exporters and service: %v", err)
 	}
 
@@ -180,6 +180,27 @@ func RenderOtelConfig(telemetryConfig TelemetryConfig, tmplConfig TemplateConfig
 	}
 
 	return buf.Bytes(), nil
+}
+
+// withEscapedEndpoints returns a copy of config whose endpoints the collector
+// reads literally. confmap resolves ${...} references in every string of the
+// loaded config, and endpoints are user input, so they must not be resolved.
+// "$$" is confmap's escape for a literal "$". confmap stops expanding a string
+// at its first escaped reference, so an endpoint must follow every ${...}
+// reference that shares its string, as in the Azure Monitor connection strings.
+func withEscapedEndpoints(config TelemetryConfig) TelemetryConfig {
+	escape := func(t *Telemetry) *Telemetry {
+		if t == nil {
+			return nil
+		}
+		escaped := *t
+		escaped.Endpoint = strings.ReplaceAll(t.Endpoint, "$", "$$")
+		return &escaped
+	}
+	config.Telemetries.Logs = escape(config.Telemetries.Logs)
+	config.Telemetries.Metrics = escape(config.Telemetries.Metrics)
+	config.Telemetries.Traces = escape(config.Telemetries.Traces)
+	return config
 }
 
 func getCredentialsPath() string {
@@ -494,7 +515,7 @@ func exporterLogs(config TelemetryConfig, otelConfig *OpenTelemetryConfig) (expo
 		ingestionEndpoint := config.Telemetries.Logs.Endpoint
 
 		otelConfig.Exporters[exporterId] = map[string]interface{}{
-			"connection_string": fmt.Sprintf("InstrumentationKey=${file:%s};IngestionEndpoint=%s;LiveEndpoint=${file:%s};ApplicationId=${file:%s}", instrumentationKey, ingestionEndpoint, liveEndpoint, applicationId),
+			"connection_string": fmt.Sprintf("InstrumentationKey=${file:%s};LiveEndpoint=${file:%s};ApplicationId=${file:%s};IngestionEndpoint=%s", instrumentationKey, liveEndpoint, applicationId, ingestionEndpoint),
 		}
 	case ProviderOtelCollector:
 		exporterType = "otlp_http"
@@ -621,7 +642,7 @@ func exporterMetrics(config TelemetryConfig, otelConfig *OpenTelemetryConfig) (e
 		ingestionEndpoint := config.Telemetries.Metrics.Endpoint
 
 		otelConfig.Exporters[exporterId] = map[string]interface{}{
-			"connection_string": fmt.Sprintf("InstrumentationKey=${file:%s};IngestionEndpoint=%s;LiveEndpoint=${file:%s};ApplicationId=${file:%s}", instrumentationKey, ingestionEndpoint, liveEndpoint, applicationId),
+			"connection_string": fmt.Sprintf("InstrumentationKey=${file:%s};LiveEndpoint=${file:%s};ApplicationId=${file:%s};IngestionEndpoint=%s", instrumentationKey, liveEndpoint, applicationId, ingestionEndpoint),
 		}
 	case ProviderOtelCollector:
 		exporterType = "otlp_http"
@@ -921,7 +942,7 @@ func exporterTraces(config TelemetryConfig, otelConfig *OpenTelemetryConfig) (ex
 		ingestionEndpoint := config.Telemetries.Traces.Endpoint
 
 		otelConfig.Exporters[exporterId] = map[string]interface{}{
-			"connection_string": fmt.Sprintf("InstrumentationKey=${file:%s};IngestionEndpoint=%s;LiveEndpoint=${file:%s};ApplicationId=${file:%s}", instrumentationKey, ingestionEndpoint, liveEndpoint, applicationId),
+			"connection_string": fmt.Sprintf("InstrumentationKey=${file:%s};LiveEndpoint=${file:%s};ApplicationId=${file:%s};IngestionEndpoint=%s", instrumentationKey, liveEndpoint, applicationId, ingestionEndpoint),
 			"spaneventsenabled": true,
 		}
 	case ProviderKratosLogs:

@@ -22,6 +22,7 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
 import java.util.Set;
 import lombok.Builder;
 import lombok.NonNull;
@@ -31,6 +32,8 @@ import lombok.NonNull;
 public record TelemetryRequest(
 
         @Schema(description = "Telemetry endpoint URL")
+        @Pattern(regexp = ENDPOINT_REGEX,
+                message = "Invalid endpoint: must not contain whitespace, '$', '{' or '}'")
         @NonNull @NotBlank String endpoint,
 
         @Schema(description = "Protocol used for communication")
@@ -44,4 +47,8 @@ public record TelemetryRequest(
 
         @Schema(description = "Single secret associated with the telemetry configuration")
         @Valid @NotNull SecretDto secret) {
+
+    // The endpoint is written into the OTel collector config, where ${...} is
+    // interpreted as a config reference rather than literal text.
+    private static final String ENDPOINT_REGEX = "(?U)^[^\\s${}]+$";
 }

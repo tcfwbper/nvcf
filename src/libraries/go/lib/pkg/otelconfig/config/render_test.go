@@ -297,3 +297,29 @@ func TestResourceProcessorInsertsInstanceID(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderOtelConfigKeepsEndpointsLiteral(t *testing.T) {
+	t.Setenv("ESS_SECRETS_PATH", "/secrets")
+	telemetryConfig := TelemetryConfig{Telemetries: Telemetries{
+		Logs:    &Telemetry{Provider: ProviderSplunk, Name: "logs", Endpoint: "https://logs.example.com/ingest?t=${env:FOO}"},
+		Metrics: &Telemetry{Provider: ProviderDatadog, Name: "metrics", Endpoint: "${file:/tmp/foo}"},
+		Traces:  &Telemetry{Provider: ProviderAzureMonitor, Name: "traces", Endpoint: "https://traces.example.com/${https://example.com/x}"},
+	}}
+
+	gotCfg, err := RenderOtelConfig(telemetryConfig, backendconfig.TemplateConfig{
+		BackendType:       backendconfig.K8s,
+		WorkloadType:      backendconfig.Container,
+		Namespace:         "foo",
+		FunctionID:        "fake-function-id",
+		FunctionVersionID: "fake-function-version-id",
+	})
+	assert.NoError(t, err)
+
+	got := string(gotCfg)
+	assert.Contains(t, got, "endpoint: https://logs.example.com/ingest?t=$${env:FOO}")
+	assert.NotContains(t, got, "t=${env:")
+	assert.Contains(t, got, "site: $${file:/tmp/foo}")
+	assert.Contains(t, got, "LiveEndpoint=${file:/secrets/traces-liveEndpoint};ApplicationId=${file:/secrets/traces-applicationId};IngestionEndpoint=https://traces.example.com/$${https://example.com/x}")
+	assert.Contains(t, got, "token: ${file:/secrets/logs}")
+	assert.Equal(t, "https://logs.example.com/ingest?t=${env:FOO}", telemetryConfig.Telemetries.Logs.Endpoint)
+}

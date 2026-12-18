@@ -82,6 +82,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.resttestclient.TestRestTemplate;
@@ -330,6 +331,36 @@ class TelemetryControllerTest {
         if (!expectedStatus.isError()) {
             assertThat(response.getBody()).isNotNull();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "https://example.com/ingest?t=${env:FOO}",
+        "${file:/tmp/foo}",
+        "https://example.com/$HOME",
+        "https://example.com/{path}",
+        "https://example.com/a b",
+        "https://example.com/a\u2003b",
+    })
+    void shouldFailWhenEndpointHasReservedCharacters(String endpoint) {
+        String token = MOCK_OAUTH2_TOKEN_SERVER.getJwt(TEST_CLIENT_SUBJECT,
+                                                       List.of(SCOPE_MANAGE_TELEMETRIES), 100);
+
+        var telemetryRequest = TelemetryRequest.builder()
+                .endpoint(endpoint)
+                .protocol(TelemetryProtocolEnum.HTTP)
+                .provider(TelemetryProviderEnum.PROMETHEUS)
+                .types(Set.of(TelemetryTypeEnum.METRICS))
+                .secret(SecretDto.builder().name("telemetry-secret").value(validSecretValue(TelemetryProviderEnum.PROMETHEUS)).build())
+                .build();
+        var requestEntity = RequestEntity.post(URI.create("/v2/nvcf/telemetries"))
+                .contentType(MediaType.APPLICATION_JSON)
+                .header("Authorization", "Bearer " + token)
+                .body(telemetryRequest);
+
+        var response = testRestTemplate.exchange(requestEntity, TelemetryResponse.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
     }
 
     Stream<Arguments> createTelemetryArgs() {
