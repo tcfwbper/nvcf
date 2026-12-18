@@ -23,6 +23,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,8 +42,20 @@ func EnvDecoderJSON(envBytes []byte) ([]KeyValue, error) {
 	return kvs, err
 }
 
+// singleValueImageEnvs are launch environment keys that select platform container images.
+// The LLM keys are read by the function translator.
+var singleValueImageEnvs = append(slices.Clone(WorkerImageEnvs),
+	FluentbitContainerEnv,
+	"LLM_CREDENTIAL_MANAGER_IMAGE",
+	"LLM_ROUTER_CLIENT_IMAGE",
+)
+
+// EnvDecoderText decodes a launch environment of KEY=value lines.
+// A key in singleValueImageEnvs may appear at most once, because a later
+// duplicate would otherwise silently replace the platform-selected image.
 func EnvDecoderText(envBytes []byte) ([]KeyValue, error) {
 	kvs := []KeyValue{}
+	seenImageKeys := make(map[string]struct{}, len(singleValueImageEnvs))
 	scanner := bufio.NewScanner(bytes.NewReader(envBytes))
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -55,6 +68,12 @@ func EnvDecoderText(envBytes []byte) ([]KeyValue, error) {
 
 		parts := strings.SplitN(trimmedLine, "=", 2)
 		kv := KeyValue{Key: parts[0]}
+		if slices.Contains(singleValueImageEnvs, kv.Key) {
+			if _, dup := seenImageKeys[kv.Key]; dup {
+				return nil, fmt.Errorf("launch environment sets %s more than once", kv.Key)
+			}
+			seenImageKeys[kv.Key] = struct{}{}
+		}
 		if len(parts) > 1 {
 			if val, err := strconv.Unquote(parts[1]); err == nil {
 				kv.Value = val

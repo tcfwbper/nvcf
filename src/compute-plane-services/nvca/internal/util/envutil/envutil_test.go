@@ -223,3 +223,10 @@ func TestRawEnvB64Format(t *testing.T) {
 
 	assert.Equal(t, map[string]string{"FOO": "bar", "BAZ": "qux", "NEW": "value"}, decoded)
 }
+
+func TestApplyEnvOverrides_RejectsDuplicateWorkerImageKey(t *testing.T) {
+	env := "UTILS_CONTAINER=platform/utils:1\nFOO=bar\nUTILS_CONTAINER=other/utils:2"
+	_, err := ApplyEnvOverrides(base64.StdEncoding.EncodeToString([]byte(env)), map[string]string{"FOO": "baz"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "UTILS_CONTAINER")
+}

@@ -19,6 +19,7 @@ package common
 
 import (
 	"encoding/base64"
+	"slices"
 	"strings"
 	"testing"
 
@@ -128,4 +129,32 @@ func TestExtractHelmConfiguration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEnvDecoderText_DuplicateWorkerImageKey(t *testing.T) {
+	keys := append(slices.Clone(WorkerImageEnvs),
+		"BYOO_FLUENTBIT_CONTAINER", "LLM_CREDENTIAL_MANAGER_IMAGE", "LLM_ROUTER_CLIENT_IMAGE")
+	for _, key := range keys {
+		t.Run(key, func(t *testing.T) {
+			env := key + "=platform/image:1\nOTHER=1\n  " + key + "=other/image:2"
+			_, err := DecodeEnvironmentB64(base64.StdEncoding.EncodeToString([]byte(env)), EnvDecoderText)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), key)
+		})
+	}
+}
+
+func TestEnvDecoderText_DuplicateNonImageKey_LastWins(t *testing.T) {
+	env := "UTILS_CONTAINER=platform/utils:1\nFOO=a\nFOO=b"
+	got, err := DecodeEnvironmentB64(base64.StdEncoding.EncodeToString([]byte(env)), EnvDecoderText)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"UTILS_CONTAINER": "platform/utils:1", "FOO": "b"}, got)
+}
+
+func TestEnvDecoderJSON_DuplicateWorkerImageKey_Allowed(t *testing.T) {
+	// Container env supplied with the workload is decoded as JSON and never selects worker images.
+	env := `[{"key":"UTILS_CONTAINER","value":"a"},{"key":"UTILS_CONTAINER","value":"b"}]`
+	got, err := DecodeEnvironmentB64(base64.StdEncoding.EncodeToString([]byte(env)), EnvDecoderJSON)
+	require.NoError(t, err)
+	assert.Equal(t, "b", got["UTILS_CONTAINER"])
 }
