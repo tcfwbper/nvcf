@@ -1672,6 +1672,9 @@ func (r *Reconciler) applyWorkload(ctx context.Context,
 	} else {
 		c = r.Client
 	}
+	if err := r.checkWorkloadObjectsNotReserved(ctx, objs...); err != nil {
+		return err
+	}
 	return r.create(ctx, ms, objectMutatorSet{}, genericMutator, c, objs...)
 }
 
@@ -1689,6 +1692,9 @@ func (r *Reconciler) applySSAWorkload(ctx context.Context,
 		}
 	} else {
 		c = r.Client
+	}
+	if err := r.checkWorkloadObjectsNotReserved(ctx, objs...); err != nil {
+		return err
 	}
 	return r.applySSA(ctx, ms, objectMutatorSet{}, genericMutator, c, objs...)
 }

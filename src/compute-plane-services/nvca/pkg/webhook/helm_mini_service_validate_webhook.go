@@ -41,8 +41,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/transporttls"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
+	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 type helmMiniServiceValWebhookHandler struct {
@@ -133,11 +135,34 @@ func (v *helmMiniServiceValWebhookHandler) decode(rawObj runtime.RawExtension, g
 }
 
 func (v *helmMiniServiceValWebhookHandler) validateCreate(ctx context.Context, obj client.Object) (admission.Warnings, error) {
+	if err := validateNotReservedObject(obj); err != nil {
+		return nil, err
+	}
 	return v.validate(ctx, obj)
 }
 
 func (v *helmMiniServiceValWebhookHandler) validateUpdate(ctx context.Context, _, newObj client.Object) (admission.Warnings, error) {
+	if err := validateNotReservedObject(newObj); err != nil {
+		return nil, err
+	}
 	return v.validate(ctx, newObj)
+}
+
+// validateNotReservedObject rejects instance writes to objects that NVCA manages in the
+// instance namespace.
+func validateNotReservedObject(obj client.Object) error {
+	name := obj.GetName()
+	switch obj.(type) {
+	case *corev1.ConfigMap:
+		if name == nvcatypes.MiniserviceMetadataConfigMapName || name == transporttls.DefaultTrustBundleConfigMapName {
+			return fmt.Errorf("ConfigMap %q is managed by NVCA", name)
+		}
+	case *corev1.ServiceAccount, *rbacv1.Role, *rbacv1.RoleBinding:
+		if name == miniservice.InstanceServiceAccountName || name == miniservice.HelmChartInstanceServiceAccountName {
+			return fmt.Errorf("%T %q is managed by NVCA", obj, name)
+		}
+	}
+	return nil
 }
 
 func (v *helmMiniServiceValWebhookHandler) validate(ctx context.Context, obj client.Object) (warnings admission.Warnings, err error) {

@@ -112,7 +112,7 @@ func (bc *BackendK8sCache) setupMiniServiceValidatingWebhook(ctx context.Context
 						Rule: admissionregistrationv1.Rule{
 							APIGroups:   []string{""},
 							APIVersions: []string{"v1"},
-							Resources:   []string{"pods", "services", "serviceaccounts"},
+							Resources:   []string{"pods", "services", "serviceaccounts", "configmaps"},
 							Scope:       &st,
 						},
 						Operations: []admissionregistrationv1.OperationType{

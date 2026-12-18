@@ -33,6 +33,7 @@ import (
 
 	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/internal/kubeclients"
+	nvcaoptypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
 )
 
 func testBoolPtr(b bool) *bool {
@@ -333,4 +334,25 @@ rules:
 			}
 		})
 	}
+}
+
+func TestSetupMiniServiceValidatingWebhook_CoversConfigMaps(t *testing.T) {
+	ctx := context.WithValue(context.Background(), logrus.StandardLogger(), logrus.New())
+	k8sClient := fake.NewSimpleClientset()
+	bc := &BackendK8sCache{clients: &kubeclients.KubeClients{K8s: k8sClient}}
+	nb := &nvidiaiov1.NVCFBackend{ObjectMeta: metav1.ObjectMeta{Name: "test-backend", Namespace: "default"}}
+
+	require.NoError(t, bc.setupMiniServiceValidatingWebhook(ctx, nb, WebhookCert{CACertBytes: []byte("test-ca-cert")}))
+
+	vw, err := k8sClient.AdmissionregistrationV1().ValidatingWebhookConfigurations().
+		Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+	require.NoError(t, err)
+	var coreResources []string
+	for _, rule := range vw.Webhooks[0].Rules {
+		if len(rule.APIGroups) == 1 && rule.APIGroups[0] == "" {
+			coreResources = append(coreResources, rule.Resources...)
+		}
+	}
+	assert.Contains(t, coreResources, "configmaps")
+	assert.Contains(t, coreResources, "serviceaccounts")
 }
