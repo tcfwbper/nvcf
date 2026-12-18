@@ -380,3 +380,18 @@ recovery reads there too: an agent rolled back to that directory finds it.
 {{- end }}
 {{- $prev | uniq | join "," }}
 {{- end }}
+
+{{/*
+nvsnap.agent.authMode is agent.auth.mode, refused unless exactly one of
+disabled, permissive or required. The agent and the server both read it,
+and the server asks its callers for the agent token only on exactly
+"required": a near miss ("required " from a values file) would leave the
+server open while the agent ran required.
+*/}}
+{{- define "nvsnap.agent.authMode" -}}
+{{- $mode := .Values.agent.auth.mode -}}
+{{- if not (has $mode (list "disabled" "permissive" "required")) -}}
+{{- fail (printf "agent.auth.mode %q is not one of disabled, permissive, required" $mode) -}}
+{{- end -}}
+{{- $mode -}}
+{{- end -}}

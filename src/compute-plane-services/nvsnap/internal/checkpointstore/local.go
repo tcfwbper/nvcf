@@ -56,7 +56,8 @@ type Local struct {
 	// putMu serializes Put for the same hash so two concurrent captures
 	// don't both succeed (the first wins, second sees ErrExists). Map
 	// keyed by hash; values are *sync.Mutex.
-	putMu sync.Map
+	putMu                 sync.Map
+	beforeFileCopyForTest func()
 }
 
 // NewLocal returns a Local Store rooted at dir. The directory is created
@@ -140,6 +141,7 @@ func (l *Local) Put(ctx context.Context, hash string, sources []CaptureSource, m
 		}
 		dst := filepath.Join(treeRoot, src.DstSubpath)
 		copier := treecopy.NewCopier(src.Excludes, nil)
+		copier.BeforeFileCopyForTest = l.beforeFileCopyForTest
 		if src.SkipCredentials {
 			copier.SetCachedir(src.CheckedFiles, src.BeforeCommit)
 		}

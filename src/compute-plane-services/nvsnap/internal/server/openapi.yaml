@@ -275,6 +275,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/CheckpointFiles' }
+        '401': { $ref: '#/components/responses/AgentTokenRequired' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /api/v1/checkpoints/{id}/file:
@@ -296,6 +297,7 @@ paths:
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
+        '401': { $ref: '#/components/responses/AgentTokenRequired' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   # ─── Restores ──────────────────────────────────────────────────────
@@ -322,6 +324,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/OperationAccepted' }
+        '401': { $ref: '#/components/responses/AgentTokenRequired' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
@@ -876,6 +879,14 @@ components:
       schema: { type: string }
 
   responses:
+    AgentTokenRequired:
+      description: >-
+        With agent auth on, this route needs the agent token as a bearer
+        token (`Authorization: Bearer <token>`): the server acts on the
+        agents with it on the caller's behalf.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
     BadRequest:
       description: Malformed request
       content:

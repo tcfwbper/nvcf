@@ -769,7 +769,7 @@ func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 			return
 		}
 		fallbackDecided = true
-		fallback, isFallback = m.criuFallback(ctx, pod, nsa.cold)
+		fallback, isFallback = m.criuFallback(ctx, pod, nsa)
 		if isFallback {
 			ctx = withCRIUFallback(ctx, fallback)
 			m.logger().WithFields(logrus.Fields{"pod": election.PodIdentity(pod), "reason": fallback.Reason, "capture": fallback.Capture}).

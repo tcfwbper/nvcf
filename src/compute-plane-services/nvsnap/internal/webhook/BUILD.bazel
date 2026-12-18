@@ -115,6 +115,7 @@ go_test(
         "ns_capture_e2e_test.go",
         "ns_capture_test.go",
         "ns_dependence_test.go",
+        "ns_hold_gate_test.go",
         "ns_quiesce_refusal_test.go",
         "nscold_hostile_test.go",
         "nscold_identity_test.go",
@@ -237,6 +238,7 @@ go_test(
         "nscold_hostile_test.go",
         "nscold_identity_test.go",
         "recreating_owners.go",
+        "ns_hold_gate_test.go",
     ],
     deps = [
         "//src/compute-plane-services/nvsnap/internal/capturehold",

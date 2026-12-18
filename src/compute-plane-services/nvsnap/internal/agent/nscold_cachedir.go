@@ -172,7 +172,7 @@ func (a *Agent) nsColdRank(ctx context.Context, key string, ordinal int) (nsCold
 // the namespace's scope cannot be read (the pod stays plain); a record
 // that cannot be read gives no capture (the pod starts cold).
 func (a *Agent) cachedirSeedFor(ctx context.Context, ns, uri string, ordinal int) (webhook.CachedirSeed, bool) {
-	scope, err := a.criuGroupScope(ctx, ns)
+	scope, err := a.criuGroupScopeFresh(ctx, ns)
 	if err != nil {
 		a.log.WithError(err).WithField("namespace", ns).Warn("CRIU fallback: cannot read the namespace's scope; the cold pod gets no cachedir")
 		return webhook.CachedirSeed{}, false

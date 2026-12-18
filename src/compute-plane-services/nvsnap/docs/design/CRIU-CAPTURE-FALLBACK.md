@@ -465,6 +465,17 @@ a cluster each configuration would spend up to three captures, each with a faile
   - no capture is restored, so a companion starts cold (`lookupCRIUGroupFor`);
   - a pod admitted before the drivers changed is not captured (`considerGroupCapture`, and again in
     `captureGroup` with the read its keys are made from), and its capture hold is released;
+  - under namespace capture, admission holds nothing: no edge readiness gate and no worker hold
+    (`nsCaptureAdmission`, `NamespaceCaptureAdmission.DriverGate`), since no capture would ever decide them. A
+    node's driver changes only while it is drained, so no pod holds a gate from before;
+  - a pod is held for its capture only on a complete view (`driverHoldable`, `NamespaceCaptureAdmission.HoldGate`):
+    every agent must report. An agent can disappear from the pod list during a restart, so the first proposed
+    hold for each cached view also checks the node list (`missingDriverReport`). Every GPU node matching the
+    agent's node selector and required affinity needs a numeric report. A taint can lift before a pending pod
+    schedules, so it cannot exempt a node. A node without GPUs reports `none` (`DriverNoGPU`). A missing
+    report or a failed read lets the pod start cold without a hold. Restores still check their own node's
+    driver (`driverMismatch`). Each agent checks its driver every minute (`startDriverReport`) because a
+    drained node keeps its agent pod.
   - the checkpoint reaper keeps the cachedir records these pods are seeded from, which have no group record.
 - **The key names the driver.** With one major reported, the group record key is made with it
   (`criuGroupKeyDriver`; the tenant scope is unchanged) and the record keeps it (`driver`). A capture is never
@@ -476,7 +487,8 @@ a cluster each configuration would spend up to three captures, each with a faile
   checks every rank's node before it starts (`groupDriverMismatch`), by the driver the node's agent stamps on its pod
   (this node's own for the leader): one rank on another driver ends the restore as not run, every pod of the instance
   is replaced, and the checkpoints are kept. A node whose agent reports no driver is not refused.
-- **No reports, no change.** With no agent reporting (an older agent build), keys and decisions are as before.
+- **Older agents.** With no agent reporting, group keys keep their original format. An incomplete view
+  still prevents a first capture hold.
 
 **Limits.**
 

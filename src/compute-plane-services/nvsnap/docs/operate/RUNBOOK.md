@@ -33,6 +33,7 @@ assume the chart's default namespace, `nvsnap-system`.
 - [Checkpoint disk (`agent.captureDiskKeepPercent`)](#checkpoint-disk-agentcapturediskkeeppercent)
   - [Record retirement](#record-retirement)
   - [Rule recapture spent](#rule-recapture-spent)
+- [GPU driver changes](#gpu-driver-changes)
 - [Agent not ready: data on the image filesystem](#agent-not-ready-data-on-the-image-filesystem)
 - [Old data directories after a move](#old-data-directories-after-a-move)
 - [Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`)](#rails-fetch-on-device-plugin-nics-agentrailsnicmode-resource)
@@ -442,6 +443,25 @@ refusal whose write failed is written again by the sweep, as the refusal, only w
 running: the retry is held in that agent's memory. If the agent restarts first, the refusal is lost; the claim goes
 stale and the configuration is captured again (one more freeze before the refusal is recorded). A configuration abandoned 3 times starts cold until its record retires as `idle`; to capture it
 sooner, delete the record.
+
+## GPU driver changes
+
+Not an alert. Change a node's GPU driver only with the node drained: cordon, drain, upgrade, uncordon. Never change
+it under running pods. CRIU serves only while every agent reports the same driver major, at least
+`agent.criuMinDriverMajor` (default 610). Below it, or while the majors differ during a rolling upgrade, every GPU
+pod starts cold from the cachedir (`nvsnap.io/fallback-reason: driver`) and no pod is held for a capture. Once every
+node runs the new major, each configuration is captured once more: record keys name the driver.
+
+A pod awaiting its first capture starts cold without a hold if the agent cannot list nodes or agents, or if
+a GPU node matching the agent's node selector and required affinity lacks a driver report. This includes the
+gap between agent pods during a restart. A taint can lift while a pod waits for a GPU, so taints alone do
+not exclude a GPU pool from this check. Existing restores still check the destination node's driver.
+
+A node without GPUs reports `none`. Each agent checks its driver every minute, so an upgrade on a drained
+node is reported without restarting the agent. Add nodes with the same driver major as the others.
+
+Each agent's reported major:
+`kubectl -n nvsnap-system get pods -l app=nvsnap-agent -o jsonpath='{range .items[*]}{.spec.nodeName} {.metadata.annotations.nvsnap\.io/driver-major}{"\n"}{end}'`.
 
 ## Agent not ready: data on the image filesystem
 

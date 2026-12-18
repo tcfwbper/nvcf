@@ -159,7 +159,7 @@ binary.
 | `HOST_IP` | yes | cmd/agent/main.go |
 | `KUBERNETES_SERVICE_HOST` |  | internal/agent/agent.go |
 | `NODE_NAME` | yes | cmd/agent/main.go |
-| `NVSNAP_AGENT_AUTH_MODE` |  | cmd/agent/main.go |
+| `NVSNAP_AGENT_AUTH_MODE` |  | cmd/agent/main.go, cmd/nvsnap-server/main.go |
 | `NVSNAP_AGENT_TOKEN` | yes | cmd/agent/main.go, cmd/nvsnap-mount-prep/main.go, cmd/nvsnap-server/main.go |
 | `NVSNAP_AGENT_URL` |  | cmd/nvsnap-mount-prep/main.go |
 | `NVSNAP_ALLOW_DATA_ON_IMAGE_FS` | yes | cmd/agent/main.go |

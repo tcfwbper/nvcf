@@ -145,6 +145,7 @@ value `agent.captureMethod`; the chart passes it to the agent as
 | Riva or Triton backend | Never CRIU: an explicit `criu` request is an error, any other is refused with a redirect to the cachedir capture; under `captureMethod: criu` such a pod is not captured | `internal/agent/nim_backend.go` `BackendKind.UseRootfsCapture`, `resolveCheckpointRedirect` |
 | More than one distinct GPU, gpushare not loaded | CRIU capture is refused | `internal/agent/checkpoint.go` `countDistinctGPUDevices`; `internal/agent/gpushare.go` `gpushareLoadedBy` |
 | More than one distinct GPU under gpushare | CRIU with gpushare | `internal/agent/gpushare.go` |
+| Namespace capture lacks a driver report for a GPU node matching the agent's selector and required affinity, or cannot verify coverage | A pod waiting for its first capture starts cold without a hold. Existing captures keep their restore checks. | `internal/agent/driver_gate.go` `driverHoldable`; `internal/webhook/ns_capture.go` `holdGated` |
 | Multi-pod instance | group capture, only when opted in (a single pod needs no opt-in) | `internal/agent/criu_group.go` `considerGroupCapture`, `captureOptedIn` |
 
 There is no architecture gate: amd64 and arm64 follow the same rules.

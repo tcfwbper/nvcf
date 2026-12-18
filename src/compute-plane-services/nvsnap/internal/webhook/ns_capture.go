@@ -42,6 +42,15 @@ type NamespaceCaptureAdmission struct {
 	Services func(ctx context.Context, ns string) ([]corev1.Service, error)
 	// Now is the clock of the worker hold's deadline; nil is time.Now.
 	Now func() time.Time
+	// DriverGate is why the cluster's GPU drivers keep CRIU from serving,
+	// "" when they do not (the agent's driverGate): no pod is held or
+	// restored. nil never gates.
+	DriverGate func(ctx context.Context) string
+	// HoldGate is why no pod may be held for its capture though CRIU
+	// serves, "" when one may: the drivers are not all known (the
+	// agent's driverHoldable). Checked only after the restore decision.
+	// A restore is checked on its own node. nil never gates.
+	HoldGate func(ctx context.Context) string
 }
 
 // nsAdmission is namespace capture's decision for one pod.
@@ -60,6 +69,9 @@ type nsAdmission struct {
 	// is not its slot's placeholder; it starts cold, and a GPU pod gets
 	// the cachedir (FallbackNSCold).
 	cold bool
+	// driverFallback preserves a confirmed driver refusal even if
+	// another admission refreshes the driver view during this one.
+	driverFallback bool
 }
 
 // nsCaptureAdmission decides pod, as submitted, under namespace capture.
@@ -80,6 +92,18 @@ func (m *Mutator) nsCaptureAdmission(ctx context.Context, pod *corev1.Pod) nsAdm
 		return nsAdmission{}
 	}
 	mp := newMetaPatcher(pod)
+	if n.DriverGate != nil {
+		if why := n.DriverGate(ctx); why != "" {
+			// No capture runs and none restores under these drivers, so
+			// nothing would ever decide a hold: no pod is held. A GPU pod
+			// starts from the cachedir (FallbackDriver, criuFallback).
+			log.WithField("driver", why).Debug("namespace capture: the cluster's drivers keep CRIU from serving; the pod is not held")
+			if n.Config.Exclude.Excluded(pod) {
+				return nsAdmission{owned: true}
+			}
+			return nsAdmission{owned: true, driverFallback: true, patches: mp.annotation(nscapture.FingerprintAnnotation, nscapture.Fingerprint(&pod.Spec, pod.Namespace))}
+		}
+	}
 	if n.Config.Exclude.Excluded(pod) {
 		// Not captured; but a platform worker pod (a Helm function's
 		// utils) routes the namespace, and is held as any worker.
@@ -87,7 +111,7 @@ func (m *Mutator) nsCaptureAdmission(ctx context.Context, pod *corev1.Pod) nsAdm
 			return nsAdmission{owned: true}
 		}
 		rec, found, err := m.nsRecord(ctx, pod, labels)
-		if err != nil || found {
+		if err != nil || found || n.holdGated(ctx, log) {
 			return nsAdmission{owned: true}
 		}
 		return nsAdmission{owned: true, patches: nsHeldFor(mp, rec, m.nsWorkerHold(pod, mp))}
@@ -106,8 +130,25 @@ func (m *Mutator) nsCaptureAdmission(ctx context.Context, pod *corev1.Pod) nsAdm
 		// The pod starts cold; a GPU pod gets the cachedir (criuFallback).
 		return nsAdmission{owned: true, patches: stamp, cold: true}
 	}
+	if n.holdGated(ctx, log) {
+		return nsAdmission{owned: true, patches: stamp}
+	}
 	holds := append(m.nsEdgeGate(ctx, pod, log), m.nsWorkerHold(pod, mp)...)
 	return nsAdmission{owned: true, patches: append(stamp, nsHeldFor(mp, rec, holds)...)}
+}
+
+// holdGated reports that HoldGate keeps a pod with no usable record from
+// being held: a node the drivers' view misses may never capture it, and
+// would hold it to the hold limit. It starts cold, unheld.
+func (n *NamespaceCaptureAdmission) holdGated(ctx context.Context, log *logrus.Entry) bool {
+	if n.HoldGate == nil {
+		return false
+	}
+	why := n.HoldGate(ctx)
+	if why != "" {
+		log.WithField("driver", why).Debug("namespace capture: the drivers are not all known; the pod starts cold, unheld")
+	}
+	return why != ""
 }
 
 // nsHeldFor is holds, the patches that hold a pod admitted with no usable

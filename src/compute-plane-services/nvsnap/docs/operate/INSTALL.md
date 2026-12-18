@@ -431,6 +431,21 @@ The chart has no option for a load balancer; an operator who needs the
 server reachable from elsewhere exposes it themselves, with their own
 authentication in front.
 
+When `agent.auth.enabled` is true, Helm accepts only `disabled`,
+`permissive` or `required` for `agent.auth.mode`. When authentication is
+disabled, the chart ignores the mode. The server refuses to start with
+an unreadable mode beside a token or with `required` and no token.
+
+With authentication enabled and `agent.auth.mode: required`, callers must
+supply the agents' token (`Authorization: Bearer <token>` from the
+`nvsnap-agent-token` Secret) when reading checkpoint files
+(`GET /api/v1/checkpoints/{id}/files` and `.../file`, and the demo
+equivalents) or calling `POST /api/v1/restores` or `POST /api/v1/demo/checkpoint`.
+Without it these routes answer 401, including to the UI's file browser and restore
+form. In `permissive` mode they stay open, as the agents are. The other
+routes do not check the caller yet: creating and deleting checkpoints
+(NVCA calls these without a token), and listing the agents' checkpoints.
+
 ### Restored pods start cold
 
 Check, in order: the webhook registration exists (Verify above); the pod's

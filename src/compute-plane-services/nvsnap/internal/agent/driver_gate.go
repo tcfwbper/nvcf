@@ -21,6 +21,12 @@ package agent
 // key (criuGroupKeyDriver) and is kept in the record, so a capture is
 // never restored under another driver. With no agent reporting a driver
 // (an agent build before this one), nothing changes.
+//
+// Holding a pod for its capture needs more: a held pod waits on a capture
+// only an eligible node runs, so admission holds one only when the view is
+// known to be complete (driverHoldable). Every agent must report, and
+// every GPU node in the agent's placement must have a driver report.
+// Otherwise the pod starts cold, unheld.
 
 import (
 	"context"
@@ -45,6 +51,10 @@ const (
 	// node, on the agent's own pod.
 	DriverMajorAnnotation = "nvsnap.io/driver-major"
 
+	// DriverNoGPU is DriverMajorAnnotation on an agent whose node has no
+	// GPUs: it has reported, and reports no driver.
+	DriverNoGPU = "none"
+
 	// DefaultCRIUMinDriverMajor is the oldest driver major CRIU serves:
 	// 610 restores multicast objects, 580 does not.
 	DefaultCRIUMinDriverMajor = 610
@@ -61,6 +71,8 @@ var (
 	nvidiaVersionFile = "/proc/driver/nvidia/version"
 	serviceAccountNS  = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 	driverReportRetry = 30 * time.Second
+	// driverReportRefresh is how often a reported driver is read again.
+	driverReportRefresh = time.Minute
 )
 
 // "NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  610.57.04  Release Build ..."
@@ -96,16 +108,23 @@ func (a *Agent) nodeDriverMajor(ctx context.Context) (major int, gpuNode bool, e
 	if err != nil {
 		return 0, false, err
 	}
-	gpus := node.Status.Capacity[corev1.ResourceName("nvidia.com/gpu")]
-	// The labels the chart's agent affinity selects GPU nodes by.
-	gpuNode = !gpus.IsZero() || node.Labels["nvidia.com/gpu.present"] == "true" ||
-		node.Labels["cloud.google.com/gke-gpu"] == "true" || node.Labels["feature.node.kubernetes.io/pci-10de.present"] == "true"
-	n, _ := strconv.Atoi(node.Labels["nvidia.com/cuda.driver.major"])
-	if n > 0 {
-		a.ownDriver.Store(int64(n))
-		gpuNode = true
+	major, gpuNode = nodeDriverInfo(node)
+	if major > 0 {
+		a.ownDriver.Store(int64(major))
 	}
-	return n, gpuNode, nil
+	return major, gpuNode, nil
+}
+
+// nodeDriverInfo uses the same GPU evidence for reporting and for checking
+// coverage, including the chart's affinity labels before the device plugin
+// advertises capacity.
+func nodeDriverInfo(node *corev1.Node) (major int, gpuNode bool) {
+	major, _ = strconv.Atoi(node.Labels["nvidia.com/cuda.driver.major"])
+	capacity := node.Status.Capacity["nvidia.com/gpu"]
+	allocatable := node.Status.Allocatable["nvidia.com/gpu"]
+	return major, major > 0 || !capacity.IsZero() || !allocatable.IsZero() ||
+		node.Labels["nvidia.com/gpu.present"] == "true" || node.Labels["cloud.google.com/gke-gpu"] == "true" ||
+		node.Labels["feature.node.kubernetes.io/pci-10de.present"] == "true"
 }
 
 // agentNamespace is the namespace the agents run in.
@@ -119,22 +138,24 @@ func (a *Agent) agentNamespace() string {
 }
 
 // startDriverReport stamps the node's driver major on the agent's own pod,
-// trying again until it has.
+// trying again until it has, then reads it again every
+// driverReportRefresh: a node drained for a driver upgrade keeps its
+// agent pod (a DaemonSet's), which must then report the new driver.
 func (a *Agent) startDriverReport(ctx context.Context) {
 	if a.kubeClient == nil || a.config.NodeName == "" {
 		return
 	}
 	go func() {
 		for {
-			done, err := a.reportDriver(ctx)
-			if done {
-				return
+			wait := driverReportRefresh
+			if done, err := a.reportDriver(ctx); !done {
+				a.log.WithError(err).Warn("driver report: cannot stamp the node's driver on this agent's pod; trying again")
+				wait = driverReportRetry
 			}
-			a.log.WithError(err).Warn("driver report: cannot stamp the node's driver on this agent's pod; trying again")
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(driverReportRetry):
+			case <-time.After(wait):
 			}
 		}
 	}()
@@ -151,33 +172,37 @@ func (a *Agent) reportDriver(ctx context.Context) (done bool, err error) {
 		// Its driver is not loaded yet (the agent can start before the
 		// GPU operator): a GPU node must report, or the gate misses it.
 		return false, fmt.Errorf("node %s has GPUs but no driver loaded yet", a.config.NodeName)
-	case major == 0:
-		a.log.Info("driver report: no GPUs on this node; this agent reports none")
-		return true, nil
+	}
+	stamp := strconv.Itoa(major)
+	if major == 0 {
+		stamp = DriverNoGPU
 	}
 	pods := a.kubeClient.CoreV1().Pods(a.agentNamespace())
 	list, err := pods.List(ctx, metav1.ListOptions{LabelSelector: agentLabelSelector, FieldSelector: "spec.nodeName=" + a.config.NodeName})
 	if err != nil {
 		return false, err
 	}
-	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%q}}}`, DriverMajorAnnotation, strconv.Itoa(major))
-	stamped := 0
+	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%q}}}`, DriverMajorAnnotation, stamp)
+	stamped, patched := 0, 0
 	for i := range list.Items {
 		p := &list.Items[i]
 		if p.DeletionTimestamp != nil || p.Spec.NodeName != a.config.NodeName {
 			continue
 		}
-		if p.Annotations[DriverMajorAnnotation] != strconv.Itoa(major) {
+		if p.Annotations[DriverMajorAnnotation] != stamp {
 			if _, err := pods.Patch(ctx, p.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil {
 				return false, err
 			}
+			patched++
 		}
 		stamped++
 	}
 	if stamped == 0 {
 		return false, fmt.Errorf("no agent pod on node %s", a.config.NodeName)
 	}
-	a.log.WithField("driverMajor", major).Info("driver report: stamped this node's driver on the agent's pod")
+	if patched > 0 {
+		a.log.WithField("driverMajor", stamp).Info("driver report: stamped this node's driver on the agent's pod")
+	}
 	return true, nil
 }
 
@@ -221,6 +246,12 @@ type driverView struct {
 	failedAt time.Time
 	view     clusterDriver
 	ok       bool
+	// unreported is the agents of the last read that have not reported
+	// their node's driver yet.
+	unreported []string
+	// Check node coverage only if admission would otherwise hold a pod.
+	// Restores don't need it.
+	checkNodes func() string
 }
 
 // clusterDriver returns the drivers the agents report, cached for
@@ -251,15 +282,22 @@ func (a *Agent) clusterDriver(ctx context.Context) clusterDriver {
 		return a.withOwnDriver(view)
 	}
 	seen := map[int]bool{}
+	reported := make(map[string]bool, len(list.Items))
+	var unreported []string
 	for i := range list.Items {
 		p := &list.Items[i]
-		if p.DeletionTimestamp != nil {
+		if p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded {
 			continue
 		}
-		if n, err := strconv.Atoi(p.Annotations[DriverMajorAnnotation]); err == nil && n > 0 {
+		stamp := p.Annotations[DriverMajorAnnotation]
+		if n, err := strconv.Atoi(stamp); err == nil && n > 0 {
 			seen[n] = true
+			reported[p.Spec.NodeName] = true
+		} else if stamp != DriverNoGPU {
+			unreported = append(unreported, p.Name)
 		}
 	}
+	sort.Strings(unreported)
 	view := clusterDriver{}
 	for n := range seen {
 		view.Majors = append(view.Majors, n)
@@ -269,7 +307,11 @@ func (a *Agent) clusterDriver(ctx context.Context) clusterDriver {
 	if v.ok && fmt.Sprint(view.Majors) != fmt.Sprint(v.view.Majors) {
 		a.log.WithFields(logrus.Fields{"was": v.view.Majors, "now": view.Majors}).Info("driver gate: the GPU nodes' drivers changed")
 	}
-	v.view, v.at, v.ok, v.failedAt = view, time.Now(), true, time.Time{}
+	if fmt.Sprint(unreported) != fmt.Sprint(v.unreported) && len(unreported) > 0 {
+		a.log.WithField("agents", unreported).Info("driver gate: agents have not reported their node's driver; no pod is held for a capture until they have")
+	}
+	v.view, v.at, v.ok, v.failedAt, v.unreported = view, time.Now(), true, time.Time{}, unreported
+	v.checkNodes = sync.OnceValue(func() string { return a.missingDriverReport(reported) })
 	v.mu.Unlock()
 	return a.withOwnDriver(view)
 }
@@ -303,6 +345,7 @@ func (a *Agent) seedDrivers(majors ...int) {
 	a.drivers.mu.Lock()
 	defer a.drivers.mu.Unlock()
 	a.drivers.view, a.drivers.at, a.drivers.ok = clusterDriver{Majors: majors}, time.Now(), true
+	a.drivers.failedAt, a.drivers.unreported, a.drivers.checkNodes = time.Time{}, nil, nil
 }
 
 // criuMinDriverMajor is the configured minimum, or the default.
@@ -317,6 +360,63 @@ func (a *Agent) criuMinDriverMajor() int {
 // they do not.
 func (a *Agent) driverGate(ctx context.Context) string {
 	return a.clusterDriver(ctx).Gate(a.criuMinDriverMajor())
+}
+
+// driverHoldable returns why a first capture may not hold its pods.
+func (a *Agent) driverHoldable(ctx context.Context) string {
+	a.clusterDriver(ctx)
+	// A concurrent refresh can replace the view. Take its drivers and
+	// coverage together, and do no API calls with the cache locked.
+	v := &a.drivers
+	v.mu.Lock()
+	view, unreported, check := v.view, v.unreported, v.checkNodes
+	ok := v.ok && v.failedAt.IsZero()
+	v.mu.Unlock()
+	switch {
+	case !ok || check == nil:
+		return "the agents' drivers cannot be read"
+	case len(unreported) > 0:
+		return "agents " + strings.Join(unreported, ", ") + " have not reported their node's driver"
+	}
+	if why := a.withOwnDriver(view).Gate(a.criuMinDriverMajor()); why != "" {
+		return why
+	}
+	return check()
+}
+
+// A successful agent list can omit a GPU node between DaemonSet pods.
+// A report of "none" also cannot cover a node that now advertises GPUs.
+func (a *Agent) missingDriverReport(reported map[string]bool) string {
+	// Bound the shared read independently of the first caller.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	nodes, err := a.kubeClient.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return "cannot list nodes: " + err.Error()
+	}
+	for i := range nodes.Items {
+		node := &nodes.Items[i]
+		if reported[node.Name] {
+			continue
+		}
+		if _, gpu := nodeDriverInfo(node); !gpu {
+			continue
+		}
+		if a.config.Webhook.AgentPlacement != "" {
+			// Match the selector and required affinity by name and labels.
+			// Ignore taints: a pending pod can land here when a taint
+			// lifts, without going through admission a second time.
+			placed, err := a.placesAgent(&corev1.Node{ObjectMeta: node.ObjectMeta})
+			if err != nil {
+				return err.Error()
+			}
+			if !placed {
+				continue
+			}
+		}
+		return "no driver report for GPU node " + node.Name
+	}
+	return ""
 }
 
 // keyDriver is the driver major group record keys are made with now.

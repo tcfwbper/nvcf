@@ -85,6 +85,11 @@ type Config struct {
 	// unchanged. Read from NVSNAP_AGENT_TOKEN, which the chart projects
 	// from the nvsnap-agent-token Secret.
 	AgentToken string
+	// RequireCallerToken: the agents run with --auth-mode=required, so the
+	// routes that act on them with AgentToken on a caller's behalf need
+	// the token from the caller too (requireAgentToken). In permissive
+	// mode the agents serve anyone, and the routes stay open.
+	RequireCallerToken bool
 	// AgentNamespace is the namespace the agent DaemonSet runs in, where a
 	// peer URL's agent pod is looked up. Empty: ManifestNamespace.
 	AgentNamespace string
@@ -209,8 +214,8 @@ func (s *Server) setupRoutes() {
 	// shape as DELETE by id but lets the caller target every sibling
 	// row at once without a round-trip to look up an id first.
 	api.HandleFunc("/checkpoints/by-hash/{hash}", s.deleteCheckpointByHash).Methods("DELETE")
-	api.HandleFunc("/checkpoints/{id}/files", s.listCheckpointFiles).Methods("GET")
-	api.HandleFunc("/checkpoints/{id}/file", s.readCheckpointFile).Methods("GET")
+	api.HandleFunc("/checkpoints/{id}/files", s.requireAgentToken(s.listCheckpointFiles)).Methods("GET")
+	api.HandleFunc("/checkpoints/{id}/file", s.requireAgentToken(s.readCheckpointFile)).Methods("GET")
 
 	// Phase 5d.1: peer fanout catalog routing.
 	// Restore-side cascade reads /sources to learn where to fetch from.
@@ -250,7 +255,7 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/checkpoints/by-hash/{hash}/pvc-state", s.getPVCPromoteStateByHash).Methods("GET")
 
 	// Restores
-	api.HandleFunc("/restores", s.createRestore).Methods("POST")
+	api.HandleFunc("/restores", s.requireAgentToken(s.createRestore)).Methods("POST")
 	api.HandleFunc("/restores", s.listRestores).Methods("GET")
 	api.HandleFunc("/restores/{id}", s.getRestore).Methods("GET")
 
@@ -283,12 +288,12 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/demo/state", s.demoGetState).Methods("GET")
 	api.HandleFunc("/demo/deploy", s.demoDeploy).Methods("POST")
 	api.HandleFunc("/demo/inference", s.demoInference).Methods("POST")
-	api.HandleFunc("/demo/checkpoint", s.demoCheckpoint).Methods("POST")
+	api.HandleFunc("/demo/checkpoint", s.requireAgentToken(s.demoCheckpoint)).Methods("POST")
 	api.HandleFunc("/demo/restore", s.demoRestore).Methods("POST")
 	api.HandleFunc("/demo/scale-out", s.demoScaleOut).Methods("POST")
 	api.HandleFunc("/demo/workload", s.demoCleanup).Methods("DELETE")
-	api.HandleFunc("/demo/checkpoint/files", s.demoCheckpointFiles).Methods("GET")
-	api.HandleFunc("/demo/checkpoint/file", s.demoCheckpointFile).Methods("GET")
+	api.HandleFunc("/demo/checkpoint/files", s.requireAgentToken(s.demoCheckpointFiles)).Methods("GET")
+	api.HandleFunc("/demo/checkpoint/file", s.requireAgentToken(s.demoCheckpointFile)).Methods("GET")
 	api.HandleFunc("/demo/pods", s.demoPods).Methods("GET")
 	api.HandleFunc("/demo/manifest", s.demoManifest).Methods("GET")
 	api.HandleFunc("/demo/test-pods", s.demoCleanTestPods).Methods("DELETE")

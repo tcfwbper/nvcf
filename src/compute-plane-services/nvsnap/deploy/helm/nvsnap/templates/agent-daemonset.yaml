@@ -69,7 +69,7 @@
 {{- end }}
 {{- end }}
 {{- end }}
-{{- /* tool-log-nesting-end */ -}}
+{{- /* tool-log-nesting-end */}}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -141,7 +141,7 @@ spec:
             # permissive counts and logs unauthenticated callers but still
             # serves them; required returns 401. Roll out on permissive until
             # nvsnap_agent_auth_total{result="missing"} is zero.
-            - --auth-mode={{ .Values.agent.auth.mode }}
+            - --auth-mode={{ include "nvsnap.agent.authMode" . }}
             {{- end }}
             {{- if not .Values.agent.hostNetwork }}
             # Pod networking: the init container reaches its node-local agent

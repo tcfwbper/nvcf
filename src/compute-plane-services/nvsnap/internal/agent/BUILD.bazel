@@ -371,6 +371,7 @@ go_test(
         "ns_capture_test.go",
         "ns_cold_unregister_test.go",
         "ns_cross_restore_test.go",
+        "ns_driver_gate_test.go",
         "ns_preflight_v1stamp_test.go",
         "ns_quiesce_racy_test.go",
         "ns_quiesce_refusal_test.go",
@@ -969,6 +970,7 @@ go_test(
         "toollog_root_test.go",
         "toollog_state_test.go",
         "verify_abandoned_budget_test.go",
+        "ns_driver_gate_test.go",
     ],
     env = {
         "NVSNAP_HELPER_BIN": "$(rootpath //src/compute-plane-services/nvsnap/cmd/nvsnap-helper)",

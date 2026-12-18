@@ -115,7 +115,7 @@ func TestPreflightRefusalUnreadableNamespaceFallsBack(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	if _, ok := a.criuFallbackFor(context.Background(), pfrNew, "cache://cfg", 0, ""); !ok {
+	if fb, ok := a.criuFallbackFor(context.Background(), pfrNew, "cache://cfg", 0, ""); !ok || fb.Capture != "" || fb.Generation != "" {
 		t.Error("a namespace that could not be read was admitted for CRIU on another namespace's refusal")
 	}
 }

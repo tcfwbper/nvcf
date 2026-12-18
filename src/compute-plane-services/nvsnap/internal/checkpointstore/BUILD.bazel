@@ -48,6 +48,7 @@ go_test(
     srcs = [
         "chain_rollback_test.go",
         "hash_test.go",
+        "local_cancel_test.go",
         "local_test.go",
         "mount_holder_test.go",
         "mounter_test.go",

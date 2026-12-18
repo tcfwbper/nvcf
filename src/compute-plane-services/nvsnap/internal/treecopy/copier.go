@@ -90,6 +90,9 @@ type Copier struct {
 	// included, can send a write outside it.
 	root *os.Root
 	base string
+
+	// BeforeFileCopyForTest can pause a worker after it opens the destination.
+	BeforeFileCopyForTest func()
 }
 
 // CachedirFileCount returns the regular files kept in a filtered
@@ -372,6 +375,11 @@ func (c *Copier) CopyInRoot(ctx context.Context, src string, root *os.Root, dst 
 	if e := firstErr.Load(); e != nil {
 		return c.bytesCopied.Load(), c.filesCopied.Load(), e.(error)
 	}
+	// Canceled after the walk ended: the workers skipped every job still
+	// queued, so the tree is incomplete and must not be committed.
+	if err := ctx.Err(); err != nil {
+		return c.bytesCopied.Load(), c.filesCopied.Load(), err
+	}
 	if c.cachedir {
 		retErr = cachedirlayout.CheckCredentialLinks(ctx, c.source)
 		if retErr == nil && c.beforeCommit != nil {
@@ -589,6 +597,9 @@ func (c *Copier) copyRegularTo(srcPath, dstPath, dstRel string, info os.FileInfo
 		return fmt.Errorf("create dst: %w", err)
 	}
 
+	if c.BeforeFileCopyForTest != nil {
+		c.BeforeFileCopyForTest()
+	}
 	var written int64
 	if directBuf != nil {
 		written, err = copyDirect(out, srcPath, directBuf)

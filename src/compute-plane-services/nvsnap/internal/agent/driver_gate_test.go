@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -330,8 +331,13 @@ func TestReportDriverWaitsForTheDriver(t *testing.T) {
 		t.Fatalf("a node NFD marks as GPU, no driver yet: done %v err %v, want a retry", done, err)
 	}
 	a.config.NodeName = "cpu-1"
+	driverAgentPod(t, cs, a.criuFailedNamespace(), "cpu-1", 0)
 	if done, err := a.reportDriver(ctx); !done || err != nil {
 		t.Fatalf("a node without GPUs: done %v err %v", done, err)
+	}
+	// It reports that it has no GPUs: admission knows it has reported.
+	if p, err := cs.CoreV1().Pods(a.criuFailedNamespace()).Get(ctx, "nvsnap-agent-cpu-1", metav1.GetOptions{}); err != nil || p.Annotations[DriverMajorAnnotation] != DriverNoGPU {
+		t.Fatalf("a node without GPUs: stamp %v (err %v), want %q", p.Annotations, err, DriverNoGPU)
 	}
 	// The driver loads: reported.
 	a.config.NodeName = "gpu-1"
@@ -343,6 +349,17 @@ func TestReportDriverWaitsForTheDriver(t *testing.T) {
 	}
 	if a.ownDriver.Load() != 580 {
 		t.Fatalf("own driver %d, want 580", a.ownDriver.Load())
+	}
+	// Upgraded in place on a drained node, which keeps its agent pod: the
+	// next read stamps the new driver.
+	if err := os.WriteFile(nvidiaVersionFile, []byte("NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  610.57.04  Release Build\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := a.reportDriver(ctx); !done || err != nil {
+		t.Fatalf("driver upgraded: done %v err %v", done, err)
+	}
+	if p, err := cs.CoreV1().Pods(a.criuFailedNamespace()).Get(ctx, "nvsnap-agent-gpu-1", metav1.GetOptions{}); err != nil || p.Annotations[DriverMajorAnnotation] != "610" || a.ownDriver.Load() != 610 {
+		t.Fatalf("after the upgrade: stamp %v own %d (err %v), want 610", p.Annotations, a.ownDriver.Load(), err)
 	}
 }
 
@@ -504,4 +521,54 @@ func TestRestoreGroup_RankOnAnotherDriver(t *testing.T) {
 	if got := remainingPods(t, kc); len(got) != 1 || got[0] != "other-0" {
 		t.Errorf("pods left = %v, want only the other instance", got)
 	}
+}
+
+// The report keeps running once stamped: a driver changed under a running
+// agent (a drained node keeps its DaemonSet pod) is stamped on the next
+// read. Before, the report stopped at its first stamp.
+func TestDriverReportFollowsAnUpgrade(t *testing.T) {
+	noServiceAccount(t)
+	oldFile := nvidiaVersionFile
+	dir, openErr := os.OpenRoot(t.TempDir())
+	if openErr != nil {
+		t.Fatal(openErr)
+	}
+	defer func() { _ = dir.Close() }()
+	nvidiaVersionFile = filepath.Join(dir.Name(), "version")
+	t.Cleanup(func() { nvidiaVersionFile = oldFile })
+	write := func(t *testing.T, v string) {
+		t.Helper()
+		if err := dir.WriteFile("version.next", []byte("NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  "+v+"  Release Build\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := dir.Rename("version.next", "version"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, "580.95.05")
+	cs := fake.NewClientset()
+	a := &Agent{kubeClient: cs, log: logrus.New(), config: Config{NodeName: "gpu-1"}}
+	driverAgentPod(t, cs, a.criuFailedNamespace(), "gpu-1", 0)
+	// synctest.Test joins the reporter before the outer cleanup restores
+	// the version path. Its clock advances through the real refresh period.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		check := func(want string) {
+			t.Helper()
+			synctest.Wait()
+			p, err := cs.CoreV1().Pods(a.criuFailedNamespace()).Get(ctx, "nvsnap-agent-gpu-1", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := p.Annotations[DriverMajorAnnotation]; got != want {
+				t.Fatalf("stamp %q, want %q", got, want)
+			}
+		}
+		a.startDriverReport(ctx)
+		check("580")
+		write(t, "610.57.04")
+		time.Sleep(driverReportRefresh)
+		check("610")
+	})
 }
