@@ -29,6 +29,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -78,7 +80,10 @@ func newGenericMutator(
 	)
 	return objectMutatorFunc(func(_ context.Context, o client.Object) error {
 		o.SetLabels(mergeMaps(o.GetLabels(), labels))
-		o.SetAnnotations(mergeMaps(o.GetAnnotations(), annotations))
+		o.SetAnnotations(mergeObjectAnnotations(o.GetAnnotations(), annotations, isInfra))
+		if !isInfra {
+			removeInfraAnnotationFromTemplates(o)
+		}
 		return nil
 	})
 }
@@ -204,7 +209,7 @@ func (objMutators objectMutatorSet) setGeneralObjectMetadataMutators(
 		// Set annotations on the object itself.
 		objMutators[key] = append(objMutators[key], objectMutatorFunc(func(_ context.Context, o client.Object) error {
 			o.SetLabels(mergeMaps(o.GetLabels(), labels))
-			o.SetAnnotations(mergeMaps(o.GetAnnotations(), annotations))
+			o.SetAnnotations(mergeObjectAnnotations(o.GetAnnotations(), annotations, isInfra))
 			return nil
 		}))
 		// Then set annotations on pod spec/generator objects.
@@ -214,24 +219,24 @@ func (objMutators objectMutatorSet) setGeneralObjectMetadataMutators(
 			mf = objectMutatorFunc(func(_ context.Context, o client.Object) error {
 				ot := o.(*appsv1.Deployment)
 				ot.Spec.Template.Labels = mergeMaps(ot.Spec.Template.Labels, labels)
-				ot.Spec.Template.Annotations = mergeMaps(ot.Spec.Template.Annotations, annotations)
+				ot.Spec.Template.Annotations = mergeObjectAnnotations(ot.Spec.Template.Annotations, annotations, isInfra)
 				return nil
 			})
 		case replicaSetGVK:
 			mf = objectMutatorFunc(func(_ context.Context, o client.Object) error {
 				ot := o.(*appsv1.ReplicaSet)
 				ot.Spec.Template.Labels = mergeMaps(ot.Spec.Template.Labels, labels)
-				ot.Spec.Template.Annotations = mergeMaps(ot.Spec.Template.Annotations, annotations)
+				ot.Spec.Template.Annotations = mergeObjectAnnotations(ot.Spec.Template.Annotations, annotations, isInfra)
 				return nil
 			})
 		case statefulSetGVK:
 			mf = objectMutatorFunc(func(_ context.Context, o client.Object) error {
 				ot := o.(*appsv1.StatefulSet)
 				ot.Spec.Template.Labels = mergeMaps(ot.Spec.Template.Labels, labels)
-				ot.Spec.Template.Annotations = mergeMaps(ot.Spec.Template.Annotations, annotations)
+				ot.Spec.Template.Annotations = mergeObjectAnnotations(ot.Spec.Template.Annotations, annotations, isInfra)
 				for i, pvc := range ot.Spec.VolumeClaimTemplates {
 					ot.Spec.VolumeClaimTemplates[i].Labels = mergeMaps(pvc.Labels, labels)
-					ot.Spec.VolumeClaimTemplates[i].Annotations = mergeMaps(pvc.Annotations, annotations)
+					ot.Spec.VolumeClaimTemplates[i].Annotations = mergeObjectAnnotations(pvc.Annotations, annotations, isInfra)
 				}
 				return nil
 			})
@@ -239,18 +244,18 @@ func (objMutators objectMutatorSet) setGeneralObjectMetadataMutators(
 			mf = objectMutatorFunc(func(_ context.Context, o client.Object) error {
 				ot := o.(*batchv1.Job)
 				ot.Spec.Template.Labels = mergeMaps(ot.Spec.Template.Labels, labels)
-				ot.Spec.Template.Annotations = mergeMaps(ot.Spec.Template.Annotations, annotations)
+				ot.Spec.Template.Annotations = mergeObjectAnnotations(ot.Spec.Template.Annotations, annotations, isInfra)
 				return nil
 			})
 		case cronJobGVK:
 			mf = objectMutatorFunc(func(_ context.Context, o client.Object) error {
 				ot := o.(*batchv1.CronJob)
 				ot.Spec.JobTemplate.Labels = mergeMaps(ot.Spec.JobTemplate.Labels, labels)
-				ot.Spec.JobTemplate.Annotations = mergeMaps(ot.Spec.JobTemplate.Annotations, annotations)
+				ot.Spec.JobTemplate.Annotations = mergeObjectAnnotations(ot.Spec.JobTemplate.Annotations, annotations, isInfra)
 				ot.Spec.JobTemplate.Spec.Template.Labels = mergeMaps(
 					ot.Spec.JobTemplate.Spec.Template.Labels, labels)
-				ot.Spec.JobTemplate.Spec.Template.Annotations = mergeMaps(
-					ot.Spec.JobTemplate.Spec.Template.Annotations, annotations)
+				ot.Spec.JobTemplate.Spec.Template.Annotations = mergeObjectAnnotations(
+					ot.Spec.JobTemplate.Spec.Template.Annotations, annotations, isInfra)
 				return nil
 			})
 		default:
@@ -448,6 +453,86 @@ func (objMutators objectMutatorSet) setImagePullSecretMutators(secrets []*corev1
 	objMutators.mutateAllPodSpecTypes(func(ps *corev1.PodSpec) {
 		ps.ImagePullSecrets = updateImagePullSecrets(ps.ImagePullSecrets)
 	})
+}
+
+// mergeObjectAnnotations merges NVCA annotations into an object's annotations.
+// The infra-object annotation marks objects NVCA creates for itself, so it is
+// removed from any non-infra object even when the rendered object already set it.
+func mergeObjectAnnotations(existing, annotations map[string]string, isInfra bool) map[string]string {
+	merged := mergeMaps(existing, annotations)
+	if !isInfra {
+		delete(merged, nvcatypes.InfraObjectAnnotationKey)
+	}
+	return merged
+}
+
+// removeInfraAnnotationFromTemplates removes the infra-object annotation from the pod
+// and volume claim templates of a non-infra object, so pods it creates are not
+// treated as infra objects at admission.
+func removeInfraAnnotationFromTemplates(o client.Object) {
+	key := nvcatypes.InfraObjectAnnotationKey
+	switch ot := o.(type) {
+	case *appsv1.Deployment:
+		delete(ot.Spec.Template.Annotations, key)
+	case *appsv1.ReplicaSet:
+		delete(ot.Spec.Template.Annotations, key)
+	case *appsv1.StatefulSet:
+		delete(ot.Spec.Template.Annotations, key)
+		for i := range ot.Spec.VolumeClaimTemplates {
+			delete(ot.Spec.VolumeClaimTemplates[i].Annotations, key)
+		}
+	case *appsv1.DaemonSet:
+		delete(ot.Spec.Template.Annotations, key)
+	case *batchv1.Job:
+		delete(ot.Spec.Template.Annotations, key)
+	case *batchv1.CronJob:
+		delete(ot.Spec.JobTemplate.Annotations, key)
+		delete(ot.Spec.JobTemplate.Spec.Template.Annotations, key)
+	case *corev1.ReplicationController:
+		if ot.Spec.Template != nil {
+			delete(ot.Spec.Template.Annotations, key)
+		}
+	case *corev1.PodTemplate:
+		delete(ot.Template.Annotations, key)
+	case *corev1.Pod:
+		// A pod has no embedded templates.
+	case *unstructured.Unstructured:
+		// Extra allowed kinds can embed pod templates at any depth.
+		removeNestedAnnotation(ot.Object, key)
+	default:
+		// Any other typed kind may embed templates too: check its unstructured form, and
+		// write it back only when the annotation was found, so other objects are unchanged.
+		u, err := runtime.DefaultUnstructuredConverter.ToUnstructured(o)
+		if err != nil || !removeNestedAnnotation(u, key) {
+			return
+		}
+		_ = runtime.DefaultUnstructuredConverter.FromUnstructured(u, o)
+	}
+}
+
+// removeNestedAnnotation deletes key from every metadata.annotations map nested in v,
+// and reports whether it deleted any.
+func removeNestedAnnotation(v any, key string) bool {
+	removed := false
+	switch t := v.(type) {
+	case map[string]any:
+		if md, ok := t["metadata"].(map[string]any); ok {
+			if annos, ok := md["annotations"].(map[string]any); ok {
+				if _, ok := annos[key]; ok {
+					delete(annos, key)
+					removed = true
+				}
+			}
+		}
+		for _, child := range t {
+			removed = removeNestedAnnotation(child, key) || removed
+		}
+	case []any:
+		for _, child := range t {
+			removed = removeNestedAnnotation(child, key) || removed
+		}
+	}
+	return removed
 }
 
 func mergeMaps(m1, m2 map[string]string) map[string]string {

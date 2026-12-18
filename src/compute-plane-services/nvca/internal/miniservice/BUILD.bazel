@@ -130,6 +130,7 @@ go_test(
         "events_test.go",
         "gvkcache_test.go",
         "metadata_configmap_test.go",
+        "mutate_infra_annotation_test.go",
         "mutate_test.go",
         "prereqs_test.go",
         "reconcile_cleanup_test.go",
