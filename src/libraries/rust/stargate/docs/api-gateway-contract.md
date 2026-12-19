@@ -331,11 +331,20 @@ Kubernetes default of 30 s. For LLM container functions, NVCA sets the
 timeout from its inference stop pause. To check the timeout, read the
 `pylon drain finished` line that Pylon logs when the drain ends. An `outcome`
 of `timed_out` with `requests_cut_off` above 0 means requests were still
-running when the timeout expired, so the timeout is too short.
+running when the timeout expired, so the timeout is too short. One close
+linger later, Pylon closes the tunnels that still carry those requests, so the
+routers end them then instead of at their tunnel idle timeout. The close is a
+single packet sent just before Pylon exits; if it is lost, those requests still
+end only at the tunnel idle timeout, which takes about 15 to 20 s with the
+default router settings. A streamed response cut this way ends without
+`[DONE]`, and through a raw QUIC relay it can end without a transport error, so
+treat a stream that ends without `[DONE]` as failed.
 
 A router that leaves Pylon's discovery topology, for example when it turns
 unready, gets the same drain: Pylon closes that registration, then drains the
 router's tunnel for up to the same timeout, counted from when the router left.
+A router that shuts down ends its registrations just before it leaves the
+topology, and its tunnel gets the same drain.
 Pylon keeps following topology changes meanwhile, and SIGTERM also waits for
 these drains. Each drain ends with a `retired router drain finished` line that
 names the router's `endpoint` and an `outcome` of `completed` or `timed_out`.

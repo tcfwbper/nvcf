@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -91,6 +92,11 @@ macro_rules! metrics {
         pub struct PylonMetrics {
             registry: Arc<Registry>,
             tls_identity: Arc<TlsIdentityStatus>,
+            /// Per router label: its registration stream tasks and the models
+            /// it has status series for. A router that leaves and rejoins the
+            /// topology runs a new task while its old one still drains, so its
+            /// series go only when its last task ends.
+            router_series: parking_lot::Mutex<HashMap<String, RouterSeries>>,
             $($($field: metric_type!($kind),)*)*
         }
 
@@ -108,6 +114,7 @@ macro_rules! metrics {
                 let metrics = Arc::new(Self {
                     registry,
                     tls_identity: TlsIdentityStatus::new(),
+                    router_series: parking_lot::Mutex::default(),
                     $($($field,)*)*
                 });
                 for outcome in TlsReloadOutcome::ALL {
@@ -225,6 +232,14 @@ macro_rules! metric_observer {
                 .set(saturating_i64($value));
         }
     };
+}
+
+/// What Pylon tracks for one router label: its registration stream tasks and
+/// the models it has status series for.
+#[derive(Debug, Default)]
+struct RouterSeries {
+    tasks: usize,
+    models: BTreeSet<String>,
 }
 
 impl PylonMetrics {
@@ -412,9 +427,55 @@ impl PylonMetrics {
                 .with_label_values(&[router_addr, model_id, label])
                 .set(value);
         }
+        if let Some(series) = self.router_series.lock().get_mut(router_addr)
+            && !series.models.contains(model_id)
+        {
+            series.models.insert(model_id.to_owned());
+        }
+    }
+
+    pub(crate) fn begin_router_task(&self, router_addr: &str) {
+        self.router_series
+            .lock()
+            .entry(router_addr.to_owned())
+            .or_default()
+            .tasks += 1;
+    }
+
+    /// Ends one registration stream task of a router. When it was the
+    /// router's last, removes all of the router's series: its connection
+    /// gauges and the status of every model it advertised from any task.
+    pub(crate) fn end_router_task(&self, router_addr: &str) {
+        // Held until the series are gone, so a task that rejoins meanwhile waits
+        // in `begin_router_task` and keeps the gauges it sets afterwards.
+        let mut routers = self.router_series.lock();
+        let series = match routers.get_mut(router_addr) {
+            Some(series) if series.tasks > 1 => {
+                series.tasks -= 1;
+                return;
+            }
+            Some(_) => routers.remove(router_addr).unwrap_or_default(),
+            None => return,
+        };
+        let _ = self
+            .registration_stream_connected
+            .remove_label_values(&[router_addr]);
+        let _ = self
+            .reverse_tunnel_connected
+            .remove_label_values(&[router_addr]);
+        for model_id in &series.models {
+            self.remove_model_status_series(router_addr, model_id);
+        }
     }
 
     pub(crate) fn remove_model_advertised_status(&self, router_addr: &str, model_id: &str) {
+        self.remove_model_status_series(router_addr, model_id);
+        if let Some(series) = self.router_series.lock().get_mut(router_addr) {
+            series.models.remove(model_id);
+        }
+    }
+
+    fn remove_model_status_series(&self, router_addr: &str, model_id: &str) {
         for status in ["active", "inactive", "unknown"] {
             let _ = self
                 .advertised_status

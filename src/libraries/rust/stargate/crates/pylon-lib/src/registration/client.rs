@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use stargate_runtime::OwnedTask;
 
-use crate::drain::{DrainRecorder, DrainSummary};
+use crate::drain::{DrainRecorder, DrainSummary, OpenTunnels};
 use crate::stats::StartupReadiness;
 
 use super::discovery::{WatchDiscoveryConfig, run_watch_stargate_discovery};
@@ -171,6 +171,8 @@ pub struct InferenceServerRegistrationClient {
     drain: Option<Arc<DrainRecorder>>,
     /// The drain of a session that stopped on its own, kept for `shutdown`.
     exited_drain: Option<DrainSummary>,
+    /// Reverse tunnels that the drain closes when it ends.
+    open_tunnels: Option<Arc<OpenTunnels>>,
     /// Marked ready once a router can reach this server.
     readiness: Option<StartupReadiness>,
 }
@@ -192,15 +194,33 @@ impl InferenceServerRegistrationClient {
     /// returns what the drain did so that the caller can log it. If the
     /// session already stopped on its own, it returns that session's drain.
     pub async fn shutdown(&mut self) -> Option<DrainSummary> {
-        let Some(running) = self.running.take() else {
-            return self.exited_drain.take();
-        };
-        let drain = self.drain.take();
-        if let Some(drain) = &drain {
-            drain.start();
+        match self.running.take() {
+            Some(running) => {
+                let drain = self.drain.take();
+                if let Some(drain) = &drain {
+                    drain.start();
+                }
+                running.shutdown(self.drain_timeout).await;
+                drain.and_then(|drain| drain.summary())
+            }
+            None => self.exited_drain.take(),
         }
-        running.shutdown(self.drain_timeout).await;
-        drain?.summary()
+    }
+
+    /// Closes the reverse tunnels that a timed-out drain left open, so routers
+    /// end the requests still on them now instead of at their tunnel idle
+    /// timeout. It waits one close linger first, then up to 1 s for the
+    /// closes to reach the routers; Pylon runs it alongside its other shutdown
+    /// steps, after `shutdown`.
+    pub async fn close_open_tunnels(&self) {
+        if let Some(open_tunnels) = &self.open_tunnels {
+            open_tunnels
+                .close_all(
+                    super::REVERSE_TUNNEL_CLOSE_LINGER,
+                    super::TUNNEL_CLOSE_FLUSH_TIMEOUT,
+                )
+                .await;
+        }
     }
 
     pub async fn wait_for_exit(&mut self) -> std::result::Result<(), tokio::task::JoinError> {
@@ -224,6 +244,9 @@ impl InferenceServerRegistrationClient {
                 config.shutdown_drain_timeout,
             ))
         });
+        self.open_tunnels = config
+            .reverse_tunnel
+            .then(|| Arc::clone(config.forwarding.runtime_state.open_tunnels()));
         let session_drain = self.drain.clone();
         self.running = Some(OwnedTask::spawn("registration session", move |stop| {
             run_registration_session(config, session_drain, stop)
@@ -299,6 +322,7 @@ mod tests {
             drain_timeout,
             drain: Some(drain),
             exited_drain: None,
+            open_tunnels: None,
             readiness: None,
         };
 

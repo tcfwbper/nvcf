@@ -104,24 +104,68 @@ impl OwnedTask {
     /// Returns whether it stopped before the timeout.
     pub async fn shutdown(mut self, timeout: Duration) -> bool {
         self.stop.cancel();
+        self.join_within(timeout).await
+    }
+
+    /// Like [`Self::shutdown`], but when `extend` is cancelled before
+    /// `timeout` passes, the wait runs up to `extended_timeout` from then.
+    pub async fn shutdown_extending(
+        mut self,
+        timeout: Duration,
+        extend: &CancellationToken,
+        extended_timeout: Duration,
+    ) -> bool {
+        self.stop.cancel();
         let Some(handle) = self.handle.as_mut() else {
             return true;
         };
-        let (result, stopped) = match tokio::time::timeout(timeout, &mut *handle).await {
-            Ok(result) => (result, true),
-            Err(_) => {
-                tracing::warn!(
-                    task = self.name,
-                    timeout_ms = timeout.as_millis(),
-                    "task did not stop before shutdown timeout"
-                );
-                handle.abort();
-                (handle.await, false)
+        let extended = tokio::select! {
+            biased;
+            result = &mut *handle => {
+                self.handle = None;
+                finish_joined_task(self.name, result);
+                return true;
             }
+            _ = extend.cancelled() => true,
+            _ = tokio::time::sleep(timeout) => false,
         };
+        if extended {
+            self.join_within(extended_timeout).await
+        } else {
+            self.abort_overdue(timeout).await
+        }
+    }
+
+    /// Waits up to `timeout` for the cancelled task to stop, then aborts it.
+    async fn join_within(&mut self, timeout: Duration) -> bool {
+        let Some(handle) = self.handle.as_mut() else {
+            return true;
+        };
+        match tokio::time::timeout(timeout, &mut *handle).await {
+            Ok(result) => {
+                self.handle = None;
+                finish_joined_task(self.name, result);
+                true
+            }
+            Err(_) => self.abort_overdue(timeout).await,
+        }
+    }
+
+    /// Aborts a task that did not stop within `timeout` and waits for it.
+    async fn abort_overdue(&mut self, timeout: Duration) -> bool {
+        let Some(handle) = self.handle.as_mut() else {
+            return true;
+        };
+        tracing::warn!(
+            task = self.name,
+            timeout_ms = timeout.as_millis(),
+            "task did not stop before shutdown timeout"
+        );
+        handle.abort();
+        let result = handle.await;
         self.handle = None;
         finish_joined_task(self.name, result);
-        stopped
+        false
     }
 
     pub async fn shutdown_all(tasks: Vec<Self>, timeout: Duration) {
@@ -234,6 +278,39 @@ mod tests {
         let (stuck, dropped) = pending_task("task that ignores cancellation", None).await;
         assert!(!stuck.shutdown(Duration::from_millis(10)).await);
         expect_signal(dropped, "a timed-out shutdown should abort the task").await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_extending_waits_the_extended_timeout_once_extended() {
+        // Stops 300 ms after cancellation: past the timeout, within the extension.
+        let slow_task = || {
+            OwnedTask::spawn("slow task", |stop| async move {
+                stop.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            })
+        };
+        let timeout = Duration::from_millis(50);
+
+        let not_extended = CancellationToken::new();
+        assert!(
+            !slow_task()
+                .shutdown_extending(timeout, &not_extended, TEST_TIMEOUT)
+                .await,
+            "without an extension the task is aborted at the timeout"
+        );
+
+        let extended_during_wait = CancellationToken::new();
+        let extend = extended_during_wait.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            extend.cancel();
+        });
+        assert!(
+            slow_task()
+                .shutdown_extending(timeout, &extended_during_wait, TEST_TIMEOUT)
+                .await,
+            "an extension during the wait lets the task finish"
+        );
     }
 
     #[tokio::test]

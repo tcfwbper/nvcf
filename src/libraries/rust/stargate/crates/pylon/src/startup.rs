@@ -576,6 +576,7 @@ impl RunningPylon {
                     tunnel.shutdown().await;
                 }
             },
+            registration_client.close_open_tunnels(),
         );
         stats_collector.err()
     }

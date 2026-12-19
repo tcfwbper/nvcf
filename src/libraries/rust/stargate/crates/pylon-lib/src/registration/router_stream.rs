@@ -48,6 +48,11 @@ pub(super) async fn run_router_registration_stream(
 ) {
     let router_addr = router_endpoint.metric_addr();
     let mut last_certificate_failure = None;
+    let mut connect_failures = super::ConnectFailures::default();
+    // Removes this router's series when the task ends: the router left the
+    // topology or Pylon is stopping.
+    let mut advertised_status =
+        RouterAdvertisedStatusTracker::new(config.forwarding.metrics.as_deref(), &router_addr);
 
     loop {
         // Routers ack each update they apply. A network path can drop the
@@ -65,7 +70,10 @@ pub(super) async fn run_router_registration_stream(
             )) => connection,
         };
         let connection = match connection {
-            Some(Ok(connection)) => Some(connection),
+            Some(Ok(connection)) => {
+                connect_failures.connected();
+                Some(connection)
+            }
             Some(Err(error)) => {
                 last_certificate_failure = log_stargate_grpc_certificate_failure(
                     &router_endpoint,
@@ -74,7 +82,8 @@ pub(super) async fn run_router_registration_stream(
                     last_certificate_failure,
                 );
                 if classify_stargate_grpc_certificate_failure(error.as_ref()).is_none() {
-                    tracing::warn!(
+                    warn_or_info!(
+                        connect_failures.failed(),
                         transport = "grpc",
                         operation = "register_inference_server",
                         endpoint = %router_endpoint,
@@ -146,12 +155,11 @@ pub(super) async fn run_router_registration_stream(
             subscribe_then_snapshot(&config.forwarding.runtime_state, || {
                 current_registration(reverse_state_rx.borrow().is_connected())
             });
-        let mut advertised_status =
-            RouterAdvertisedStatusTracker::new(config.forwarding.metrics.as_deref(), &router_addr);
         advertised_status.record_reverse_tunnel_connected(false);
         let mut advertised_reverse_connected = false;
         let advertised = advertised_model_statuses(&initial_registration);
         if !send_registration_update(&update_tx, initial_registration, &stop).await {
+            advertised_status.record_disconnected();
             if let Some(task) = reverse_task {
                 task.shutdown(TASK_SHUTDOWN_TIMEOUT).await;
             }
@@ -171,6 +179,7 @@ pub(super) async fn run_router_registration_stream(
         tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut changes_open = true;
         let mut coalesced_send_at: Option<Instant> = None;
+        let mut router_ended_stream = false;
 
         let stopped = loop {
             let reverse_connected = tokio::select! {
@@ -228,6 +237,7 @@ pub(super) async fn run_router_registration_stream(
                                 cluster_id = %config.cluster_id,
                                 "Stargate registration response stream ended"
                             );
+                            router_ended_stream = true;
                             break false;
                         }
                         Some(Err(error)) => {
@@ -295,14 +305,35 @@ pub(super) async fn run_router_registration_stream(
         // Close the registration before the reverse tunnel stops accepting, so
         // the router stops picking this server first.
         drop(update_tx);
-        drop(advertised_status);
+        advertised_status.record_disconnected();
         if let Some(task) = reverse_task {
-            let timeout = if stopped {
-                config.shutdown_drain_timeout
+            if stopped {
+                task.shutdown(config.shutdown_drain_timeout).await;
             } else {
-                TASK_SHUTDOWN_TIMEOUT
-            };
-            task.shutdown(timeout).await;
+                if router_ended_stream {
+                    // A router that shuts down sends requests until it ends the
+                    // stream, so the tunnel keeps accepting them for the accept
+                    // window, as in Pylon's own drain, unless it closes first.
+                    let accept_window =
+                        super::REVERSE_TUNNEL_ACCEPT_WINDOW.min(config.shutdown_drain_timeout);
+                    tokio::select! {
+                        _ = tokio::time::timeout(
+                            accept_window,
+                            reverse_state_rx.wait_for(|state| !state.is_connected()),
+                        ) => {}
+                        _ = stop.cancelled() => {}
+                    }
+                }
+                // The router ended the stream. A router that is leaving also
+                // drops out of discovery, which stops this task, and then its
+                // tunnel gets the drain bound like any retired router's.
+                task.shutdown_extending(
+                    TASK_SHUTDOWN_TIMEOUT,
+                    &stop,
+                    config.shutdown_drain_timeout,
+                )
+                .await;
+            }
         }
         if stopped
             || stop
@@ -362,6 +393,9 @@ pub(super) struct RouterAdvertisedStatusTracker<'a> {
 
 impl<'a> RouterAdvertisedStatusTracker<'a> {
     pub(super) fn new(metrics: Option<&'a PylonMetrics>, router_addr: &'a str) -> Self {
+        if let Some(metrics) = metrics {
+            metrics.begin_router_task(router_addr);
+        }
         Self {
             metrics,
             router_addr,
@@ -393,22 +427,32 @@ impl<'a> RouterAdvertisedStatusTracker<'a> {
             metrics.observe_reverse_tunnel_connected(self.router_addr, connected);
         }
     }
-}
 
-impl Drop for RouterAdvertisedStatusTracker<'_> {
-    fn drop(&mut self) {
+    /// The registration stream to the router closed; Pylon reconnects it.
+    pub(super) fn record_disconnected(&self) {
         let Some(metrics) = self.metrics else {
             return;
         };
         metrics.observe_registration_stream_connected(self.router_addr, false);
         metrics.observe_reverse_tunnel_connected(self.router_addr, false);
-        for advertised in self.last_advertised.drain(..) {
+        for advertised in &self.last_advertised {
             metrics.observe_model_advertised_status(
                 self.router_addr,
                 &advertised.model_id,
                 InferenceServerStatus::Inactive,
             );
         }
+    }
+}
+
+/// The router left the topology or Pylon is stopping, so its series go
+/// instead of staying at 0 for as long as Pylon runs.
+impl Drop for RouterAdvertisedStatusTracker<'_> {
+    fn drop(&mut self) {
+        let Some(metrics) = self.metrics else {
+            return;
+        };
+        metrics.end_router_task(self.router_addr);
     }
 }
 

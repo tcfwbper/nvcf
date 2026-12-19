@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 use stargate_proto::pb::{InferenceServerModelRegistration, InferenceServerStatus, ModelStats};
 use tokio::sync::watch;
 
-use crate::drain::{DrainCounters, DrainRequestGuard};
+use crate::drain::{DrainCounters, DrainRequestGuard, OpenTunnels};
 use crate::queue_admission::{
     LiveRequestState, PylonQueueMismatchRetryConfig, QueueAdmissionDecision, QueueModelSnapshot,
     QueueTrackedRequestGuard,
@@ -98,6 +98,7 @@ pub struct PylonRuntimeState {
     metrics: Option<Arc<PylonMetrics>>,
     observation_tx: Option<flume::Sender<RequestObservationEvent>>,
     drain: Arc<DrainCounters>,
+    open_tunnels: Arc<OpenTunnels>,
 }
 
 /// Version counter for advertised registration content.
@@ -230,6 +231,7 @@ impl PylonRuntimeState {
             metrics: None,
             observation_tx: None,
             drain: Arc::default(),
+            open_tunnels: Arc::default(),
         }
     }
 
@@ -262,6 +264,10 @@ impl PylonRuntimeState {
 
     pub(crate) fn drain_counters(&self) -> Arc<DrainCounters> {
         Arc::clone(&self.drain)
+    }
+
+    pub(crate) fn open_tunnels(&self) -> &Arc<OpenTunnels> {
+        &self.open_tunnels
     }
 
     pub fn set_status(&self, status: InferenceServerStatus) {

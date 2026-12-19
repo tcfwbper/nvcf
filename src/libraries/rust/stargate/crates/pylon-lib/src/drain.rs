@@ -13,12 +13,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Request counts behind the summary Pylon logs when a shutdown drain ends.
+//! Request counts behind the summary Pylon logs when a shutdown drain ends,
+//! and the tunnels that a drain closes when it times out.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use tokio::time::Instant;
 
 /// Requests forwarded through Pylon's tunnels, except health probes. One
@@ -150,6 +153,77 @@ impl DrainSummary {
         } else {
             "timed_out"
         }
+    }
+}
+
+/// Reverse tunnel connections that still serve requests. A drain that times
+/// out leaves its requests on them, and Pylon exits without closing them, so
+/// routers would fail those requests only at their tunnel idle timeout. Pylon
+/// closes them once the drain ends instead.
+#[derive(Debug, Default)]
+pub(crate) struct OpenTunnels {
+    next_id: AtomicU64,
+    tunnels: Mutex<HashMap<u64, (quinn::Endpoint, quinn::Connection)>>,
+}
+
+/// Keeps one tunnel in [`OpenTunnels`] until it drops.
+#[derive(Debug)]
+pub(crate) struct OpenTunnelGuard {
+    tunnels: Arc<OpenTunnels>,
+    id: u64,
+}
+
+impl Drop for OpenTunnelGuard {
+    fn drop(&mut self) {
+        self.tunnels.tunnels.lock().remove(&self.id);
+    }
+}
+
+impl OpenTunnels {
+    pub(crate) fn track(
+        self: &Arc<Self>,
+        endpoint: &quinn::Endpoint,
+        connection: &quinn::Connection,
+    ) -> OpenTunnelGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.tunnels
+            .lock()
+            .insert(id, (endpoint.clone(), connection.clone()));
+        OpenTunnelGuard {
+            tunnels: Arc::clone(self),
+            id,
+        }
+    }
+
+    /// Waits `linger`, then closes every tunnel still open, which ends the
+    /// requests still on it, and waits up to `flush_timeout` for the closes
+    /// to reach the routers. It closes rather than resets the cut streams,
+    /// because stargate-k8s-router passes a reset on as a clean end of stream
+    /// for WebTransport, and for raw QUIC before v0.30.4. A raw QUIC relay can
+    /// still end a cut stream cleanly when the close arrives (#4279). The
+    /// linger lets a response that finished just before through a relay,
+    /// which drops what it holds when a tunnel closes. Returns how many
+    /// tunnels it closed.
+    pub(crate) async fn close_all(&self, linger: Duration, flush_timeout: Duration) -> usize {
+        // Hold the tunnels through the linger: a tunnel closes once Pylon drops
+        // its last handle to it, which happens as soon as its requests end.
+        let tunnels: Vec<_> = self
+            .tunnels
+            .lock()
+            .drain()
+            .map(|(_, tunnel)| tunnel)
+            .collect();
+        if tunnels.is_empty() {
+            return 0;
+        }
+        tokio::time::sleep(linger).await;
+        for (_, connection) in &tunnels {
+            connection.close(0u32.into(), b"pylon drain timed out");
+        }
+        let flushed =
+            futures::future::join_all(tunnels.iter().map(|(endpoint, _)| endpoint.wait_idle()));
+        let _ = tokio::time::timeout(flush_timeout, flushed).await;
+        tunnels.len()
     }
 }
 

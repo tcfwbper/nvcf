@@ -497,7 +497,7 @@ fn registration_payload_keeps_every_runtime_model_and_gates_reverse_connectivity
 }
 
 #[test]
-fn router_advertisement_metrics_are_cleared_when_tracker_drops() {
+fn router_advertisement_metrics_drop_to_zero_on_disconnect_and_go_with_the_tracker() {
     let metrics = PylonMetrics::new().expect("metrics should initialize");
     let update = registration_with_active_model(false, false);
 
@@ -513,16 +513,63 @@ fn router_advertisement_metrics_are_cleared_when_tracker_drops() {
                 r#"pylon_reverse_tunnel_connected{router="router-a"} 1"#,
             ],
         );
+
+        tracker.record_disconnected();
+        assert_metrics(
+            &metrics,
+            &[
+                r#"pylon_model_advertised_status{model="model-a",router="router-a",status="active"} 0"#,
+                r#"pylon_registration_stream_connected{router="router-a"} 0"#,
+                r#"pylon_reverse_tunnel_connected{router="router-a"} 0"#,
+            ],
+        );
     }
 
+    // The router left the topology: its series go instead of staying at 0.
+    let body = metrics.gather_text().expect("metrics should encode");
+    assert!(!body.contains(r#"router="router-a""#), "{body}");
+}
+
+#[test]
+fn router_series_stay_while_a_newer_task_for_the_router_runs() {
+    let metrics = PylonMetrics::new().expect("metrics should initialize");
+    let update = registration_with_active_model(false, false);
+    let draining = RouterAdvertisedStatusTracker::new(Some(metrics.as_ref()), "router-a");
+    // The router rejoined the topology while its old task still drains.
+    let mut current = RouterAdvertisedStatusTracker::new(Some(metrics.as_ref()), "router-a");
+    current.record_successful_advertisement(advertised_model_statuses(&update));
+    current.record_reverse_tunnel_connected(true);
+
+    drop(draining);
     assert_metrics(
         &metrics,
         &[
-            r#"pylon_model_advertised_status{model="model-a",router="router-a",status="active"} 0"#,
-            r#"pylon_registration_stream_connected{router="router-a"} 0"#,
-            r#"pylon_reverse_tunnel_connected{router="router-a"} 0"#,
+            r#"pylon_model_advertised_status{model="model-a",router="router-a",status="active"} 1"#,
+            r#"pylon_registration_stream_connected{router="router-a"} 1"#,
+            r#"pylon_reverse_tunnel_connected{router="router-a"} 1"#,
         ],
     );
+
+    drop(current);
+    let body = metrics.gather_text().expect("metrics should encode");
+    assert!(!body.contains(r#"router="router-a""#), "{body}");
+}
+
+#[test]
+fn router_series_go_with_the_last_task_even_when_it_never_advertised() {
+    let metrics = PylonMetrics::new().expect("metrics should initialize");
+    let update = registration_with_active_model(false, false);
+    let mut draining = RouterAdvertisedStatusTracker::new(Some(metrics.as_ref()), "router-a");
+    draining.record_successful_advertisement(advertised_model_statuses(&update));
+    // The router rejoined while the old task drains, but the new task never
+    // connects, and the old task ends first.
+    let rejoined = RouterAdvertisedStatusTracker::new(Some(metrics.as_ref()), "router-a");
+
+    drop(draining);
+    drop(rejoined);
+
+    let body = metrics.gather_text().expect("metrics should encode");
+    assert!(!body.contains(r#"router="router-a""#), "{body}");
 }
 
 #[test]
@@ -1923,6 +1970,21 @@ fn timeout_too_large_for_an_instant_waits_without_a_bound() {
     assert_eq!(super::deadline_after(Some(Duration::MAX)), None);
 }
 
+#[tokio::test(start_paused = true)]
+async fn connect_failures_warn_only_once_a_router_has_failed_for_a_while() {
+    let mut failures = super::ConnectFailures::default();
+    // A router that is still warming up refuses its first connects.
+    assert!(!failures.failed());
+    tokio::time::advance(super::CONNECT_FAILURE_WARN_AFTER - Duration::from_millis(1)).await;
+    assert!(!failures.failed());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(failures.failed(), "a router that keeps failing should warn");
+
+    // A connect ends the run, so the next failure starts a new one.
+    failures.connected();
+    assert!(!failures.failed());
+}
+
 #[tokio::test]
 async fn watch_open_that_never_answers_times_out_and_reconnects() {
     let never = Arc::new(Notify::new());
@@ -2007,8 +2069,10 @@ async fn empty_snapshot_after_a_reconnect_replaces_the_kept_routers() {
     server.shutdown().await;
 }
 
+/// Every failed connect logs its cause. The first ones log at info: routers
+/// publish themselves while they warm up, so a new one can refuse a first dial.
 #[tokio::test]
-async fn repeated_registration_failures_each_emit_a_warning_with_their_cause() {
+async fn repeated_registration_failures_each_log_their_cause() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dial_url = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
@@ -2038,7 +2102,7 @@ async fn repeated_registration_failures_each_emit_a_warning_with_their_cause() {
         .unwrap()
         .unwrap();
 
-    let warnings: Vec<_> = subscriber
+    let failures: Vec<_> = subscriber
         .events()
         .into_iter()
         .filter(|event| {
@@ -2046,9 +2110,9 @@ async fn repeated_registration_failures_each_emit_a_warning_with_their_cause() {
                 == Some("Stargate gRPC operation failed")
         })
         .collect();
-    assert!(warnings.len() >= 3);
-    for event in warnings {
-        assert_eq!(event.level, tracing::Level::WARN);
+    assert!(failures.len() >= 3);
+    for event in failures {
+        assert_eq!(event.level, tracing::Level::INFO);
         assert_eq!(event.fields["operation"], "register_inference_server");
         assert_eq!(event.fields["cluster_id"], cluster_id);
         assert!(
@@ -2166,6 +2230,14 @@ async fn registration_metrics_omit_endpoint_query_credentials() {
         server.registration_authorities.recv().await.as_deref(),
         Some("authority.example:443")
     );
+    assert_metrics(
+        &metrics,
+        &[r#"pylon_registration_stream_connected{router="https://authority.example:443"} 1"#],
+    );
+    let body = metrics.gather_text().unwrap();
+    assert!(!body.contains("do-not-log-this-token"), "{body}");
+    assert!(!body.contains("/private"), "{body}");
+
     stop.cancel();
     tokio::time::timeout(TEST_WAIT, task)
         .await
@@ -2173,17 +2245,11 @@ async fn registration_metrics_omit_endpoint_query_credentials() {
         .unwrap();
     server.shutdown().await;
 
+    // A stopped router stream removes its series.
     let body = metrics.gather_text().unwrap();
-    assert!(body.contains("pylon_registration_stream_connected"));
-    assert!(!body.contains("do-not-log-this-token"), "{body}");
-    assert!(!body.contains("/private"), "{body}");
-    assert_metrics(
-        &metrics,
-        &[
-            r#"pylon_model_advertised_status{model="model-a",router="https://authority.example:443",status="inactive"} 1"#,
-            r#"pylon_registration_stream_connected{router="https://authority.example:443"} 0"#,
-            r#"pylon_reverse_tunnel_connected{router="https://authority.example:443"} 0"#,
-        ],
+    assert!(
+        !body.contains(r#"router="https://authority.example:443""#),
+        "{body}"
     );
 }
 
