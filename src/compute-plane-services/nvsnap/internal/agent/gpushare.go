@@ -246,10 +246,12 @@ func restoredGPUTarget(procBase string, pid int) (gpuToolTarget, error) {
 	return gpuToolTarget{pid: pid, restoredStart: start}, nil
 }
 
-// /proc start ticks are relative to the reader's boottime namespace.
-// CRIU can shift boottime even without --clock-at. The resume tool must
-// read the same ticks as the restored control thread. Source rollback
-// keeps the clock used to write the suspend markers.
+// /proc start ticks are relative to the reader's boottime namespace, and
+// CRIU can shift boottime even without --clock-at. The tool reads every
+// start time in the target's own time namespace whichever one it runs in
+// (nvsnap-gpu-suspend.c, timens_read), so entering it here is not needed
+// for them; the resume after a restore still runs in the restored tree's
+// namespace, as every other namespace of it.
 func (t gpuToolTarget) enter(procBase string) ([]string, []*os.File, error) {
 	kinds := []string{"mnt", "pid", "net", "ipc", "uts"}
 	if t.restoredStart != 0 {

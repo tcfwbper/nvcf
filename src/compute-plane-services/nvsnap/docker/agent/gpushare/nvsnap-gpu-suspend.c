@@ -154,6 +154,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sched.h>
 #include <sys/file.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
@@ -170,6 +171,10 @@ SPDX-License-Identifier: Apache-2.0
 #include <nvml.h>
 
 #include "gpushare.h"
+
+#ifndef CLONE_NEWTIME
+#define CLONE_NEWTIME 0x00000080  /* linux/sched.h, Linux 5.6 */
+#endif
 
 static __typeof__(cuInit) *fn_init;
 static __typeof__(cuGetErrorName) *fn_errname;
@@ -1058,18 +1063,168 @@ static int frozen_has(const struct frozen *f, int tid)
     return 0;
 }
 
-/* tid's start time in pid (/proc stat field 22): 0 if it is gone
- * (ENOENT, ESRCH), -1 if it cannot be read otherwise. */
+/* Start times (/proc stat field 22) are boottime ticks, and the kernel
+ * shifts them by the boottime offset of the READER's time namespace.
+ * A CRIU restore puts the restored tree in a time namespace of its own
+ * (docs/design/RESTORE-CLOCK-GPU-RELOAD.md), so the same thread reads
+ * one start time from inside that namespace and another from outside.
+ * libnvsnap_gpushare names its threads ("tids") with the start times it
+ * reads in its own namespace, and every start time this tool records
+ * (identities, markers, holders) is compared again by later runs, which
+ * the agent may start in other namespaces. So the tool reads every start
+ * time as the process itself reads it: in pid's time namespace. Same
+ * namespace (or no time namespaces): read here, as always. Another one:
+ * read by a child that joins it (ns_read). */
+
+/* This tool's own time namespace (it never changes in a run): 1 and its
+ * identity in *me, 0 on a kernel without time namespaces, -1 (errno) if
+ * it cannot be read. Read once; a failure is read again next time. */
+static int self_timens(struct stat *me)
+{
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static int known;  /* 0 not read, 1 read, 2 the kernel has none */
+    static struct stat st;
+    pthread_mutex_lock(&mu);
+    if (!known) {
+        if (stat("/proc/self/ns/time", &st) == 0) known = 1;
+        else if (errno == ENOENT) known = 2;
+    }
+    int k = known, e = errno;
+    if (k == 1) *me = st;
+    pthread_mutex_unlock(&mu);
+    if (!k) { errno = e; return -1; }
+    return k == 1;
+}
+
+/* 1 if the task whose time namespace link is ns (/proc/<pid>/ns/time, or
+ * a thread's /proc/<pid>/task/<tid>/ns/time: a thread outlives an exited
+ * leader, whose links are gone) lives in another time namespace than this
+ * tool, 0 if in the same one or the kernel has none, -1 if that cannot be
+ * told (errno). */
+static int other_timens(const char *ns)
+{
+    struct stat me, it;
+    int has = self_timens(&me);
+    if (has <= 0) return has;
+    if (stat(ns, &it) != 0) {
+        /* Gone, or a zombie (no namespaces left): read here, as always. A
+         * zombie in another namespace then reads another start time than
+         * the one recorded, and is treated as lost, as it is. */
+        if (errno == ENOENT || errno == ESRCH) return 0;
+        return -1;
+    }
+    return me.st_dev != it.st_dev || me.st_ino != it.st_ino;
+}
+
+/* The reader child's reply: errno (0: read) and the length, then the
+ * bytes. The parent reads exactly that, never up to end of file: another
+ * thread's child, made at the same moment, may hold the pipe open. */
+struct ns_reply { int err; int len; };
+
+/* One read of path in the time namespace of ns (see other_timens) by a
+ * child: the bytes (at most n - 1, NUL-terminated), or -1 with errno; EIO
+ * if the child ended without a reply. */
+static ssize_t ns_read_once(const char *ns, const char *path, char *b, size_t n)
+{
+    int nsfd = open(ns, O_RDONLY | O_CLOEXEC);
+    if (nsfd < 0) return -1;
+    int pp[2];
+    if (pipe2(pp, O_CLOEXEC) != 0) { int e = errno; close(nsfd); errno = e; return -1; }
+    long c = syscall(SYS_clone, (unsigned long)SIGCHLD, 0UL, 0UL, 0UL, 0UL);
+    if (c == 0) {
+        /* The child: system calls only, then exit. */
+        struct { struct ns_reply h; char buf[1024]; } m = { { 0, 0 }, { 0 } };
+        if (syscall(SYS_setns, nsfd, CLONE_NEWTIME) != 0) m.h.err = errno;
+        else {
+            long fd = syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) m.h.err = errno;
+            else {
+                long k = syscall(SYS_read, (int)fd, m.buf, sizeof(m.buf));
+                if (k < 0) m.h.err = errno;
+                else m.h.len = (int)k;
+            }
+        }
+        /* One write of at most 1032 bytes to an empty pipe: atomic. */
+        syscall(SYS_write, pp[1], &m, sizeof(m.h) + (size_t)m.h.len);
+        syscall(SYS_exit_group, 0);
+    }
+    int ce = errno;
+    close(nsfd);
+    close(pp[1]);
+    if (c < 0) { close(pp[0]); errno = ce; return -1; }
+    struct { struct ns_reply h; char buf[1024]; } m;
+    ssize_t r;
+    while ((r = read(pp[0], &m, sizeof(m))) < 0 && errno == EINTR) {}
+    close(pp[0]);
+    while (waitpid((pid_t)c, NULL, 0) < 0 && errno == EINTR) {}
+    if (r < (ssize_t)sizeof(m.h) || m.h.len < 0 || r != (ssize_t)sizeof(m.h) + m.h.len) { errno = EIO; return -1; }
+    if (m.h.err) { errno = m.h.err; return -1; }
+    size_t k = (size_t)m.h.len < n - 1 ? (size_t)m.h.len : n - 1;
+    memcpy(b, m.buf, k);
+    b[k] = 0;
+    return (ssize_t)k;
+}
+
+/* ns_read_once, again on a transient failure: no child could be made
+ * (EAGAIN, ENOMEM) or it ended without a reply (EIO). At most 5 tries,
+ * 10 ms apart: the reads run on the freeze and release paths, where giving
+ * up fails the capture. */
+static ssize_t ns_read(const char *ns, const char *path, char *b, size_t n)
+{
+    ssize_t k = -1;
+    for (int t = 0; t < 5; t++) {
+        if (t) usleep(10000);
+        k = ns_read_once(ns, path, b, n);
+        if (k >= 0 || (errno != EAGAIN && errno != ENOMEM && errno != EIO)) break;
+    }
+    return k;
+}
+
+/* For a read of path (a /proc file of pid; ns is the time namespace link
+ * of the task it describes) as that task reads it (see above): 0 when this
+ * tool reads it as the task does (the same namespace, or none: the caller
+ * reads path itself, as always); else the bytes read in the task's
+ * namespace, NUL-terminated, or -1 with errno (printed unless it is gone). */
+static ssize_t timens_read(int pid, const char *ns, const char *path, char *b, size_t n)
+{
+    int other = other_timens(ns);
+    if (other == 0) return 0;
+    if (other < 0) {
+        int e = errno;
+        fprintf(stderr, "pid=%d: cannot tell which time namespace %s is in (%s): its start time is not read\n", pid,
+                path, strerror(e));
+        errno = e;
+        return -1;
+    }
+    ssize_t k = ns_read(ns, path, b, n);
+    if (k == 0) { errno = EIO; return -1; }  /* /proc stat is never empty */
+    if (k < 0 && errno != ENOENT && errno != ESRCH) {
+        int e = errno;
+        fprintf(stderr, "pid=%d: %s cannot be read in its time namespace (%s): its start time is not read\n", pid,
+                path, strerror(e));
+        errno = e;
+    }
+    return k;
+}
+
+/* tid's start time in pid (/proc stat field 22), as pid reads it: 0 if
+ * it is gone (ENOENT, ESRCH), -1 if it cannot be read otherwise. */
 static long long tid_start(int pid, int tid)
 {
     char path[64], b[512];
+    char ns[64];
     snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", pid, tid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    ssize_t k = fd < 0 ? -1 : read(fd, b, sizeof(b) - 1);
-    int e = errno;
-    if (fd >= 0) close(fd);
-    if (k < 0) return e == ENOENT || e == ESRCH ? 0 : -1;
-    b[k] = 0;
+    snprintf(ns, sizeof(ns), "/proc/%d/task/%d/ns/time", pid, tid);
+    ssize_t k = timens_read(pid, ns, path, b, sizeof(b));
+    if (k == 0) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        k = fd < 0 ? -1 : read(fd, b, sizeof(b) - 1);
+        int e = errno;
+        if (fd >= 0) close(fd);
+        if (k >= 0) b[k] = 0;
+        errno = e;
+    }
+    if (k < 0) return errno == ENOENT || errno == ESRCH ? 0 : -1;
     char *q = strrchr(b, ')');
     unsigned long long st;
     if (!q || sscanf(q + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %*d %*d %llu", &st) != 1)
@@ -1251,12 +1406,19 @@ static int own_check(int pid, struct frozen *f)
 {
     if (f->asked || !f->n_left) return 0;
     if (own_threads(pid, &f->own) < 0) return -1;
-    for (int i = 0; i < f->n_left; i++)
-        if (is_own(&f->own, pid, f->left[i]) != 1) {
+    for (int i = 0; i < f->n_left; i++) {
+        int own = is_own(&f->own, pid, f->left[i]);
+        if (own < 0) {
+            fprintf(stderr, "pid=%d tid=%d carries libnvsnap_gpushare's name, and whether it is one of its threads "
+                    "cannot be told (its start time cannot be read): it ran unfrozen\n", pid, f->left[i]);
+            return -1;
+        }
+        if (!own) {
             fprintf(stderr, "pid=%d tid=%d carries libnvsnap_gpushare's name but is not one of its threads: it ran "
                     "unfrozen\n", pid, f->left[i]);
             return -1;
         }
+    }
     return 0;
 }
 
@@ -1786,16 +1948,24 @@ static int state_unlink(const char *name)
     return -1;
 }
 
-/* pid's start time (/proc/PID/stat field 22): 0, or -1 when it cannot be
- * read. With the pid, it names one process: a pid number is reused. */
+/* pid's start time (/proc/PID/stat field 22), as pid reads it (see
+ * timens_read): 0, or -1 when it cannot be read. With the pid, it names
+ * one process: a pid number is reused. */
 static int pid_start(int pid, unsigned long long *start)
 {
     char path[64], buf[1024];
+    char ns[64];
     snprintf(path, sizeof(path), "/proc/%d/stat", pid);
-    FILE *fp = fopen(path, "re");
-    if (!fp) return -1;
-    char *p = fgets(buf, sizeof(buf), fp) ? strrchr(buf, ')') : NULL;
-    fclose(fp);
+    snprintf(ns, sizeof(ns), "/proc/%d/ns/time", pid);
+    ssize_t k = timens_read(pid, ns, path, buf, sizeof(buf));
+    if (k < 0) return -1;
+    if (k == 0) {
+        FILE *fp = fopen(path, "re");
+        if (!fp) return -1;
+        k = fgets(buf, sizeof(buf), fp) ? 1 : -1;
+        fclose(fp);
+    }
+    char *p = k > 0 ? strrchr(buf, ')') : NULL;
     /* After the command: state (field 3) ... starttime (field 22). */
     return p && sscanf(p + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %*d %*d %llu",
                        start) == 1 ? 0 : -1;
