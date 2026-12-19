@@ -56,6 +56,7 @@ go_library(
     deps = [
         "//src/invocation-plane-services/llm-api-gateway/api/adapters/openairesponses",
         "//src/invocation-plane-services/llm-api-gateway/config",
+        "//src/invocation-plane-services/llm-api-gateway/internal/encoding/json",
         "//src/invocation-plane-services/llm-api-gateway/internal/must",
         "//src/invocation-plane-services/llm-api-gateway/internal/ptr",
         "//src/invocation-plane-services/llm-api-gateway/lastcluster",
@@ -108,6 +109,7 @@ go_test(
         "embedding_input_test.go",
         "embeddings_handler_test.go",
         "fidelity_corpus_test.go",
+        "forwarded_body_test.go",
         "info_test.go",
         "last_cluster_keys_test.go",
         "last_cluster_test.go",

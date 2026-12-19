@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "json",
@@ -34,4 +34,10 @@ alias(
     name = "go_default_library",
     actual = ":json",
     visibility = ["//src/invocation-plane-services/llm-api-gateway:__subpackages__"],
+)
+
+go_test(
+    name = "json_test",
+    srcs = ["json_test.go"],
+    embed = [":json"],
 )

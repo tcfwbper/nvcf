@@ -21,6 +21,7 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +36,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 
 	openairesponses "github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/api/adapters/openairesponses"
+	jsonenc "github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/encoding/json"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/must"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/ptr"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
@@ -100,6 +102,14 @@ func (h *ResponsesHandlers) CreateResponse(ec echo.Context) error {
 		outboundBody,
 	)
 	if err != nil {
+		if errors.Is(err, provider.ErrOutboundBodyTooLarge) {
+			// The body never reached the backend, so release the output
+			// reservation as for a backend rejection. Like Messages, release
+			// it even if the client has gone away, within a bounded time.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(c.UserContext()), 5*time.Second)
+			h.handlers.releaseReservedTokenConsumption(ctx, normalized)
+			cancel()
+		}
 		return err
 	}
 	if resp == nil {
@@ -208,18 +218,18 @@ func rewriteResponsesProxyBody(body []byte, model string, stream bool) ([]byte, 
 		return nil, fmt.Errorf("unmarshal responses request: %w", err)
 	}
 
-	encodedModel, err := json.Marshal(model)
+	encodedModel, err := jsonenc.MarshalNoEscapeHTML(model)
 	if err != nil {
 		return nil, fmt.Errorf("marshal responses model: %w", err)
 	}
-	encodedStream, err := json.Marshal(stream)
+	encodedStream, err := jsonenc.MarshalNoEscapeHTML(stream)
 	if err != nil {
 		return nil, fmt.Errorf("marshal responses stream flag: %w", err)
 	}
 
 	payload["model"] = encodedModel
 	payload["stream"] = encodedStream
-	return json.Marshal(payload)
+	return jsonenc.MarshalNoEscapeHTML(payload)
 }
 
 func (h *ResponsesHandlers) dispatchNativeResponsesRequest(

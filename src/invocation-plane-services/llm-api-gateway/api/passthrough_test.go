@@ -87,6 +87,12 @@ func newPassthroughAPI(t *testing.T, upstreamURL string) *echo.Echo {
 
 	cfg := config.Default()
 	cfg.ModelURIAllowlistEnabled = true
+	return newPassthroughAPIWithConfig(t, upstreamURL, cfg)
+}
+
+func newPassthroughAPIWithConfig(t *testing.T, upstreamURL string, cfg *config.Config) *echo.Echo {
+	t.Helper()
+
 	stargate, err := provider.NewStargateProvider(config.StargateConfig{URL: upstreamURL})
 	require.NoError(t, err)
 

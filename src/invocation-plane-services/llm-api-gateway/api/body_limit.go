@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 
 	echo "github.com/labstack/echo/v4"
@@ -66,4 +67,21 @@ func bufferRequestBody(req *http.Request, limit int64) error {
 	req.Body = io.NopCloser(bytes.NewReader(body))
 	req.ContentLength = int64(len(body))
 	return nil
+}
+
+// outboundBodyMargin is how much larger than the inbound limit a body may be
+// after the gateway re-encodes it: room for the fields the gateway sets and for
+// escapes Go writes, such as \u2028 in a member name.
+const outboundBodyMargin = 1 << 20
+
+// outboundBodyLimit returns the largest body the gateway forwards when inbound
+// bodies are limited to inbound bytes. 0 means no limit, as for inbound.
+func outboundBodyLimit(inbound int64) int64 {
+	if inbound <= 0 {
+		return 0
+	}
+	if inbound > math.MaxInt64-outboundBodyMargin {
+		return math.MaxInt64
+	}
+	return inbound + outboundBodyMargin
 }

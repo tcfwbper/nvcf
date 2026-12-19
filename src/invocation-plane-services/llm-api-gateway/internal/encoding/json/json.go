@@ -62,3 +62,16 @@ func MarshalJSONBSafe(v any) ([]byte, error) {
 
 	return safeData, nil
 }
+
+// MarshalNoEscapeHTML is like [Marshal] but leaves <, > and & as they are, so
+// a request body the gateway re-encodes and forwards does not grow from them.
+func MarshalNoEscapeHTML(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	// Encode ends each value with a newline; Marshal does not.
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}

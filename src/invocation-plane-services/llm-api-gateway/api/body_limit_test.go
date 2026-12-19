@@ -264,3 +264,25 @@ func TestContextMiddlewareLogsRequestBodyReadFailureCause(t *testing.T) {
 	require.NotContains(t, logs.String(), "failed to read request body",
 		"oversized bodies are not logged as read failures")
 }
+
+func TestOutboundBodyLimitAddsMarginToInboundLimit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		inbound int64
+		want    int64
+	}{
+		{name: "no inbound limit", inbound: 0, want: 0},
+		{name: "small limit", inbound: 1, want: 1 + 1<<20},
+		{name: "default limit", inbound: 50 << 20, want: 51 << 20},
+		{name: "saturates at the largest limit", inbound: math.MaxInt64 - 1<<20, want: math.MaxInt64},
+		{name: "does not overflow", inbound: math.MaxInt64, want: math.MaxInt64},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, outboundBodyLimit(tt.inbound))
+		})
+	}
+}

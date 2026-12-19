@@ -33,6 +33,10 @@ import (
 
 var ErrProxyNotSupported = errors.New("openai proxy endpoints are not supported by this provider")
 
+// ErrOutboundBodyTooLarge marks a request the provider refused before sending
+// it, because its body is over the outbound limit. The backend never saw it.
+var ErrOutboundBodyTooLarge = errors.New("forwarded body is over the outbound limit")
+
 // ErrStreamIncomplete marks a stream that failed after the upstream answered 200.
 var ErrStreamIncomplete = errors.New("upstream stream incomplete")
 
@@ -108,6 +112,8 @@ type ProxyRequest struct {
 	Body     io.ReadCloser
 	// ContentLength is the Body length in bytes. Zero or less leaves the
 	// framing to net/http, which sends a non-empty unknown-length body chunked.
+	// Proxy refuses a length over the request's outbound limit but cannot
+	// check an unknown one, so a caller that knows the length must set it.
 	ContentLength int64
 	// InputTokens and TokenEstimate are forwarded as Stargate proxy headers when
 	// known. Stargate requires X-Input-Tokens for native /v1/responses and

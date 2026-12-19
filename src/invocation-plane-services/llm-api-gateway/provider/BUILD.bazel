@@ -27,6 +27,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//src/invocation-plane-services/llm-api-gateway/config",
+        "//src/invocation-plane-services/llm-api-gateway/internal/encoding/json",
         "//src/invocation-plane-services/llm-api-gateway/internal/ptr",
         "//src/invocation-plane-services/llm-api-gateway/lastcluster",
         "//src/invocation-plane-services/llm-api-gateway/models",

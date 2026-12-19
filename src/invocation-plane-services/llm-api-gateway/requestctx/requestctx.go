@@ -58,4 +58,7 @@ type RequestContext struct {
 	// (ncaId) rather than any one function. Empty when none applies.
 	AccountInputTokenRateLimit  string
 	AccountOutputTokenRateLimit string
+	// MaxOutboundBodyBytes caps the body the gateway forwards after it
+	// re-encodes the client's JSON. 0 means no limit.
+	MaxOutboundBodyBytes int64
 }

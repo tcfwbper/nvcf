@@ -36,11 +36,13 @@ import (
 	"syscall"
 	"time"
 
+	echo "github.com/labstack/echo/v4"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel/attribute"
 	otelmetric "go.opentelemetry.io/otel/metric"
 
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/config"
+	jsonenc "github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/encoding/json"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/ptr"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/lastcluster"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
@@ -561,6 +563,9 @@ func (p *StargateProvider) newOutboundRequest(
 	if err != nil {
 		return nil, err
 	}
+	if err := checkOutboundBodySize(reqCtx, int64(len(body))); err != nil {
+		return nil, err
+	}
 
 	target := p.baseURL.ResolveReference(&url.URL{Path: stargateChatCompletionsPath})
 	req, err := http.NewRequest(http.MethodPost, target.String(), bytes.NewReader(body))
@@ -605,6 +610,21 @@ func (p *StargateProvider) newOutboundRequest(
 	return req, nil
 }
 
+// checkOutboundBodySize returns 413 when a body the gateway would forward is
+// over the request's outbound limit, so the body never reaches Stargate. The
+// error wraps ErrOutboundBodyTooLarge.
+func checkOutboundBodySize(reqCtx *requestctx.RequestContext, size int64) error {
+	if reqCtx == nil || reqCtx.MaxOutboundBodyBytes <= 0 || size <= reqCtx.MaxOutboundBodyBytes {
+		return nil
+	}
+	return echo.NewHTTPError(
+		http.StatusRequestEntityTooLarge,
+		http.StatusText(http.StatusRequestEntityTooLarge),
+	).SetInternal(fmt.Errorf(
+		"%w: %d bytes, limit %d", ErrOutboundBodyTooLarge, size, reqCtx.MaxOutboundBodyBytes,
+	))
+}
+
 func setTargetRegionHeaders(headers http.Header, targetRegion string) {
 	headers.Set(headerTargetRegion, targetRegion)
 	headers.Set(headerLegacyTargetRegion, targetRegion)
@@ -620,6 +640,9 @@ func (p *StargateProvider) Proxy(
 	}
 	if request.Path == "" {
 		return nil, errors.New("proxy path is required")
+	}
+	if err := checkOutboundBodySize(reqCtx, request.ContentLength); err != nil {
+		return nil, err
 	}
 
 	var lastClusterModel, lastClusterKey, lastClusterID string
@@ -859,7 +882,7 @@ func outboundChatRequestBody(request *NormalizedRequest, stream bool) ([]byte, e
 		return nil, err
 	}
 
-	body, err := json.Marshal(payload)
+	body, err := jsonenc.MarshalNoEscapeHTML(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal stargate request: %w", err)
 	}
@@ -892,7 +915,7 @@ func outboundStreamOptions(
 		return nil, err
 	}
 
-	encoded, err := json.Marshal(options)
+	encoded, err := jsonenc.MarshalNoEscapeHTML(options)
 	if err != nil {
 		return nil, fmt.Errorf("marshal stream_options: %w", err)
 	}
@@ -900,7 +923,7 @@ func outboundStreamOptions(
 }
 
 func setJSONField(payload map[string]json.RawMessage, key string, value any) error {
-	encoded, err := json.Marshal(value)
+	encoded, err := jsonenc.MarshalNoEscapeHTML(value)
 	if err != nil {
 		return fmt.Errorf("marshal %s: %w", key, err)
 	}

@@ -1478,6 +1478,57 @@ func TestStargateProviderProxyOmitsPriorityWhenUnset(t *testing.T) {
 
 // Stargate checks its size limit against the declared length, so a known body
 // length must reach it as Content-Length, not chunked.
+func TestStargateProviderProxyRejectsBodyOverOutboundLimit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		limit         int64
+		bodySize      int
+		wantForwarded bool
+	}{
+		{name: "at the limit", limit: 16, bodySize: 16, wantForwarded: true},
+		{name: "one byte over the limit", limit: 16, bodySize: 17, wantForwarded: false},
+		{name: "no limit", limit: 0, bodySize: 17, wantForwarded: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var hits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.Header().Set(headerContentType, contentTypeJSON)
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			t.Cleanup(server.Close)
+
+			provider, err := NewStargateProvider(config.StargateConfig{URL: server.URL})
+			require.NoError(t, err)
+
+			body := strings.Repeat("a", tt.bodySize)
+			reqCtx := &requestctx.RequestContext{RequestID: "req-outbound-limit", MaxOutboundBodyBytes: tt.limit}
+			response, err := provider.Proxy(context.Background(), reqCtx, &ProxyRequest{
+				Method:        http.MethodPost,
+				Path:          "/v1/embeddings",
+				Body:          io.NopCloser(strings.NewReader(body)),
+				ContentLength: int64(len(body)),
+			})
+			if tt.wantForwarded {
+				require.NoError(t, err)
+				require.NoError(t, response.Body.Close())
+				require.Equal(t, int32(1), hits.Load())
+				return
+			}
+			var httpErr *echo.HTTPError
+			require.ErrorAs(t, err, &httpErr)
+			require.Equal(t, http.StatusRequestEntityTooLarge, httpErr.Code)
+			require.ErrorIs(t, err, ErrOutboundBodyTooLarge, "callers must be able to tell the body was not sent")
+			require.Zero(t, hits.Load(), "the body was forwarded")
+		})
+	}
+}
+
 func TestStargateProviderProxy_ContentLength_SendsFixedLengthBody(t *testing.T) {
 	t.Parallel()
 

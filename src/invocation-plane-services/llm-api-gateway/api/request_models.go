@@ -29,6 +29,7 @@ import (
 
 	echo "github.com/labstack/echo/v4"
 
+	jsonenc "github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/encoding/json"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
 )
 
@@ -151,13 +152,13 @@ func rewriteJSONModel(body []byte, model string) ([]byte, bool, error) {
 		return body, false, nil
 	}
 
-	encodedModel, err := json.Marshal(model)
+	encodedModel, err := jsonenc.MarshalNoEscapeHTML(model)
 	if err != nil {
 		return nil, false, fmt.Errorf("marshal model override: %w", err)
 	}
 	payload["model"] = encodedModel
 
-	rewritten, err := json.Marshal(payload)
+	rewritten, err := jsonenc.MarshalNoEscapeHTML(payload)
 	if err != nil {
 		return nil, false, fmt.Errorf("marshal rewritten payload: %w", err)
 	}
