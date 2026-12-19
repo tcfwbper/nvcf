@@ -19,6 +19,8 @@ package com.nvidia.nvcf.rest.function.deployment;
 import static com.nvidia.nvcf.service.function.FunctionPredicateUtils.privateFunctionMatch;
 
 import com.nvidia.boot.audit.event.AuditEventPayload;
+import com.nvidia.boot.exceptions.ForbiddenException;
+import com.nvidia.nvcf.configuration.AccountGate;
 import com.nvidia.nvcf.persistence.function.entity.FunctionDeploymentEntity;
 import com.nvidia.nvcf.rest.function.deployment.dto.DeploymentResponse;
 import com.nvidia.nvcf.rest.function.deployment.dto.FunctionDeploymentRequest;
@@ -33,19 +35,35 @@ import com.nvidia.nvcf.service.function.GpuSpecificationService;
 import com.nvidia.nvcf.util.NvcfUtils;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.UUID;
-import lombok.RequiredArgsConstructor;
+import java.util.function.Predicate;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Service;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class FunctionDeploymentFacade {
+    static final String MESG_CREATE_DEPLOYMENT_DISABLED =
+            "Account '%s': Creating deployments is disabled";
 
     private final FunctionAuditService functionAuditService;
     private final FunctionDeploymentService functionDeploymentService;
     private final GpuSpecificationService gpuSpecificationService;
+    private final Predicate<String> isEnabled;
+
+    // nvcf.function-deployments.enabled-accounts is a YAML list of account IDs. An empty
+    // list means every account.
+    public FunctionDeploymentFacade(
+            FunctionAuditService functionAuditService,
+            FunctionDeploymentService functionDeploymentService,
+            GpuSpecificationService gpuSpecificationService,
+            @Qualifier("functionDeploymentGate") AccountGate accountGate) {
+        this.functionAuditService = functionAuditService;
+        this.functionDeploymentService = functionDeploymentService;
+        this.gpuSpecificationService = gpuSpecificationService;
+        this.isEnabled = accountGate::isEnabledFor;
+    }
 
     public DeploymentResponse createFunctionDeployment(
             String ncaId,
@@ -54,6 +72,12 @@ public class FunctionDeploymentFacade {
             FunctionDeploymentRequest deploymentRequest,
             HttpServletRequest httpServletRequest,
             Authentication authentication) {
+        if (!isEnabled.test(ncaId)) {
+            var mesg = MESG_CREATE_DEPLOYMENT_DISABLED.formatted(ncaId);
+            log.warn(mesg);
+            throw new ForbiddenException(mesg);
+        }
+
         var payloadBuilder = auditEventPayloadBuilder(httpServletRequest, authentication);
         var dto = functionDeploymentService.createFunctionDeployment(
                 ncaId,

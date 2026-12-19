@@ -19,6 +19,8 @@ package com.nvidia.nvct.rest.task;
 import static com.nvidia.nvct.service.task.TaskPredicateUtils.taskAccessMatch;
 
 import com.nvidia.boot.audit.event.AuditEventPayload;
+import com.nvidia.boot.exceptions.ForbiddenException;
+import com.nvidia.nvct.configuration.AccountGate;
 import com.nvidia.nvct.rest.task.dto.BulkTaskDetailsRequest;
 import com.nvidia.nvct.rest.task.dto.CreateTaskRequest;
 import com.nvidia.nvct.rest.task.dto.ListBasicTaskDetailsResponse;
@@ -31,25 +33,44 @@ import com.nvidia.nvct.util.NvctUtils;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.Optional;
 import java.util.UUID;
-import lombok.RequiredArgsConstructor;
+import java.util.function.Predicate;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Service;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class TaskManagementFacade {
+    static final String MESG_LAUNCH_TASK_DISABLED = "Account '%s': Launching tasks is disabled";
 
     private final TaskAuditService taskAuditService;
     private final TaskManagementService taskManagementService;
+    private final Predicate<String> isEnabled;
+
+    // nvct.task-launches.enabled-accounts is a YAML list of account IDs. An empty
+    // list means every account.
+    public TaskManagementFacade(
+            TaskAuditService taskAuditService,
+            TaskManagementService taskManagementService,
+            @Qualifier("taskLaunchGate") AccountGate accountGate) {
+        this.taskAuditService = taskAuditService;
+        this.taskManagementService = taskManagementService;
+        this.isEnabled = accountGate::isEnabledFor;
+    }
 
     public TaskResponse createAndLaunchTask(
             String ncaId,
             CreateTaskRequest request,
             HttpServletRequest httpServletRequest,
             Authentication authentication) {
+        if (!isEnabled.test(ncaId)) {
+            var mesg = MESG_LAUNCH_TASK_DISABLED.formatted(ncaId);
+            log.warn(mesg);
+            throw new ForbiddenException(mesg);
+        }
+
         var payloadBuilder = auditEventPayloadBuilder(httpServletRequest, authentication);
         var dto = taskManagementService
                 .createAndLaunchTask(ncaId,
