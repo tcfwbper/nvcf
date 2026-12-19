@@ -35,6 +35,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/must"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/ptr"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/provider"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/ratelimit"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/requestctx"
 	templatingprompt "github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/templating/prompt"
@@ -294,7 +295,7 @@ func (h *OpenAIProxyHandlers) TextToSpeech(ec echo.Context) error {
 		c,
 		reqCtx,
 		c.Request().Header.Clone(),
-		io.NopCloser(bytes.NewReader(outboundBody)),
+		provider.BytesBody(outboundBody),
 		int64(len(outboundBody)),
 		inputTokens,
 	)

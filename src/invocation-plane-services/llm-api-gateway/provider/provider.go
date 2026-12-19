@@ -18,6 +18,7 @@ limitations under the License.
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -88,6 +89,16 @@ type StreamEvent struct {
 	Raw json.RawMessage
 	Err error
 }
+
+// BytesBody wraps a request body the caller holds in memory. Proxy sends it
+// straight from the slice, so net/http can send it again without a copy.
+func BytesBody(b []byte) io.ReadCloser {
+	return bytesBody{bytes.NewReader(b)}
+}
+
+type bytesBody struct{ *bytes.Reader }
+
+func (bytesBody) Close() error { return nil }
 
 type ProxyRequest struct {
 	Method   string

@@ -53,6 +53,7 @@ func TestMetricsDefinitionsUseServiceScopedNames(t *testing.T) {
 	Add(HTTPRequestsTotal(), 1)
 	AddUpDownWithContext(context.Background(), HTTPActiveRequests(), 1)
 	Add(UpstreamRequestsTotal(), 1)
+	Add(UpstreamRetriesTotal(), 1)
 	Add(PubSubPublishFailures(), 1)
 	Add(PubSubConsumeFailures(), 1)
 	Record(PubSubConsumeDuration(), 0.01)
@@ -88,6 +89,7 @@ func TestMetricsDefinitionsUseServiceScopedNames(t *testing.T) {
 		"llm_api_gateway_http_active_requests",
 		"llm_api_gateway_upstream_requests_total",
 		"llm_api_gateway_upstream_request_duration_seconds",
+		"llm_api_gateway_upstream_retries_total",
 		"llm_api_gateway_llm_tokens_total",
 		"llm_api_gateway_provider_time_seconds",
 		"llm_api_gateway_stream_first_token_seconds",

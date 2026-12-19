@@ -25,11 +25,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -2159,6 +2164,327 @@ func TestStargateProviderRecordsRefusedRedirectStatus(t *testing.T) {
 				require.True(t, ok, name)
 				require.Equal(t, "error", result.AsString(), name)
 			}
+		})
+	}
+}
+
+// proxyTestRequest holds its body in memory, as the gateway's handlers do.
+func proxyTestRequest(body string) *ProxyRequest {
+	return &ProxyRequest{
+		Method:        http.MethodPost,
+		Path:          "/v1/responses",
+		Body:          BytesBody([]byte(body)),
+		ContentLength: int64(len(body)),
+	}
+}
+
+func readProxyResponse(t *testing.T, response *ProxyResponse) {
+	t.Helper()
+	// Closes the body when a failed read ends the test too; a second Close is harmless.
+	defer func() { _ = response.Body.Close() }()
+	_, err := io.Copy(io.Discard, response.Body)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	require.Equal(t, http.StatusOK, response.StatusCode)
+}
+
+// retryCounts injects a retry counter into p and returns the counts recorded
+// on it by reason.
+func retryCounts(t *testing.T, p *StargateProvider) func() map[string]int64 {
+	t.Helper()
+	reader := sdkmetric.NewManualReader()
+	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { _ = meterProvider.Shutdown(context.Background()) })
+	var err error
+	p.upstreamRetriesTotal, err = meterProvider.Meter("retries").Int64Counter("upstream_retries")
+	require.NoError(t, err)
+	return func() map[string]int64 {
+		var metrics metricdata.ResourceMetrics
+		require.NoError(t, reader.Collect(context.Background(), &metrics))
+		counts := map[string]int64{}
+		for _, scope := range metrics.ScopeMetrics {
+			for _, metric := range scope.Metrics {
+				data, ok := metric.Data.(metricdata.Sum[int64])
+				if !ok {
+					continue
+				}
+				for _, point := range data.DataPoints {
+					reason, _ := point.Attributes.Value(attribute.Key("reason"))
+					counts[reason.AsString()] += point.Value
+				}
+			}
+		}
+		return counts
+	}
+}
+
+// A router that reads a request and closes the connection unanswered may
+// already have forwarded it, so the gateway does not send it again. That holds
+// when the caller sent an idempotency key too: net/http would replay such a
+// request, and Stargate does not deduplicate on the key.
+func TestStargateProviderDoesNotResendARequestTheRouterRead(t *testing.T) {
+	t.Parallel()
+
+	for name, header := range map[string]http.Header{
+		"no idempotency key": nil,
+		"Idempotency-Key":    {"Idempotency-Key": {"key-1"}},
+		"X-Idempotency-Key":  {"X-Idempotency-Key": {"key-1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			const body = `{"model":"proxy-model","input":"hello"}`
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if raw, err := io.ReadAll(r.Body); err != nil || string(raw) != body {
+					t.Errorf("request body = %q, err %v", raw, err)
+				}
+				if calls.Add(1) == 2 {
+					// The second request reuses the first one's connection. Close
+					// it unanswered after reading the request.
+					conn, _, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Errorf("hijack: %v", err)
+						return
+					}
+					_ = conn.Close()
+					return
+				}
+				w.Header().Set(headerContentType, contentTypeJSON)
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			t.Cleanup(server.Close)
+
+			provider, err := NewStargateProvider(config.StargateConfig{URL: server.URL})
+			require.NoError(t, err)
+			reqCtx := &requestctx.RequestContext{RequestID: "req-proxy"}
+			request := func() *ProxyRequest {
+				proxied := proxyTestRequest(body)
+				proxied.Header = header.Clone()
+				return proxied
+			}
+			response, err := provider.Proxy(context.Background(), reqCtx, request())
+			require.NoError(t, err)
+			readProxyResponse(t, response)
+
+			_, err = provider.Proxy(context.Background(), reqCtx, request())
+			require.Error(t, err)
+			require.EqualValues(t, 2, calls.Load(), "a request the router read must not be sent again")
+		})
+	}
+}
+
+// writeFailingConn fails its second write without writing anything, as a
+// write to a connection the router has already reset can.
+type writeFailingConn struct {
+	net.Conn
+	writes atomic.Int32
+}
+
+func (c *writeFailingConn) Write(b []byte) (int, error) {
+	if c.writes.Add(1) == 2 {
+		return 0, syscall.EPIPE
+	}
+	return c.Conn.Write(b)
+}
+
+// A request that failed on a reused connection before any of it was written
+// never reached the router, so net/http sends it again, body included, and
+// the gateway counts the resend.
+func TestStargateProviderResendsARequestNothingWasWrittenFor(t *testing.T) {
+	t.Parallel()
+
+	const body = `{"model":"proxy-model","input":"hello"}`
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if raw, err := io.ReadAll(r.Body); err != nil || string(raw) != body {
+			t.Errorf("request body = %q, err %v", raw, err)
+		}
+		calls.Add(1)
+		w.Header().Set(headerContentType, contentTypeJSON)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(server.Close)
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: server.URL})
+	require.NoError(t, err)
+	retries := retryCounts(t, provider)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	dialer := &net.Dialer{}
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return &writeFailingConn{Conn: conn}, nil
+	}
+	provider.client.Transport = transport
+
+	reqCtx := &requestctx.RequestContext{RequestID: "req-proxy"}
+	for range 2 {
+		response, err := provider.Proxy(context.Background(), reqCtx, proxyTestRequest(body))
+		require.NoError(t, err)
+		readProxyResponse(t, response)
+	}
+	require.EqualValues(t, 2, calls.Load())
+	require.Equal(t, map[string]int64{retryReasonResend: 1}, retries())
+}
+
+// refusingAddress binds a TCP socket without listening on it. On Linux, dials
+// to the address are refused, and no other test can take the port meanwhile.
+// listen starts listening on the same socket.
+func refusingAddress(t *testing.T) (address string, listen func() net.Listener) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("needs Linux, which refuses a connection to a bound socket that is not listening; macOS drops it")
+	}
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	require.NoError(t, err)
+	file := os.NewFile(uintptr(fd), "refusing-socket")
+	t.Cleanup(func() { _ = file.Close() })
+	require.NoError(t, syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}))
+	bound, err := syscall.Getsockname(fd)
+	require.NoError(t, err)
+	inet4, ok := bound.(*syscall.SockaddrInet4)
+	require.True(t, ok)
+	return fmt.Sprintf("127.0.0.1:%d", inet4.Port), func() net.Listener {
+		require.NoError(t, syscall.Listen(fd, 16))
+		listener, err := net.FileListener(file)
+		require.NoError(t, err)
+		return listener
+	}
+}
+
+// The provider's own transport dials a refused router again until it
+// listens.
+func TestStargateProviderRedialsARefusedRouter(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(headerContentType, contentTypeJSON)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	require.NoError(t, server.Listener.Close())
+	// Nothing listens on the address until the server starts below.
+	address, listen := refusingAddress(t)
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: "http://" + address})
+	require.NoError(t, err)
+	retries := retryCounts(t, provider)
+	type result struct {
+		response *ProxyResponse
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		response, err := provider.Proxy(context.Background(), &requestctx.RequestContext{RequestID: "req-proxy"}, proxyTestRequest(`{}`))
+		done <- result{response, err}
+	}()
+
+	time.Sleep(400 * time.Millisecond)
+	server.Listener = listen()
+	server.Start()
+	t.Cleanup(server.Close)
+
+	proxied := <-done
+	require.NoError(t, proxied.err)
+	readProxyResponse(t, proxied.response)
+	require.Positive(t, retries()[retryReasonRefusedDial])
+}
+
+// net/http keeps dialing after the request that started the dial ends, so a
+// redial after that still counts.
+func TestStargateProviderCountsRedialsAfterTheRequestEnds(t *testing.T) {
+	t.Parallel()
+
+	// Nothing listens on the address, so every dial is refused.
+	address, _ := refusingAddress(t)
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: "http://" + address})
+	require.NoError(t, err)
+	retries := retryCounts(t, provider)
+	// The provider's dial wrapper on a transport whose dials the test can
+	// join. net/http does not cancel a dial when its request ends, so cleanup
+	// waits for it before the meter and the socket close, also after a
+	// failed assertion.
+	var dials sync.WaitGroup
+	t.Cleanup(dials.Wait)
+	redial := redialRefused((&net.Dialer{}).DialContext, provider.countRefusedRedial)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		dials.Add(1)
+		defer dials.Done()
+		return redial(ctx, network, address)
+	}
+	provider.client.Transport = transport
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err = provider.Proxy(ctx, &requestctx.RequestContext{RequestID: "req-proxy"}, proxyTestRequest(`{}`))
+	require.Error(t, err)
+
+	// Redials 50, 150, 350 and 750 ms after the first refusal; the request
+	// ended at 100 ms.
+	require.Eventually(t, func() bool { return retries()[retryReasonRefusedDial] == 4 }, 3*time.Second, 50*time.Millisecond)
+	dials.Wait()
+	require.Equal(t, int64(4), retries()[retryReasonRefusedDial])
+}
+
+// A router that shuts down refuses new connections until kube-proxy stops
+// sending it traffic. Nothing was sent on a refused connection, so the gateway
+// dials again for about 1.5 s.
+func TestRedialRefused(t *testing.T) {
+	t.Parallel()
+
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+	for name, tc := range map[string]struct {
+		errs           []error
+		firstDialDelay time.Duration
+		wantDials      int
+		wantErr        error
+	}{
+		"refused, then accepted":        {errs: []error{refused, nil}, wantDials: 2},
+		"other errors are not redialed": {errs: []error{context.DeadlineExceeded}, wantDials: 1, wantErr: context.DeadlineExceeded},
+		"gives up after about 1.5 s": {
+			errs: []error{refused, refused, refused, refused, refused}, wantDials: 5, wantErr: syscall.ECONNREFUSED,
+		},
+		// Redials at 1.30 and 1.40 s; the next would come at 1.60 s.
+		"a slow first refusal counts toward the 1.5 s": {
+			errs: []error{refused, refused, refused, refused, refused}, firstDialDelay: 1250 * time.Millisecond,
+			wantDials: 3, wantErr: syscall.ECONNREFUSED,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			client, server := net.Pipe()
+			t.Cleanup(func() {
+				_ = client.Close()
+				_ = server.Close()
+			})
+			dials, redials := 0, 0
+			dial := redialRefused(func(context.Context, string, string) (net.Conn, error) {
+				if dials == 0 {
+					time.Sleep(tc.firstDialDelay)
+				}
+				err := tc.errs[dials]
+				dials++
+				if err != nil {
+					return nil, err
+				}
+				return client, nil
+			}, func(context.Context) { redials++ })
+
+			conn, err := dial(context.Background(), "tcp", "llm-request-router:8000")
+			require.Equal(t, tc.wantDials, dials)
+			require.Equal(t, tc.wantDials-1, redials)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Nil(t, conn)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, client, conn)
 		})
 	}
 }

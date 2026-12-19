@@ -174,7 +174,7 @@ func (h *MessagesHandlers) ServeMessages(ec echo.Context) error {
 	// A transport error before response headers cannot prove that generation
 	// never started. Retain the reservation unless the backend rejects it.
 	generationPossible = true
-	resp, err := h.handlers.dispatchEstimatedProxyRequest(c, reqCtx, headers, io.NopCloser(bytes.NewReader(outboundBody)), int64(len(outboundBody)), inputTokens, inputTokens)
+	resp, err := h.handlers.dispatchEstimatedProxyRequest(c, reqCtx, headers, provider.BytesBody(outboundBody), int64(len(outboundBody)), inputTokens, inputTokens)
 	if err != nil {
 		return err
 	}

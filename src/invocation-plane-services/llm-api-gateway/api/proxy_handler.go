@@ -78,7 +78,7 @@ func (h *OpenAIProxyHandlers) forwardBody(
 		c,
 		reqCtx,
 		c.Request().Header.Clone(),
-		io.NopCloser(bytes.NewReader(outboundBody)),
+		provider.BytesBody(outboundBody),
 		int64(len(outboundBody)),
 		inputTokens,
 	)

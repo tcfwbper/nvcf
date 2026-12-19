@@ -18,11 +18,9 @@ limitations under the License.
 package api
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"mime/multipart"
 	"net/http"
 
@@ -33,6 +31,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/must"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/ptr"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/provider"
 )
 
 const (
@@ -158,7 +157,7 @@ func (h *OpenAIProxyHandlers) handleAudioToTextProxy(ec echo.Context, translatio
 		c,
 		reqCtx,
 		headers,
-		io.NopCloser(bytes.NewReader(outboundBody)),
+		provider.BytesBody(outboundBody),
 		int64(len(outboundBody)),
 		0,
 	)
@@ -246,7 +245,7 @@ func (h *OpenAIProxyHandlers) SpeechToSpeech(ec echo.Context) error {
 		c,
 		reqCtx,
 		headers,
-		io.NopCloser(bytes.NewReader(outboundBody)),
+		provider.BytesBody(outboundBody),
 		int64(len(outboundBody)),
 		0,
 	)

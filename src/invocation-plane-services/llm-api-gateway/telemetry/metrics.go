@@ -77,6 +77,7 @@ func InitializeMetrics() {
 	_ = HTTPActiveRequests()
 	_ = UpstreamRequestsTotal()
 	_ = UpstreamRequestDuration()
+	_ = UpstreamRetriesTotal()
 	_ = ModelURIAllowlistRejections()
 	_ = LLMTokens()
 	_ = MessagesUsage()
@@ -176,6 +177,15 @@ func UpstreamRequestsTotal() otelmetric.Int64Counter {
 	return must.Get(Meter().Int64Counter(
 		metricPrefix+"upstream_requests_total",
 		otelmetric.WithDescription("Total outbound upstream requests."),
+	))
+}
+
+// UpstreamRetriesTotal counts connection attempts that upstream requests
+// repeated, by reason.
+func UpstreamRetriesTotal() otelmetric.Int64Counter {
+	return must.Get(Meter().Int64Counter(
+		metricPrefix+"upstream_retries_total",
+		otelmetric.WithDescription("Connection attempts repeated within outbound upstream requests, by reason."),
 	))
 }
 
