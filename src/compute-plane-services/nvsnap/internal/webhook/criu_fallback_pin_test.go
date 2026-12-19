@@ -68,6 +68,7 @@ func nsColdBed(t *testing.T) *nsBed {
 func fallbackPinScenarios(t *testing.T) map[string][]PatchOp {
 	t.Helper()
 	mutate := func(m *Mutator, pod *corev1.Pod) []PatchOp {
+		m.Kube = singleRankController(pod)
 		ops, err := m.Mutate(context.Background(), pod)
 		if err != nil {
 			t.Fatal(err)

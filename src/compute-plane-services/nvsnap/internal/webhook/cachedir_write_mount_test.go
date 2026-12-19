@@ -124,6 +124,7 @@ func TestCacheVolumeSeedFollowsTheAppsCachedirMount(t *testing.T) {
 		pod := ngcFunctionPod()
 		pod.Name = "mini-service-kimi-k3-0"
 		curi, ok := m.cacheURI(pod)
+		curi = scoped(pod.Namespace, curi)
 		if !ok {
 			t.Fatal("cache uri")
 		}

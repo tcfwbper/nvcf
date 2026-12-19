@@ -220,6 +220,10 @@ func TestNSCaptureEndToEndThroughAdmission(t *testing.T) {
 			// and template hashes, restores from it as well.
 			rec.State, rec.SourceNamespace = nscapture.StateComplete, ""
 			b.records[rec.Key] = rec
+			// Remove the old deployment before admission and restore.
+			delete(b.labels, "sr-a")
+			delete(b.live, "sr-a")
+			clear(b.scale)
 			// The new deploy's controllers exist, with as many pods as it
 			// creates: the restore reads their /scale again.
 			for _, p := range sh.pods("sr-b", "2") {

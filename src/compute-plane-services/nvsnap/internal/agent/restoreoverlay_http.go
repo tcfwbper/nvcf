@@ -41,6 +41,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // PrepareOverlayRequest is the body of POST /v1/restore/overlay.
@@ -92,7 +93,7 @@ func (a *Agent) prepareRestoreOverlayHandler(w http.ResponseWriter, r *http.Requ
 	// rather than via the in-process PrepareOverlay, so prewarm must hook
 	// this path too. Idempotent per lowerdir, so a double-call is a no-op.
 	a.prewarmLowerDirAsync(lower)
-	mp, err := a.overlay.Prepare(req.PodUID, lower, req.Volume.MountPath)
+	mp, err := a.overlay.prepare(req.PodUID, lower, req.Volume.MountPath, a.overlayCaptureHash(req, lower))
 	if err != nil {
 		a.log.WithError(err).WithField("req", req).Warn("prepare overlay")
 		failErr(w, http.StatusInternalServerError, err, codeInternal)
@@ -262,13 +263,16 @@ func (a *Agent) PrepareOverlay(podUID, captureHash string, vol checkpointstore.V
 	if err != nil {
 		return "", err
 	}
+	if why := a.overlayScopeMismatch(ctx, podUID, captureHash); why != "" {
+		return "", fmt.Errorf("%w: %s", webhook.ErrRestoreScope, why)
+	}
 	// Kick off page-cache prewarm of the rox-backed tree (async,
 	// idempotent per lowerdir). The rox is mounted once per node and
 	// every fan-out pod's overlay uses a lowerdir into it, so one warm
 	// accelerates the engine's mmap weight-load for all of them. Never
 	// blocks admission. See prewarm.go.
 	a.prewarmLowerDirAsync(lower)
-	return a.overlay.Prepare(podUID, lower, vol.MountPath)
+	return a.overlay.prepare(podUID, lower, vol.MountPath, captureHash)
 }
 
 // prepareOverlayViaPeer POSTs to the target node's agent at
@@ -299,11 +303,14 @@ func (a *Agent) prepareOverlayViaPeer(targetNode, podUID, captureHash string, vo
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := peerHTTPClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("POST %s: %w", peerURL, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusForbidden {
+		return "", fmt.Errorf("%w by peer %s", webhook.ErrRestoreScope, peerURL)
+	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return "", fmt.Errorf("peer agent %s: %s: %s", peerURL, resp.Status, b)

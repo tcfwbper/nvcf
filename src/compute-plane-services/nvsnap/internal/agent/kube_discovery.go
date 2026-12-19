@@ -47,6 +47,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"sort"
@@ -131,7 +132,10 @@ type workerRegistration struct {
 
 // rankRegistrations is what a capture keeps of a rank's registration.
 type rankRegistrations struct {
-	PodIP string `json:"podIP"`
+	// Only this captured pod was stopped by the dump. A different pod
+	// can still be serving during its termination grace period.
+	SourceUID types.UID `json:"sourceUID,omitempty"`
+	PodIP     string    `json:"podIP"`
 	// PodIPs are every address of the pod, one per family (dual stack),
 	// that the registration may advertise.
 	PodIPs []string `json:"podIPs,omitempty"`
@@ -257,6 +261,7 @@ func registrationsInGroup(pod *corev1.Pod, items []unstructured.Unstructured, gr
 		return out, fmt.Errorf("pod %s has no IPv4 address (%q)", pod.Name, ip)
 	}
 	out.PodIP, out.PodIPs = ip, podIPsOf(pod)
+	out.SourceUID = pod.UID
 	id := podIdentityOf(pod)
 	out.Name, out.Hostname, out.Subdomain, out.Namespace, out.Node = id.Name, id.Hostname, id.Subdomain, id.Namespace, id.Node
 	// Checked as a restore in place would move it: each member to itself.
@@ -361,6 +366,10 @@ type pendingRegistration struct {
 	// headless lists the pods this registration connects to under
 	// a headless Service. A rank can connect to another member.
 	headless []*corev1.Pod
+	// Namespace registrations embed the Service addresses observed
+	// during preparation. Every write must still target these addresses.
+	services   []string
+	serviceIPs map[string]string
 	// claims are the instance IDs the restore claimed for pod
 	// (claimRank), released if the restore is not published
 	// (releaseClaimsOf).
@@ -514,7 +523,7 @@ func (a *Agent) registrationsFree(ctx context.Context, p *corev1.Pod, regs rankR
 			return err
 		}
 	}
-	if err := a.instanceIDsUnregistered(ctx, p, ids); err != nil {
+	if err := a.instanceIDsUnregistered(ctx, p, ids, regs.SourceUID); err != nil {
 		return err
 	}
 	for _, r := range rank {
@@ -655,6 +664,16 @@ func (a *Agent) writeRestoredRegistrationsWhile(ctx context.Context, regs []pend
 			if err := a.checkHeadlessPods(octx, r.headless); err != nil {
 				return false, err
 			}
+			if r.serviceIPs != nil {
+				current, readErr := a.registrationServiceMoves(octx, r.pod.Namespace, r.services)
+				if readErr != nil {
+					return false, readErr
+				}
+				if !maps.Equal(current, r.serviceIPs) {
+					lost = fmt.Errorf("service addresses changed before publishing registration %s", r.name)
+					return true, nil // never retry with the stale spec
+				}
+			}
 			if still != nil {
 				if lost = still(); lost != nil {
 					return true, nil // no attempt, and no retry
@@ -790,8 +809,8 @@ func (c *criuAutoRestorer) writeGroupRegistrations(ctx context.Context, attempt,
 // an object only one pod can create (claimInstanceID). Then the
 // registrations of the namespace are checked, for a pod that registered
 // the ID itself (the captured pod, before its capture stopped it). A pod
-// gone or terminating holds nothing: the captured pod is deleted as its
-// replacement is admitted, and its objects outlive it until the garbage
+// gone holds nothing. The dump stopped the original source before
+// deletion, and its objects can outlive it until the garbage
 // collector removes them. Return every attempted ID for undo. A
 // failed create or takeover may have landed before its reply was lost.
 // releaseInstanceID checks both the owning pod and the attempt.
@@ -807,7 +826,7 @@ func (a *Agent) instanceIDsFree(ctx context.Context, attempt string, p *corev1.P
 			return claimed, err
 		}
 	}
-	return claimed, a.instanceIDsUnregistered(ctx, p, ids)
+	return claimed, a.instanceIDsUnregistered(ctx, p, ids, regs.SourceUID)
 }
 
 // rankInstanceIDs is the instance IDs regs answers to, sorted, each once.
@@ -854,7 +873,7 @@ func (a *Agent) instanceIDUnclaimed(ctx context.Context, p *corev1.Pod, id strin
 
 // instanceIDsUnregistered fails when a registration of a live pod other
 // than p answers to one of ids.
-func (a *Agent) instanceIDsUnregistered(ctx context.Context, p *corev1.Pod, ids []string) error {
+func (a *Agent) instanceIDsUnregistered(ctx context.Context, p *corev1.Pod, ids []string, source types.UID) error {
 	mine := map[string]bool{}
 	for _, id := range ids {
 		mine[id] = true
@@ -879,7 +898,7 @@ func (a *Agent) instanceIDsUnregistered(ctx context.Context, p *corev1.Pod, ids 
 		if shared == "" {
 			continue
 		}
-		live, err := a.ownerLive(ctx, p, o.GetNamespace(), o.GetOwnerReferences())
+		live, err := a.ownerLiveExceptSource(ctx, p, o.GetNamespace(), o.GetOwnerReferences(), source)
 		if err != nil {
 			return err
 		}
@@ -914,7 +933,7 @@ func claimHeldBy(cm *corev1.ConfigMap, p *corev1.Pod, attempt string) bool {
 // when p goes, naming attempt. Creating it is atomic. A claim is the
 // attempt's, not the pod's: one an earlier attempt on p holds is taken
 // over, so that attempt's undo (releaseInstanceID) leaves it; one this
-// attempt holds is kept. One a pod gone or terminating holds is taken
+// attempt holds is kept. One a pod gone or stopped holds is taken
 // over too. A takeover is a compare-and-swap update: one that loses a
 // race fails. Held by another live pod, it fails.
 func (a *Agent) claimInstanceID(ctx context.Context, attempt string, p *corev1.Pod, id string) error {
@@ -963,8 +982,14 @@ func (a *Agent) claimInstanceID(ctx context.Context, attempt string, p *corev1.P
 }
 
 // ownerLive reports whether a pod among refs, other than p, exists in ns
-// with that UID and is not terminating.
+// with that UID and can still be serving.
 func (a *Agent) ownerLive(ctx context.Context, p *corev1.Pod, ns string, refs []metav1.OwnerReference) (bool, error) {
+	return a.ownerLiveExceptSource(ctx, p, ns, refs, "")
+}
+
+// Registration objects from the dumped source may outlive it. Neither
+// a restore claim nor another pod's deletion timestamp proves it stopped.
+func (a *Agent) ownerLiveExceptSource(ctx context.Context, p *corev1.Pod, ns string, refs []metav1.OwnerReference, source types.UID) (bool, error) {
 	for _, r := range refs {
 		if r.Kind != "Pod" || r.UID == p.UID {
 			continue
@@ -979,9 +1004,13 @@ func (a *Agent) ownerLive(ctx context.Context, p *corev1.Pod, ns string, refs []
 		if err != nil {
 			return false, fmt.Errorf("get pod %s/%s: %w", ns, r.Name, err)
 		}
-		if o.UID == r.UID && o.DeletionTimestamp == nil {
-			return true, nil
+		if o.UID != r.UID || o.Status.Phase == corev1.PodSucceeded || o.Status.Phase == corev1.PodFailed {
+			continue
 		}
+		if source != "" && o.UID == source && o.DeletionTimestamp != nil {
+			continue
+		}
+		return true, nil
 	}
 	return false, nil
 }

@@ -107,16 +107,16 @@ func TestCheckpointInstance_IdentityCheckRequest(t *testing.T) {
 	}
 	c := idAgent(t, fake.NewSimpleClientset(), true).criuRestorer()
 	w := idWorker("w", idOldIP)
-	if _, _, err := c.checkpointInstance(context.Background(), []*corev1.Pod{w}, nil, nil, idLog()); err != nil || got != nil {
+	if _, _, err := c.checkpointInstance(context.Background(), []*corev1.Pod{w}, nil, nil, idLog(), nil); err != nil || got != nil {
 		t.Fatalf("plain capture: check %+v (%v)", got, err)
 	}
 	id := &capturedIdentity{Lease: idLease, TTL: 30, PodIP: idOldIP, Endpoints: idEtcdEP, Keys: []identityKey{{Key: []byte("k"), Value: []byte("v")}}}
 	ctx := withIdentityCheck(context.Background(), id)
-	if res, _, err := c.checkpointInstance(ctx, []*corev1.Pod{w}, nil, nil, idLog()); err != nil || got != id || len(res) != 1 {
+	if res, _, err := c.checkpointInstance(ctx, []*corev1.Pod{w}, nil, nil, idLog(), nil); err != nil || got != id || len(res) != 1 {
 		t.Fatalf("identity capture: check %+v (%v)", got, err)
 	}
 	confirm = false
-	res, stopped, err := c.checkpointInstance(ctx, []*corev1.Pod{w}, nil, nil, idLog())
+	res, stopped, err := c.checkpointInstance(ctx, []*corev1.Pod{w}, nil, nil, idLog(), nil)
 	if err == nil || !strings.Contains(err.Error(), "did not confirm") || !stopped || res != nil {
 		t.Fatalf("an unconfirmed identity was captured: %v (stopped %v)", err, stopped)
 	}

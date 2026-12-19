@@ -50,7 +50,7 @@ where the files column says.
 | `nvsnap.io/cache-uri` | `CacheURIAnnotation` (internal/webhook/cache_volume.go)<br>`cacheURIAnnotation` (internal/agent/modelvolume_controller.go) | Carries the cache identity (config hash, ordinal). |
 | `nvsnap.io/cache-volume` | `CacheVolumeAnnotation` (internal/webhook/cache_volume.go)<br>`cacheVolumeAnnotation` (internal/agent/modelvolume_controller.go) | Names the emptyDir volume holding the cache. |
 | `nvsnap.io/capture` | `CaptureLabel` (internal/webhook/mutate.go)<br>`DefaultCaptureLabel` (internal/rootfsonly/watcher.go)<br>`rootfsCaptureLabel` (internal/server/server.go) | Is the pod-label key the agent watches for capture candidates. |
-| `nvsnap.io/capture-hash` | `CMAnnotationHash` (internal/checkpointstore/cmregistry.go)<br>`writerHashAnnotation` (internal/checkpointstore/percapture_pvc.go) | Is the full sha256 hex; annotations have a per-object 256KiB total cap so 64 chars is fine. |
+| `nvsnap.io/capture-hash` | `CMAnnotationHash` (internal/checkpointstore/cmregistry.go)<br>`captureHashAnnotation` (internal/checkpointstore/percapture_pvc.go) | Is the full sha256 hex; annotations have a per-object 256KiB total cap so 64 chars is fine. |
 | `nvsnap.io/capture-method` | `CaptureMethodAnnotation` (internal/webhook/criu_fallback.go) | Names how a pod of a CRIU cluster is captured when it is not by CRIU: "cachedir" for a fallback pod. |
 | `nvsnap.io/capture-settled` | inline: internal/capturehold/capturehold.go |  |
 | `nvsnap.io/checkpoint` | `railsAnnoCheckpoint` (internal/agent/rails_fetch.go) |  |
@@ -120,6 +120,7 @@ where the files column says.
 | `nvsnap.io/ns-session-id` | `SessionIDAnnotation` (internal/nscapture/session.go) | Is the session, by SessionID, a placeholder was admitted under: what a restore that failed after it ran ends is that session's pods, never those of a session opened since for a newer capture of the same record. |
 | `nvsnap.io/ns-slot` | `SlotAnnotation` (internal/nscapture/session.go) | Is the slot, by index in the record, a placeholder holds in its namespace's restore session. |
 | `nvsnap.io/path` | `annPath` (internal/server/manifests.go) |  |
+| `nvsnap.io/peer-nodes` | `CMPeerNodes` (internal/checkpointstore/cmregistry.go) | Lists copies fetched by other agents. |
 | `nvsnap.io/per-capture` | inline: internal/checkpointstore/percapture_pvc.go, internal/checkpointstore/promoter_shared.go, internal/checkpointstore/promoter_snapshot.go |  |
 | `nvsnap.io/port` | `annPort` (internal/server/manifests.go) |  |
 | `nvsnap.io/process-config` | `ProcessConfigAnnotation` (internal/webhook/process_config.go) | Is a pod's process configuration as admission received it, before the webhook's own patches (which the restored process carries from its capture either way). |
@@ -132,6 +133,8 @@ where the files column says.
 | `nvsnap.io/restore-failure-threshold` | inline: internal/manifests/restore.go |  |
 | `nvsnap.io/restore-from` | `RestoreFromAnnotation` (internal/podtimings/podtimings.go)<br>`RestoreFromAnnotation` (internal/webhook/mutate.go) | Is the annotation key NVCA's Hook A stamps to tell NvSnap's restore webhook which checkpoint to inject. |
 | `nvsnap.io/restored` | inline: internal/webhook/criu_restore.go |  |
+| `nvsnap.io/retirement-node` | `retirementNodeLabel` (internal/checkpointstore/cmregistry.go) | Deferred retirements live outside the capture registry. |
+| `nvsnap.io/retiring` | `CMRetiring` (internal/checkpointstore/cmregistry.go) | Marks a capture whose copies are being removed. |
 | `nvsnap.io/role` | `RoleAnnotation` (internal/election/election.go)<br>`ViewRoleLabel` (internal/modelvolume/modelvolume.go) | Records the admission decision: leader, follower or restore. |
 | `nvsnap.io/short-hash` | `CMLabelShortHash` (internal/checkpointstore/cmregistry.go) | Is the 32-char short hash (128 bits), suitable for label selectors. |
 | `nvsnap.io/source-engine` | `LabelSourceEngine` (internal/checkpointstore/cmregistry.go) | Is the engine type ("vllm", "sglang", "trtllm", "nim"). |
@@ -160,7 +163,7 @@ binary.
 | `KUBERNETES_SERVICE_HOST` |  | internal/agent/agent.go |
 | `NODE_NAME` | yes | cmd/agent/main.go |
 | `NVSNAP_AGENT_AUTH_MODE` |  | cmd/agent/main.go, cmd/nvsnap-server/main.go |
-| `NVSNAP_AGENT_TOKEN` | yes | cmd/agent/main.go, cmd/nvsnap-mount-prep/main.go, cmd/nvsnap-server/main.go |
+| `NVSNAP_AGENT_TOKEN` | yes | cmd/agent/main.go, cmd/nvsnap-server/main.go |
 | `NVSNAP_AGENT_URL` |  | cmd/nvsnap-mount-prep/main.go |
 | `NVSNAP_ALLOW_DATA_ON_IMAGE_FS` | yes | cmd/agent/main.go |
 | `NVSNAP_ALLOW_EMPTY_STATE` |  | cmd/nvsnap-l2-wait/main.go |
@@ -181,7 +184,7 @@ binary.
 | `NVSNAP_IMAGE_STORAGE_DIR` | yes | cmd/agent/main.go |
 | `NVSNAP_KUBELET_ROOT_DIR` |  | cmd/agent/main.go |
 | `NVSNAP_L2_FETCH_WORKERS` |  | internal/agent/l2_copy.go |
-| `NVSNAP_L2_NAMESPACE` | yes | cmd/agent/main.go |
+| `NVSNAP_L2_NAMESPACE` | yes | cmd/agent/main.go, cmd/nvsnap-server/main.go |
 | `NVSNAP_L2_SNAPSHOT_CLASS` | yes | cmd/agent/main.go |
 | `NVSNAP_L2_STORAGE_CLASS` | yes | cmd/agent/main.go |
 | `NVSNAP_L2_WRITER_IMAGE` | yes | cmd/agent/main.go |
@@ -198,7 +201,10 @@ binary.
 | `NVSNAP_POLL_INTERVAL` |  | cmd/nvsnap-l2-wait/main.go |
 | `NVSNAP_PREP_DEADLINE` |  | cmd/nvsnap-mount-prep/main.go |
 | `NVSNAP_PREP_MOUNTS` |  | cmd/nvsnap-mount-prep/main.go |
+| `NVSNAP_PREP_NAME` |  | cmd/nvsnap-mount-prep/main.go |
 | `NVSNAP_PREP_POLL` |  | cmd/nvsnap-mount-prep/main.go |
+| `NVSNAP_PREP_TOKEN` |  | cmd/nvsnap-mount-prep/main.go |
+| `NVSNAP_PREP_UID` |  | cmd/nvsnap-mount-prep/main.go |
 | `NVSNAP_PREVIOUS_CHECKPOINT_DIRS` | yes | cmd/agent/main.go |
 | `NVSNAP_PREWARM` |  | cmd/agent/main.go, cmd/nvsnap-helper/main.go, cmd/nvsnap-rootfs-restore/prewarm.go |
 | `NVSNAP_PREWARM_DIR` |  | cmd/nvsnap-rootfs-restore/main.go |
@@ -280,7 +286,8 @@ API is specified in [openapi.yaml](../internal/server/openapi.yaml).
 | `/debug/pprof/block` | any | `pprof.Handler("block")` |
 | `/debug/pprof/mutex` | any | `pprof.Handler("mutex")` |
 | `/debug/pprof/threadcreate` | any | `pprof.Handler("threadcreate")` |
-| `/v1/captures/{hash}/manifest` | GET | `captureManifestHandler`: Rootfs-only multi-GPU peer endpoints. |
+| `/v1/captures/{hash}` | DELETE | `retireCaptureHandler`: Rootfs-only multi-GPU peer endpoints. |
+| `/v1/captures/{hash}/manifest` | GET | `captureManifestHandler` |
 | `/v1/captures/{hash}/file` | GET | `captureFileHandler` |
 | `/v1/captures/{hash}/ensure-local` | POST | `ensureCaptureLocalHandler`: Rootfs cascade fan-out trigger (GH #114). |
 | `/v1/replicate/{hash}` | POST | `replicateHandler`: Cross-cluster pull-through (docs/design/cross-cluster-replication.md). |

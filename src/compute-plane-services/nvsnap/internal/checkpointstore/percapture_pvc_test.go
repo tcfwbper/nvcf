@@ -22,7 +22,7 @@ limitations under the License.
 //
 // What this file covers:
 //   - Stat / Get / Delete: pure CRUD against the fake client
-//   - acquireLease + releaseLease: the cross-node serialization
+//   - acquireLease + deletePromoteLease: the cross-node serialization
 //   - createRWXPVC: spec shape (access mode, storage class, size)
 //   - encodeCapturePlan: round-trip of the writer-Job payload
 //   - State writes via the CatalogStateWriter contract
@@ -33,18 +33,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // stubCopier is the v0.0.51 default Copier for tests — records each
@@ -148,12 +155,8 @@ func TestPerCapturePVCBackend_Stat_NotFoundWhenMissing(t *testing.T) {
 func TestPerCapturePVCBackend_Stat_ReturnsManifestWhenPending(t *testing.T) {
 	b := newTestBackend(t)
 	hash := "aaaaaaaaaaaaaaaa" + "bbbbbbbbbbbbbbbb" // 32 chars
-	roxName := "rox-" + ShortHash(hash)
 	_, err := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace).Create(context.Background(),
-		&corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: roxName, Namespace: b.Namespace},
-			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
-		}, metav1.CreateOptions{})
+		snapshotReaderFixture(hash, b.Namespace, b.StorageClass, corev1.ClaimPending), metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("seed PVC: %v", err)
 	}
@@ -169,12 +172,8 @@ func TestPerCapturePVCBackend_Stat_ReturnsManifestWhenPending(t *testing.T) {
 func TestPerCapturePVCBackend_Stat_ReturnsManifestWhenBound(t *testing.T) {
 	b := newTestBackend(t)
 	hash := "deadbeefcafef00d" + "1111111111111111" // 32 chars; ShortHash truncates to 16 hex
-	roxName := "rox-" + ShortHash(hash)
 	_, err := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace).Create(context.Background(),
-		&corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: roxName, Namespace: b.Namespace},
-			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
-		}, metav1.CreateOptions{})
+		snapshotReaderFixture(hash, b.Namespace, b.StorageClass, corev1.ClaimBound), metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("seed PVC: %v", err)
 	}
@@ -195,13 +194,9 @@ func TestPerCapturePVCBackend_Stat_ReturnsManifestWhenBound(t *testing.T) {
 func TestPerCapturePVCBackend_StatInNamespace_ScopesToNamespace(t *testing.T) {
 	b := newTestBackend(t)
 	hash := "cccccccccccccccc" + "dddddddddddddddd"
-	roxName := "rox-" + ShortHash(hash)
 	const workloadNS = "nvcf-backend"
 	_, err := b.KubeClient.CoreV1().PersistentVolumeClaims(workloadNS).Create(context.Background(),
-		&corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: roxName, Namespace: workloadNS},
-			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
-		}, metav1.CreateOptions{})
+		snapshotReaderFixture(hash, workloadNS, b.StorageClass, corev1.ClaimPending), metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("seed PVC: %v", err)
 	}
@@ -220,6 +215,19 @@ func TestPerCapturePVCBackend_StatInNamespace_ScopesToNamespace(t *testing.T) {
 	// missing L2. Here we assert the namespace scoping is honored.
 	if _, err := b.StatInNamespace(context.Background(), hash, b.Namespace); !errors.Is(err, ErrNotFound) {
 		t.Errorf("StatInNamespace(%s): got %v, want ErrNotFound (rox is in %s only)", b.Namespace, err, workloadNS)
+	}
+}
+
+func seedReaderOwner(t *testing.T, b *PerCapturePVCBackend, hash string) {
+	t.Helper()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: b.Namespace, UID: "active"}}
+	if _, err := b.KubeClient.CoreV1().Namespaces().Create(t.Context(), ns, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	m := Manifest{CaptureMethod: "rootfs", SourcePodMeta: map[string]string{}}
+	NewFilesystemScope(ns, b.TenantLabel).Stamp(m.SourcePodMeta)
+	if err := b.recordOwner(t.Context(), hash, m, false); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -251,13 +259,11 @@ func TestPerCapturePVCBackend_Mount_PendingPVCReturnsPodMount(t *testing.T) {
 	hash := "1111111111111111" + "2222222222222222"
 	roxName := "rox-" + ShortHash(hash)
 	_, err := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace).Create(context.Background(),
-		&corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: roxName, Namespace: b.Namespace},
-			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
-		}, metav1.CreateOptions{})
+		snapshotReaderFixture(hash, b.Namespace, b.StorageClass, corev1.ClaimPending), metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("seed PVC: %v", err)
 	}
+	seedReaderOwner(t, b, hash)
 	got, err := b.Mount(context.Background(), hash, VolumeMeta{
 		Name:      "nvsnap-checkpoint",
 		MountPath: "/nvsnap-checkpoint",
@@ -283,13 +289,11 @@ func TestPerCapturePVCBackend_Mount_BoundPVCReturnsPodMount(t *testing.T) {
 	hash := "3333333333333333" + "4444444444444444"
 	roxName := "rox-" + ShortHash(hash)
 	_, err := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace).Create(context.Background(),
-		&corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: roxName, Namespace: b.Namespace},
-			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
-		}, metav1.CreateOptions{})
+		snapshotReaderFixture(hash, b.Namespace, b.StorageClass, corev1.ClaimBound), metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("seed PVC: %v", err)
 	}
+	seedReaderOwner(t, b, hash)
 	got, err := b.Mount(context.Background(), hash, VolumeMeta{
 		Name:      "nvsnap-checkpoint",
 		MountPath: "/nvsnap-checkpoint",
@@ -340,15 +344,15 @@ func TestPerCapturePVCBackend_Delete_RemovesAllArtifacts(t *testing.T) {
 
 func TestPerCapturePVCBackend_AcquireLease_FreshCreate(t *testing.T) {
 	b := newTestBackend(t)
-	ok, holder, err := b.acquireLease(context.Background(), b.Namespace, "nvsnap-promote-test")
+	lease, err := b.acquireLease(context.Background(), "test")
 	if err != nil {
 		t.Fatalf("acquire: %v", err)
 	}
-	if !ok {
+	if lease == nil {
 		t.Fatalf("first acquire should succeed")
 	}
-	if holder != "test-holder" {
-		t.Errorf("holder = %q, want test-holder", holder)
+	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != "test-holder" {
+		t.Error("expected test-holder")
 	}
 	// Confirm the Lease object exists.
 	l, err := b.KubeClient.CoordinationV1().Leases(b.Namespace).Get(context.Background(), "nvsnap-promote-test", metav1.GetOptions{})
@@ -364,44 +368,49 @@ func TestPerCapturePVCBackend_AcquireLease_SecondCallerLoses(t *testing.T) {
 	b := newTestBackend(t)
 	ctx := context.Background()
 	// First caller wins.
-	ok, _, _ := b.acquireLease(ctx, b.Namespace, "nvsnap-promote-test")
-	if !ok {
+	lease, _ := b.acquireLease(ctx, "test")
+	if lease == nil {
 		t.Fatalf("first acquire should succeed")
 	}
 	// Second caller (different holder) sees an active lease.
 	b.HolderID = "other-holder"
-	ok2, _, err := b.acquireLease(ctx, b.Namespace, "nvsnap-promote-test")
+	second, err := b.acquireLease(ctx, "test")
 	if err != nil {
 		t.Fatalf("acquire #2: %v", err)
 	}
-	if ok2 {
+	if second != nil {
 		t.Errorf("second acquire should have lost; got ok=true")
 	}
 }
 
 func TestPerCapturePVCBackend_ReleaseLease_OnlyOwnerCanDelete(t *testing.T) {
 	b := newTestBackend(t)
-	ctx := context.Background()
-	// Acquire as test-holder.
-	b.HolderID = "test-holder"
-	_, _, _ = b.acquireLease(ctx, b.Namespace, "nvsnap-promote-test")
-	// A different "holder" attempts to release — should be a no-op
-	// (lease object stays).
-	if err := b.releaseLease(ctx, b.Namespace, "nvsnap-promote-test", "imposter"); err != nil {
-		t.Fatalf("release as imposter: %v", err)
+	ctx := t.Context()
+	lease, err := b.acquireLease(ctx, "test")
+	if err != nil || lease == nil {
+		t.Fatalf("acquire: %v", err)
 	}
-	_, err := b.KubeClient.CoordinationV1().Leases(b.Namespace).Get(ctx, "nvsnap-promote-test", metav1.GetOptions{})
-	if err != nil {
-		t.Errorf("lease was deleted by non-owner: %v", err)
+	lease.UID, lease.ResourceVersion = "lease", "12"
+	// Model a re-acquisition by this same node. The API server rejects
+	// the stale version even though HolderIdentity did not change.
+	b.KubeClient.(*kubefake.Clientset).PrependReactor("delete", "leases", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		pre := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+		if pre == nil || pre.UID == nil || *pre.UID != "lease" || pre.ResourceVersion == nil || *pre.ResourceVersion != "12" {
+			t.Fatal("release not fenced")
+		}
+		return true, nil, apierrors.NewConflict(corev1.Resource("leases"), lease.Name, errors.New("reacquired"))
+	})
+	if err = deletePromoteLease(ctx, b.KubeClient, lease); !apierrors.IsConflict(err) {
+		t.Fatalf("expected stale release conflict: %v", err)
 	}
-	// True owner releases successfully.
-	if err := b.releaseLease(ctx, b.Namespace, "nvsnap-promote-test", "test-holder"); err != nil {
-		t.Fatalf("release as owner: %v", err)
+	if _, err = b.KubeClient.CoordinationV1().Leases(b.Namespace).Get(ctx, lease.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("replacement lease removed: %v", err)
 	}
 }
 
 func TestPerCapturePVCBackend_CreateRWXPVC_Spec(t *testing.T) {
 	b := newTestBackend(t)
+	assignCreatedClaimUIDs(b.KubeClient.(*kubefake.Clientset))
 	pvc, err := b.createRWXPVC(context.Background(), b.Namespace, "rwx-abc", "abc", 96*1024*1024*1024)
 	if err != nil {
 		t.Fatalf("create: %v", err)
@@ -433,6 +442,7 @@ func TestPerCapturePVCBackend_CreateRWXPVC_Spec(t *testing.T) {
 
 func TestPerCapturePVCBackend_CreateRWXPVC_Idempotent(t *testing.T) {
 	b := newTestBackend(t)
+	assignCreatedClaimUIDs(b.KubeClient.(*kubefake.Clientset))
 	ctx := context.Background()
 	if _, err := b.createRWXPVC(ctx, b.Namespace, "rwx-abc", "abc", 96*1024*1024*1024); err != nil {
 		t.Fatalf("create: %v", err)
@@ -455,7 +465,7 @@ func TestPerCapturePVCBackend_CreateRWXPVC_RefusesAForeignPVC(t *testing.T) {
 		"unlabelled": {ObjectMeta: metav1.ObjectMeta{Name: "rwx-abc"}},
 		"other capture": {ObjectMeta: metav1.ObjectMeta{Name: "rwx-abc",
 			Labels:      map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/role": "writer"},
-			Annotations: map[string]string{writerHashAnnotation: "other"}}},
+			Annotations: map[string]string{captureHashAnnotation: "other"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newTestBackend(t)
@@ -485,7 +495,7 @@ func TestPerCapturePVCBackend_CreateRWXPVC_NamesALegacyWriter(t *testing.T) {
 	if err == nil {
 		t.Fatal("createRWXPVC must refuse a writer without the capture-hash annotation")
 	}
-	if !contains(err.Error(), "no "+writerHashAnnotation+" annotation") {
+	if !contains(err.Error(), "no "+captureHashAnnotation+" annotation") {
 		t.Errorf("error does not name the missing annotation: %v", err)
 	}
 }
@@ -518,10 +528,7 @@ func TestPerCapturePVCBackend_Put_Idempotent_OnExistingRoxPVC(t *testing.T) {
 	// between rox-Bound and setState(ready) being observed).
 	roxName := "rox-" + ShortHash(hash)
 	_, err := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace).Create(ctx,
-		&corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: roxName, Namespace: b.Namespace},
-			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
-		}, metav1.CreateOptions{})
+		snapshotReaderFixture(hash, b.Namespace, b.StorageClass, corev1.ClaimBound), metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -585,11 +592,11 @@ func TestPerCapturePVCBackend_TargetNamespace_EmptySourceMetaFalsBack(t *testing
 	}
 }
 
-// End-to-end via Put: capture in nvcf-backend lands all artifacts in
-// nvcf-backend, not nvsnap-system. Stops the namespace-mismatch bug
-// from re-appearing.
+// A workload capture writes its PVC in the pod namespace and releases
+// the hash-scoped lease where the backend acquired it.
 func TestPerCapturePVCBackend_Put_CreatesArtifactsInSourcePodNamespace(t *testing.T) {
 	b := newTestBackend(t)
+	assignCreatedClaimUIDs(b.KubeClient.(*kubefake.Clientset))
 	hash := "a4f7818605da321ee9c3cb80bb5e6fe7289bac9736d153e04e67e2e3f4a7407b"
 	m := Manifest{
 		SourcePodMeta: map[string]string{"namespace": "nvcf-backend"},
@@ -612,10 +619,9 @@ func TestPerCapturePVCBackend_Put_CreatesArtifactsInSourcePodNamespace(t *testin
 		Get(context.Background(), "rwx-"+ShortHash(hash), metav1.GetOptions{}); err == nil {
 		t.Errorf("rwx PVC must NOT be in nvsnap-system (the legacy bug)")
 	}
-	// (Lease was created+released in nvcf-backend over Put's
-	// lifetime — deferred releaseLease deletes it on return. The
-	// rwx PVC's location is sufficient evidence that the namespace
-	// plumbed through every helper.)
+	if _, err := b.KubeClient.CoordinationV1().Leases(b.Namespace).Get(t.Context(), "nvsnap-promote-"+ShortHash(hash), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("promotion left its lease after Put: %v", err)
+	}
 }
 
 // v0.0.51 replaces the writer Job with a mount-holder pod + agent-
@@ -803,5 +809,386 @@ func TestSetStateDoesNotRetryIntermediateStates(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	if got := cat.count(); got != 1 {
 		t.Errorf("intermediate state attempted %d times, want 1 (no retry)", got)
+	}
+}
+
+func TestReaderClaimIdentity(t *testing.T) {
+	const hash = xnsHash
+	ctx := t.Context()
+	b := newTestBackend(t)
+	b.applyDefaults()
+	seedReaderOwner(t, b, hash)
+	assignCreatedClaimUIDs(b.KubeClient.(*kubefake.Clientset))
+	name := "rox-" + ShortHash(hash)
+	p := b.Promoter.(*SnapshotClonePromoter)
+	if err := p.createROXFromSnapshot(ctx, b.Namespace, hash, name, "snap-"+ShortHash(hash), resource.MustParse("1Gi"), b.Namespace); err != nil {
+		t.Fatal(err)
+	}
+	pvcs := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace)
+	original, err := pvcs.Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	original.Status.Phase = corev1.ClaimPending
+	if _, err := pvcs.Update(ctx, original, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Put(ctx, hash, nil, Manifest{}); err != nil {
+		t.Fatalf("valid pending reader: %v", err)
+	}
+	if _, err := b.Mount(ctx, hash, VolumeMeta{}); err != nil {
+		t.Fatalf("mount pending reader: %v", err)
+	}
+	for name, change := range map[string]func(*corev1.PersistentVolumeClaim){
+		"unmanaged":    func(c *corev1.PersistentVolumeClaim) { c.Labels = nil },
+		"missing hash": func(c *corev1.PersistentVolumeClaim) { c.Annotations = nil },
+		"same prefix": func(c *corev1.PersistentVolumeClaim) {
+			c.Annotations = map[string]string{"nvsnap.io/capture-hash": hash + "b"}
+		},
+		"unrelated disk": func(c *corev1.PersistentVolumeClaim) {
+			c.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+			c.Spec.VolumeName = "private"
+			c.Spec.DataSource = nil
+		},
+		"wrong snapshot": func(c *corev1.PersistentVolumeClaim) { c.Spec.DataSource.Name = "other" },
+		"wrong class":    func(c *corev1.PersistentVolumeClaim) { c.Spec.StorageClassName = nil },
+		"lost":           func(c *corev1.PersistentVolumeClaim) { c.Status.Phase = corev1.ClaimLost },
+	} {
+		t.Run(name, func(t *testing.T) {
+			replacement := original.DeepCopy()
+			replacement.Status.Phase = corev1.ClaimBound
+			replacement.UID = "replaced"
+			change(replacement)
+			if err := pvcs.Delete(ctx, original.Name, metav1.DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pvcs.Create(ctx, replacement, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.Mount(ctx, hash, VolumeMeta{}); err == nil {
+				t.Error("mounted foreign reader")
+			}
+			if _, err := b.Stat(ctx, hash); err == nil {
+				t.Error("reported foreign reader")
+			}
+			if _, err := b.Put(ctx, hash, nil, Manifest{}); err == nil {
+				t.Error("published foreign reader")
+			}
+			calls := b.Catalog.(*stubCatalog).snapshot()
+			if calls[len(calls)-1].state == pvcStateReady {
+				t.Error("marked ready")
+			}
+			if err := p.createROXFromSnapshot(ctx, b.Namespace, hash, original.Name, "snap-"+ShortHash(hash), resource.MustParse("1Gi"), b.Namespace); err == nil {
+				t.Error("AlreadyExists accepted foreign reader")
+			}
+		})
+	}
+}
+
+func snapshotReaderFixture(hash, ns, class string, phase corev1.PersistentVolumeClaimPhase) *corev1.PersistentVolumeClaim {
+	group := "snapshot.storage.k8s.io"
+	return &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: sharedROXName(hash), Namespace: ns,
+			Labels:      map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/per-capture": "true", "nvsnap.io/role": "reader", labelHashShort: ShortHash(hash)},
+			Annotations: map[string]string{captureHashAnnotation: hash}},
+		Spec: corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}, StorageClassName: &class,
+			DataSource: &corev1.TypedLocalObjectReference{APIGroup: &group, Kind: "VolumeSnapshot", Name: "snap-" + ShortHash(hash)}},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: phase},
+	}
+}
+
+// The fake client does not assign the UID returned by a real CREATE.
+func assignCreatedClaimUIDs(k *kubefake.Clientset) {
+	k.PrependReactor("create", "persistentvolumeclaims", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		c := a.(k8stesting.CreateAction).GetObject().(*corev1.PersistentVolumeClaim)
+		if c.UID == "" {
+			c.UID = types.UID("uid-" + c.Name)
+		}
+		if c.Status.Phase == "" {
+			c.Status.Phase = corev1.ClaimPending
+		}
+		return true, c, k.Tracker().Create(a.GetResource(), c, a.GetNamespace())
+	})
+}
+
+func TestPromoteRecordsClaimUIDsBeforeBinding(t *testing.T) {
+	const ns = "workload"
+	ctx := t.Context()
+	b := newTestBackend(t)
+	b.applyDefaults()
+	assignCreatedClaimUIDs(b.KubeClient.(*kubefake.Clientset))
+	h := xnsHash
+	short := ShortHash(h)
+	if _, err := b.createRWXPVC(ctx, ns, "rwx-"+short, h, 1<<30); err != nil {
+		t.Fatal(err)
+	}
+	p := b.Promoter.(*SnapshotClonePromoter)
+	if err := p.createROXFromSnapshot(ctx, ns, h, "rox-"+short, "snap-"+short, resource.MustParse("1Gi"), ns); err != nil {
+		t.Fatal(err)
+	}
+	got, err := b.KubeClient.CoreV1().ConfigMaps(b.Namespace).Get(ctx, "nvsnap-claims-"+short+"."+ns, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"rwx-", "rox-"} {
+		name := prefix + short
+		if got.Data["hash"] != h || got.Data["namespace"] != ns || got.Data["uid-uid-"+name] != ns+"/"+name {
+			t.Errorf("missing claim identity for %s: %+v", name, got.Data)
+		}
+	}
+}
+
+// A failed receipt must be retried while the CREATE response proves the
+// claim's UID. A later AlreadyExists could be a tenant's replacement.
+func TestClaimReceiptRetriesBeforeReturning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const source, dest = "source", "dest"
+		ctx := t.Context()
+		b := newTestBackend(t)
+		b.applyDefaults()
+		k := b.KubeClient.(*kubefake.Clientset)
+		assignCreatedClaimUIDs(k)
+		creates, updates := 0, 0
+		k.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			creates++
+			if creates == 1 {
+				return true, nil, apierrors.NewServiceUnavailable("receipt unavailable")
+			}
+			return false, nil, nil
+		})
+		k.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			updates++
+			if updates == 1 {
+				return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), "receipt", errors.New("stale version"))
+			}
+			if updates == 2 {
+				// The API server committed the reader receipt but the reply was lost.
+				if err := k.Tracker().Update(a.GetResource(), a.(k8stesting.UpdateAction).GetObject(), a.GetNamespace()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return true, nil, apierrors.NewTimeoutError("lost update reply", 0)
+		})
+		short := ShortHash(xnsHash)
+		writer, reader := "rwx-"+short, "rox-"+short
+		if _, err := b.createRWXPVC(ctx, source, writer, xnsHash, 1<<30); err != nil {
+			t.Fatal(err)
+		}
+		p := b.Promoter.(*SnapshotClonePromoter)
+		if err := p.createROXFromSnapshot(ctx, dest, xnsHash, reader, "snap-"+short, resource.MustParse("1Gi"), source); err != nil {
+			t.Fatal(err)
+		}
+		// Retrying the promote now hits AlreadyExists and needs no new receipt.
+		if _, err := b.createRWXPVC(ctx, source, writer, xnsHash, 1<<30); err != nil {
+			t.Fatal(err)
+		}
+		record, err := CaptureClaimRecord(ctx, k, b.Namespace, xnsHash, source)
+		if err != nil || record == nil || record.Data["uid-uid-"+writer] != source+"/"+writer || record.Data["uid-uid-"+reader] != dest+"/"+reader {
+			t.Fatalf("missing original claim UIDs: %+v, err %v", record, err)
+		}
+		if creates != 2 || updates != 2 {
+			t.Fatalf("receipt writes = %d creates, %d updates, want 2, 2", creates, updates)
+		}
+	})
+}
+
+// A dropped connection does not tell us whether the API received the
+// receipt. Read it back before retrying with the original PVC UID.
+func TestClaimReceiptEOF(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		committed  bool
+		wantWrites int
+	}{
+		{"before commit", false, 2},
+		{"lost reply", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newTestBackend(t)
+				k := b.KubeClient.(*kubefake.Clientset)
+				assignCreatedClaimUIDs(k)
+				writes := 0
+				k.PrependReactor("*", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					if a.GetVerb() == "create" || a.GetVerb() == "update" {
+						writes++
+					}
+					if a.GetVerb() == "create" && writes == 1 {
+						if tc.committed {
+							if err := k.Tracker().Create(a.GetResource(), a.(k8stesting.CreateAction).GetObject(), a.GetNamespace()); err != nil {
+								t.Fatal(err)
+							}
+						}
+						return true, nil, &url.Error{Op: "Post", URL: "/api/v1/namespaces/" + b.Namespace + "/configmaps", Err: io.EOF}
+					}
+					return false, nil, nil
+				})
+				name := "rwx-" + ShortHash(xnsHash)
+				claim, err := b.createRWXPVC(t.Context(), "source", name, xnsHash, 1<<30)
+				if err != nil {
+					t.Fatal(err)
+				}
+				record, err := CaptureClaimRecord(t.Context(), k, b.Namespace, xnsHash, "source")
+				if err != nil || record == nil || record.Data["uid-"+string(claim.UID)] != "source/"+name || writes != tc.wantWrites {
+					t.Fatalf("writes=%d want=%d receipt=%+v err=%v", writes, tc.wantWrites, record, err)
+				}
+			})
+		})
+	}
+}
+
+func TestClaimReceiptNeverRecordsReplacement(t *testing.T) {
+	const ns = "workload"
+	ctx := t.Context()
+	b := newTestBackend(t)
+	b.applyDefaults()
+	k := b.KubeClient.(*kubefake.Clientset)
+	assignCreatedClaimUIDs(k)
+	name := "rwx-" + ShortHash(xnsHash)
+	claims := k.CoreV1().PersistentVolumeClaims(ns)
+	denied := true
+	k.PrependReactor("create", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if denied {
+			denied = false
+			return true, nil, apierrors.NewForbidden(a.GetResource().GroupResource(), "receipt", errors.New("denied"))
+		}
+		return false, nil, nil
+	})
+	if _, err := b.createRWXPVC(ctx, ns, name, xnsHash, 1<<30); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected receipt error, got %v", err)
+	}
+	replacement, err := claims.Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := claims.Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	replacement.UID = "tenant-uid"
+	if _, err := claims.Create(ctx, replacement, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Even if the writer accepts identical metadata on retry, it cannot
+	// issue a receipt authorizing reclamation of the replacement's PV.
+	if got, err := b.createRWXPVC(ctx, ns, name, xnsHash, 1<<30); err == nil && got.UID != replacement.UID {
+		t.Fatalf("unexpected writer UID %s", got.UID)
+	}
+	if record, err := CaptureClaimRecord(ctx, k, b.Namespace, xnsHash, ns); err != nil || record != nil {
+		t.Fatalf("AlreadyExists granted ownership: %+v, err %v", record, err)
+	}
+	if c, err := claims.Get(ctx, name, metav1.GetOptions{}); err != nil || c.UID != replacement.UID {
+		t.Fatalf("replacement removed: %+v, err %v", c, err)
+	}
+}
+
+func TestClaimReceiptRespectsThrottleAndCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBackend(t)
+		k := b.KubeClient.(*kubefake.Clientset)
+		assignCreatedClaimUIDs(k)
+		start := time.Now()
+		var last time.Time
+		writes := 0
+		k.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if time.Since(last) < 3*time.Second {
+				t.Fatal("retried before Retry-After")
+			}
+			last = time.Now()
+			writes++
+			return true, nil, apierrors.NewTooManyRequests("busy", 3)
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err := b.createRWXPVC(ctx, "source", "rwx-"+ShortHash(xnsHash), xnsHash, 1<<30)
+		if !errors.Is(err, context.DeadlineExceeded) || writes < 2 || time.Since(start) > 30*time.Second {
+			t.Fatalf("receipt budget: %d writes in %s, err %v", writes, time.Since(start), err)
+		}
+	})
+}
+
+// Once the PVC exists, only this CREATE response can prove ownership.
+// Losing the capture context or a short API outage must not lose the UID.
+func TestClaimReceiptAfterCreate(t *testing.T) {
+	for _, scenario := range []string{"cancelled", "outage"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newTestBackend(t)
+				k := b.KubeClient.(*kubefake.Clientset)
+				assignCreatedClaimUIDs(k)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				start := time.Now()
+				k.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if scenario == "cancelled" && ctx.Err() == nil {
+						cancel()
+						return true, nil, apierrors.NewServiceUnavailable("lost receipt")
+					}
+					if scenario == "outage" && time.Since(start) < 15*time.Second {
+						return true, nil, apierrors.NewServiceUnavailable("API unavailable")
+					}
+					return false, nil, nil
+				})
+				name := "rwx-" + ShortHash(xnsHash)
+				_, err := b.createRWXPVC(ctx, "source", name, xnsHash, 1<<30)
+				if !errors.Is(err, ctx.Err()) {
+					t.Fatalf("caller got %v, want %v", err, ctx.Err())
+				}
+				record, err := CaptureClaimRecord(t.Context(), k, b.Namespace, xnsHash, "source")
+				if err != nil || record == nil || record.Data["uid-uid-"+name] != "source/"+name {
+					t.Fatalf("lost receipt after %s: %+v, err %v", scenario, record, err)
+				}
+			})
+		})
+	}
+}
+
+// The original writer needs a receipt even if its name is reused during
+// the retry. A successful receipt must not send the copy to the new PVC.
+func TestClaimReceiptRejectsChangedWriter(t *testing.T) {
+	for _, scenario := range []string{"replaced", "gone", "terminating"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const ns = "source"
+				b := newTestBackend(t)
+				k := b.KubeClient.(*kubefake.Clientset)
+				assignCreatedClaimUIDs(k)
+				name := "rwx-" + ShortHash(xnsHash)
+				claims := corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims")
+				first := true
+				k.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if !first {
+						return false, nil, nil
+					}
+					first = false
+					obj, err := k.Tracker().Get(claims, ns, name)
+					if err != nil {
+						t.Fatal(err)
+					}
+					pvc := obj.(*corev1.PersistentVolumeClaim)
+					if scenario == "terminating" {
+						now := metav1.Now()
+						pvc.DeletionTimestamp = &now
+						err = k.Tracker().Update(claims, pvc, ns)
+					} else {
+						err = k.Tracker().Delete(claims, ns, name)
+						if err == nil && scenario == "replaced" {
+							pvc.UID = "replacement"
+							err = k.Tracker().Create(claims, pvc, ns)
+						}
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					return true, nil, apierrors.NewTooManyRequests("busy", 15)
+				})
+				if writer, err := b.createRWXPVC(t.Context(), ns, name, xnsHash, 1<<30); err == nil || writer != nil {
+					t.Fatalf("allowed copy to %s writer", scenario)
+				}
+				record, err := CaptureClaimRecord(t.Context(), k, b.Namespace, xnsHash, ns)
+				if err != nil || record == nil || record.Data["uid-uid-"+name] != ns+"/"+name || record.Data["uid-replacement"] != "" {
+					t.Fatalf("wrong receipt after %s: %+v, err %v", scenario, record, err)
+				}
+			})
+		})
 	}
 }

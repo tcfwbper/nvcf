@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -368,6 +369,9 @@ type CheckpointRequest struct {
 	// GroupFreeze makes the member wait at its group's freeze point
 	// (group_freeze.go) before its dump, so the group stops together.
 	GroupFreeze bool `json:"groupFreeze,omitempty"`
+	// Recovery identifies an automatic group capture. Each participating
+	// node records its agent epoch before it can stop the pod.
+	Recovery *captureDispatch `json:"recovery,omitempty"`
 	// KeepPeers, when set, are the addresses of a namespace capture's
 	// members (pod IPs and the cluster IPs of Services that lead only to
 	// members): once the member is released from its freeze point, every
@@ -693,6 +697,12 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		return nil, fmt.Errorf("%w: container %s", ErrCaptureInProgress, containerInfo.ID)
 	}
 	defer a.capturing.Delete(containerInfo.ID)
+	if req.Recovery != nil {
+		if err = a.acceptCapture(ctx, req); err != nil {
+			discoverSpan.End()
+			return nil, fmt.Errorf("record capture participation: %w", err)
+		}
+	}
 	discoverSpan.SetAttributes(
 		attribute.String("nvsnap.container_id", containerInfo.ID[:12]),
 		attribute.Int("nvsnap.container_pid", int(containerInfo.PID)),
@@ -1257,8 +1267,9 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// CatalogStateWriter — see l2_catalog_writer.go) is the source of
 	// truth for L2 progress, independent of CRD Phase or HTTP response
 	// timing.
-	a.recordCRIUCapture(ctx, catalog.Hash, checkpointID, req, containerInfo.Image, gpushareInfo != nil, log)
-	if a.l2Backend != nil {
+	req.SourcePodUID = sourceUID
+	captureScope := a.recordCRIUCapture(ctx, catalog.Hash, checkpointID, req, containerInfo.Image, gpushareInfo != nil, log)
+	if a.l2Backend != nil && captureScope != nil {
 		hostDumpPath, hostPathErr := a.checkpointHostPath(checkpointDir)
 		if hostPathErr != nil {
 			log.WithError(hostPathErr).Warn("L2 promote skipped: cannot translate checkpoint dir to host path")
@@ -1276,11 +1287,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 			}
 			// The same restore scope and instance marking as the capture
 			// record (recordCRIUCapture): the webhook may read either.
-			if scope, scopeErr := a.criuGroupScope(ctx, req.Namespace); scopeErr == nil {
-				podMeta[checkpointstore.CRIUScopeMetaKey] = scope
-			} else {
-				log.WithError(scopeErr).Warn("L2 record carries no tenant scope; pods cannot restore from it")
-			}
+			maps.Copy(podMeta, captureScope)
 			if req.CaptureID != "" {
 				podMeta[checkpointstore.InstanceCaptureMetaKey] = "true"
 			}

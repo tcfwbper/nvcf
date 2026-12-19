@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -43,6 +44,8 @@ func TestOrdinaryCachedirCaptureRunsTheLiveCredentialCheck(t *testing.T) {
 	cases := map[string]tc{
 		"HF_TOKEN_PATH from envFrom a ConfigMap, into a compile cache": {envFrom: cmRef, proc: token, refused: true},
 		"HF_TOKEN_PATH from envFrom a Secret, into a compile cache":    {envFrom: secretRef, proc: token, refused: true},
+		"credential removed after exec, Secret envFrom":                {envFrom: secretRef, proc: token[:1], refused: true},
+		"Secret prefix cannot name a credential path":                  {envFrom: []corev1.EnvFromSource{{Prefix: "APP_", SecretRef: secretRef[0].SecretRef}}, proc: token[:1]},
 		"envFrom a ConfigMap, outside the cachedir": {envFrom: cmRef,
 			proc: []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor", "HF_TOKEN_PATH=/secrets/token"}},
 		"a pre-wired sidecar mounting the cachedir with a credential env": {pod: func(p *corev1.Pod) {
@@ -68,6 +71,12 @@ func TestOrdinaryCachedirCaptureRunsTheLiveCredentialCheck(t *testing.T) {
 				plant(t, filepath.Join(vol, filepath.FromSlash("cache/torchinductor/token")), hostileToken)
 			})
 			pod.Spec.Containers[0].EnvFrom = tc.envFrom
+			if len(tc.envFrom) > 0 && tc.envFrom[0].ConfigMapRef != nil {
+				config := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "hf", Namespace: pod.Namespace}, Data: map[string]string{"HF_TOKEN_PATH": "/secrets/token"}}
+				if _, err := a.kubeClient.CoreV1().ConfigMaps(pod.Namespace).Create(t.Context(), config, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.pod != nil {
 				tc.pod(pod)
 			}
@@ -339,6 +348,123 @@ func TestCachedirLoginFileAliasOutsideVolume(t *testing.T) {
 			}
 			if again, err := a.cachedirCapturePrecheck(t.Context(), pod); err == nil || again {
 				t.Errorf("missed login alias: retry %v, error %v", again, err)
+			}
+		})
+	}
+}
+
+func TestCachedirSecretLaunchEnvironment(t *testing.T) {
+	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
+	for _, tc := range []struct {
+		name  string
+		extra string
+		allow bool
+	}{
+		{"token only", "", true},
+		{"changed configmap", "NETRC=/opt/nvsnap/model/key", false},
+		{"custom path cleared by exec", "HF_TOKEN_PATH=/opt/nvsnap/model/config.bin", false},
+		{"launcher relative path", "NETRC=../opt/nvsnap/model/login", false},
+		{"duplicate", "HOME=/another", false},
+		{"spec unavailable", "", false},
+		{"different container", "", false},
+		{"restarted", "", false},
+		{"process override", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, client := fallbackAgent(t)
+			pod := hostilePod(t, []corev1.EnvVar{{Name: "HOME", Value: "/home/app"}, {Name: "HF_HOME", Value: "/data/hf"}}, func(string) {})
+			c := &pod.Spec.Containers[0]
+			c.EnvFrom = []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "token"}}}}
+			if tc.name == "changed configmap" {
+				c.EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "changed"}}}}
+				cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "changed", Namespace: pod.Namespace}, Data: map[string]string{"OTHER": "updated"}}
+				if _, err := client.CoreV1().ConfigMaps(pod.Namespace).Create(t.Context(), cm, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			env := []string{"HOME=/home/app", "HF_HOME=/data/hf", "HF_TOKEN=hidden-canary"}
+			if tc.extra != "" {
+				env = append(env, tc.extra)
+			}
+			id := mainCtr
+			if tc.name == "different container" {
+				id = "wrong"
+			}
+			if tc.name != "spec unavailable" {
+				a.runtime = specRuntime{specs: map[string]*specs.Spec{id: {Process: &specs.Process{Cwd: "/work", Env: env}}}}
+			}
+			if tc.name == "restarted" {
+				pod.Status.ContainerStatuses[0].RestartCount = 1
+			}
+			proc := []string{"HOME=/home/app"}
+			if tc.name == "process override" {
+				proc = append(proc, "NETRC=/opt/nvsnap/model/login")
+			}
+			root := fakeProcs(t, pod, proc)
+			if err := os.Mkdir(filepath.Join(root, "100", "root"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			servePod(t, a, pod)
+			_, err := a.cachedirCapturePrecheck(t.Context(), pod)
+			if (err == nil) != tc.allow || err != nil && strings.Contains(err.Error(), "hidden-canary") {
+				t.Fatalf("allow=%t, precheck %v", tc.allow, err)
+			}
+			for _, act := range client.Actions() {
+				if act.GetResource().Resource == "secrets" {
+					t.Fatal("tried to read a Secret")
+				}
+			}
+		})
+	}
+}
+
+func TestNSColdSecretLaunchEnvironment(t *testing.T) {
+	defer func(p string) { cachedirProcRoot = p }(cachedirProcRoot)
+	for _, scenario := range []string{"token only", "standard netrc", "launcher alias", "process override", "during copy"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, _ := fallbackAgent(t)
+			pods := fastCapture(t, 1<<20)
+			pod, vol := stampedPod(t, pods, "uid-launcher", webhook.FallbackNSCold, map[string]string{"cache/torchinductor/kernel": "safe", "cache/torchinductor/weights.bin": "canary"})
+			c := &pod.Spec.Containers[0]
+			c.VolumeMounts = []corev1.VolumeMount{{Name: webhook.NSColdVolumeName, MountPath: webhook.NSColdRoot}}
+			c.EnvFrom = []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "hf"}}}}
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: c.Name, ContainerID: "containerd://" + mainCtr}}
+			servePod(t, a, pod)
+			launch := []string{"HF_TOKEN=hidden-canary"}
+			proc := []string{"TORCHINDUCTOR_CACHE_DIR=" + webhook.NSColdRoot + "/cache/torchinductor"}
+			if scenario == "standard netrc" {
+				plant(t, filepath.Join(vol, "cache", "torchinductor", ".netrc"), hostileNetrc)
+				plant(t, filepath.Join(vol, webhook.NSColdRoot, "cache", "torchinductor", ".netrc"), hostileNetrc)
+				launch = append(launch, "NETRC="+webhook.NSColdRoot+"/cache/torchinductor/.netrc")
+			}
+			if scenario == "launcher alias" {
+				launch = append(launch, "HF_TOKEN_PATH=/login")
+			}
+			path := "NETRC=" + webhook.NSColdRoot + "/cache/torchinductor/weights.bin"
+			if scenario == "process override" {
+				proc = append(proc, path)
+			}
+			a.runtime = specRuntime{specs: map[string]*specs.Spec{mainCtr: {Process: &specs.Process{Cwd: "/", Env: launch}}}}
+			dir := filepath.Join(fakeProcs(t, pod, proc), "100")
+			var st unix.Statx_t
+			if err := unix.Statx(unix.AT_FDCWD, vol, 0, unix.STATX_MNT_ID, &st); err != nil {
+				t.Fatal(err)
+			}
+			plant(t, filepath.Join(dir, "mountinfo"), strconv.FormatUint(st.Mnt_id, 10)+" 1 8:2 /var/lib/kubelet/pods/"+string(pod.UID)+"/volumes/kubernetes.io~empty-dir/"+webhook.NSColdVolumeName+" "+webhook.NSColdRoot+" rw - ext4 /dev/sda1 rw\n")
+			if err := os.Symlink(vol, filepath.Join(dir, "root")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("cache/torchinductor/weights.bin", filepath.Join(vol, "login")); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "during copy" {
+				previous := cachedirBeforeCopy
+				t.Cleanup(func() { cachedirBeforeCopy = previous })
+				cachedirBeforeCopy = func(string) { plant(t, filepath.Join(dir, "environ"), path) }
+			}
+			s := captured(t, a, pod)
+			if (s.Capture != "") != (scenario == "token only" || scenario == "standard netrc") {
+				t.Fatalf("capture=%q", s.Capture)
 			}
 		})
 	}

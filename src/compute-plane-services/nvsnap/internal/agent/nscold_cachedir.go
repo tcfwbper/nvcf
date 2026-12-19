@@ -51,6 +51,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/fsaccess"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
@@ -87,6 +88,7 @@ var (
 )
 
 var (
+	errNSColdLogin    = errors.New("unresolved or nonstandard login path in the cold namespace cachedir")
 	errNSColdChanged  = errors.New("the cold namespace cachedir changed while it was copied")
 	errNSColdOversize = errors.New("the cold namespace cachedir is larger than a capture may be")
 )
@@ -98,6 +100,9 @@ func nsColdRecordName(key string) string { return nsColdRecordPrefix + key }
 // dir, a directory on the way to one (the root included).
 func nsColdAllows(rel string, dir bool) bool {
 	rel = path.Clean(rel)
+	if cachedirlayout.CredentialFile(rel) {
+		return false
+	}
 	if rel == "." {
 		return dir
 	}
@@ -172,7 +177,7 @@ func (a *Agent) nsColdRank(ctx context.Context, key string, ordinal int) (nsCold
 // the namespace's scope cannot be read (the pod stays plain); a record
 // that cannot be read gives no capture (the pod starts cold).
 func (a *Agent) cachedirSeedFor(ctx context.Context, ns, uri string, ordinal int) (webhook.CachedirSeed, bool) {
-	scope, err := a.criuGroupScopeFresh(ctx, ns)
+	scope, err := a.criuGroupScope(ctx, ns)
 	if err != nil {
 		a.log.WithError(err).WithField("namespace", ns).Warn("CRIU fallback: cannot read the namespace's scope; the cold pod gets no cachedir")
 		return webhook.CachedirSeed{}, false
@@ -184,6 +189,9 @@ func (a *Agent) cachedirSeedFor(ctx context.Context, ns, uri string, ordinal int
 	}
 	id := webhook.NSColdCaptureID(key, ordinal, r.gen)
 	if _, _, _, ok := webhook.ParseNSColdCaptureID(id); r.state != cachedirComplete || !ok || r.bytes > nsColdMaxBytes || r.source == nil {
+		return webhook.CachedirSeed{}, true
+	}
+	if !a.admissionOwnerCurrent(ctx, ns) {
 		return webhook.CachedirSeed{}, true
 	}
 	return webhook.CachedirSeed{Capture: id, Bytes: r.bytes, Source: r.source}, true
@@ -454,12 +462,20 @@ type nsColdListing map[string]nsColdItem
 
 // listNSCold lists the allowlisted entries under src (I5): each with its
 // metadata and ACL. A missing root is an error.
-func listNSCold(src string) (nsColdListing, error) {
-	if _, err := os.Lstat(src); err != nil {
+func listNSCold(ctx context.Context, src string) (nsColdListing, error) {
+	// Scan aliases before and after the copy, including locations
+	// omitted from the listing. A login path can name a stored file
+	// via a symlink or a second hard link.
+	root, err := os.OpenRoot(src)
+	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = root.Close() }()
+	if linkErr := cachedirlayout.CheckCredentialLinks(ctx, root); linkErr != nil {
+		return nil, linkErr
+	}
 	out := nsColdListing{}
-	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if p == src {
 				return err
@@ -594,7 +610,7 @@ func (l nsColdListing) plan(s fsaccess.Principal) (entries []fsaccess.Entry, byt
 		}
 		switch it.e.Type {
 		case fsaccess.TypeFile:
-			if !fsaccess.Readable(chain, it.e, s) {
+			if it.nlink != 1 || !fsaccess.Readable(chain, it.e, s) {
 				skipped++
 				continue
 			}
@@ -603,7 +619,7 @@ func (l nsColdListing) plan(s fsaccess.Principal) (entries []fsaccess.Entry, byt
 			t := it.e.Target
 			sub := nsColdSubtreeOf(p)
 			resolved := path.Join(path.Dir(p), t)
-			if path.IsAbs(t) || sub == "" || nsColdSubtreeOf(resolved) != sub || !fsaccess.Searchable(chain[:len(chain)-1], chain[len(chain)-1], s) {
+			if path.IsAbs(t) || sub == "" || nsColdSubtreeOf(resolved) != sub || cachedirlayout.CredentialFile(resolved) || !fsaccess.Searchable(chain[:len(chain)-1], chain[len(chain)-1], s) {
 				skipped++
 				continue
 			}
@@ -675,7 +691,7 @@ func copyNSColdFile(src string, it nsColdItem, dst string) (string, error) {
 	if err := unix.Fstat(int(in.Fd()), &st); err != nil { //nolint:gosec // a file descriptor
 		return "", err
 	}
-	if st.Dev != it.dev || st.Ino != it.ino || st.Size != it.e.Size || st.Ctim.Nano() != it.ctimeNs {
+	if st.Nlink != 1 || st.Dev != it.dev || st.Ino != it.ino || st.Size != it.e.Size || st.Ctim.Nano() != it.ctimeNs {
 		return "", errNSColdChanged
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -731,11 +747,43 @@ func (c *criuAutoRestorer) captureNSColdRank(ctx context.Context, pod *corev1.Po
 		metrics.CountNSColdCaptureSkip("engine-unknown")
 		return false, err
 	}
+	// Apply the ordinary launcher, process and symlink checks to this
+	// dedicated emptyDir. Keep the real volume name for mount discovery.
+	checkPod := pod.DeepCopy()
+	for _, cs := range [][]corev1.Container{checkPod.Spec.InitContainers, checkPod.Spec.Containers} {
+		for i := range cs {
+			for j := range cs[i].VolumeMounts {
+				vm := &cs[i].VolumeMounts[j]
+				if vm.Name == webhook.NSColdVolumeName {
+					vm.Name = webhook.CacheDirVolumeName
+				}
+			}
+		}
+	}
+	check := func() error {
+		denied, checkErr := c.a.volumeDenials(ctx, checkPod, webhook.NSColdVolumeName)
+		if checkErr != nil {
+			return checkErr
+		}
+		for _, d := range denied {
+			// Standard login files are already omitted from the plan.
+			if !cachedirlayout.CredentialFile(d.Path) {
+				return errNSColdLogin
+			}
+		}
+		return nil
+	}
+	if err = check(); errors.Is(err, errNSColdLogin) {
+		log.Warn(errNSColdLogin)
+		return false, nil
+	} else if err != nil {
+		return true, err
+	}
 	// Quiet first: nothing changed within cachedirSettle (I5).
 	var before nsColdListing
 	for i := 0; ; i++ {
-		if before, err = listNSCold(src); err != nil {
-			return true, err
+		if before, err = listNSCold(ctx, src); err != nil {
+			return !errors.Is(err, cachedirlayout.ErrCredentialAlias), err
 		}
 		if before.quiet(time.Now().Add(-cachedirSettle)) {
 			break
@@ -771,9 +819,16 @@ func (c *criuAutoRestorer) captureNSColdRank(ctx context.Context, pod *corev1.Po
 	}
 	defer lockNSColdRank(key, ordinal)()
 	start := time.Now()
-	id, man, err := c.a.publishNSCold(src, key, ordinal, before, entries, webhook.NSColdSource{
-		Spec: webhook.NSColdSpecOf(pod, gpuContainerIndex(pod)), Engine: engine})
+	id, man, err := c.a.publishNSCold(ctx, src, key, ordinal, before, entries, webhook.NSColdSource{
+		Spec: webhook.NSColdSpecOf(pod, gpuContainerIndex(pod)), Engine: engine}, check)
 	switch {
+	case errors.Is(err, errNSColdLogin):
+		release()
+		log.Warn(errNSColdLogin)
+		return false, nil
+	case errors.Is(err, errCachedirRetry):
+		release()
+		return true, err
 	case errors.Is(err, errNSColdChanged):
 		release()
 		log.Info("CRIU fallback: the cold namespace cachedir changed while it was copied; nothing published, capturing on a later event")
@@ -819,7 +874,7 @@ func nsColdGenOf(id string) string {
 // the manifest, renames the directory to its content name (I3) and marks
 // it ready. It returns the capture's name, "" when there is no file to
 // capture. errNSColdChanged: nothing published.
-func (a *Agent) publishNSCold(src, key string, ordinal int, before nsColdListing, entries []fsaccess.Entry, source webhook.NSColdSource) (string, nsColdManifest, error) {
+func (a *Agent) publishNSCold(ctx context.Context, src, key string, ordinal int, before nsColdListing, entries []fsaccess.Entry, source webhook.NSColdSource, check func() error) (string, nsColdManifest, error) {
 	rnd := make([]byte, 8)
 	if _, err := rand.Read(rnd); err != nil {
 		return "", nsColdManifest{}, err
@@ -858,12 +913,17 @@ func (a *Agent) publishNSCold(src, key string, ordinal int, before nsColdListing
 		}
 		man.Entries = append(man.Entries, e)
 	}
-	after, err := listNSCold(src)
+	after, err := listNSCold(ctx, src)
 	if err != nil || !before.same(after) {
 		return "", man, errors.Join(errNSColdChanged, err)
 	}
 	if files == 0 {
 		return "", man, nil
+	}
+	// A launcher or child may have changed credentials while we copied.
+	// A denial here must discard the private copy before it becomes ready.
+	if checkErr := check(); checkErr != nil {
+		return "", man, checkErr
 	}
 	b, err := json.Marshal(man)
 	if err != nil {

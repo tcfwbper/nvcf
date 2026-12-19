@@ -24,7 +24,7 @@ func quietLog() *logrus.Logger {
 func served(t *testing.T, mode AuthMode, token, header, path string) (bool, int) {
 	t.Helper()
 	ran := false
-	guard := tokenGuard(mode, token, quietLog())
+	guard := tokenGuard(mode, token, quietLog(), nil)
 	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		ran = true
 		w.WriteHeader(http.StatusOK)
@@ -85,12 +85,12 @@ func TestTokenGuardPermissiveServesButCounts(t *testing.T) {
 }
 
 func TestTokenGuardDisabledInstallsNothing(t *testing.T) {
-	if g := tokenGuard(AuthDisabled, "tok", quietLog()); g != nil {
+	if g := tokenGuard(AuthDisabled, "tok", quietLog(), nil); g != nil {
 		t.Error("mode=disabled returned a middleware; caller should skip installing one")
 	}
 	// Permissive with no token could only log every request as
 	// unauthenticated, which is noise; skipping it is correct.
-	if g := tokenGuard(AuthPermissive, "", quietLog()); g != nil {
+	if g := tokenGuard(AuthPermissive, "", quietLog(), nil); g != nil {
 		t.Error("permissive with no token returned a middleware")
 	}
 }
@@ -100,7 +100,7 @@ func TestTokenGuardDisabledInstallsNothing(t *testing.T) {
 // unauthenticated -- a misconfiguration silently becoming an open API is the
 // exact failure this feature exists to prevent.
 func TestTokenGuardRequiredWithoutTokenDeniesAll(t *testing.T) {
-	g := tokenGuard(AuthRequired, "", quietLog())
+	g := tokenGuard(AuthRequired, "", quietLog(), nil)
 	if g == nil {
 		t.Fatal("mode=required with no token returned nil; the API would be served unauthenticated")
 	}

@@ -56,7 +56,7 @@ func (r *Reconciler) recoverExistingCapture(ctx context.Context, pod *corev1.Pod
 	if c == nil || c.Image == "" {
 		return ""
 	}
-	return r.findUsableCapture(ctx, c.Image, extractModelID(c), log)
+	return r.findUsableCapture(ctx, pod.Namespace, c.Image, extractModelID(c), log)
 }
 
 // findUsableCapture asks nvsnap-server whether a usable capture exists for
@@ -66,13 +66,14 @@ func (r *Reconciler) recoverExistingCapture(ctx context.Context, pod *corev1.Pod
 // short-circuit (recoverExistingCapture) and the controller's
 // pod-independent CFS sweep (SweepOnce) so both use one definition of
 // "usable".
-func (r *Reconciler) findUsableCapture(ctx context.Context, imageRef, modelID string, log logrus.FieldLogger) string {
-	if imageRef == "" {
+func (r *Reconciler) findUsableCapture(ctx context.Context, namespace, imageRef, modelID string, log logrus.FieldLogger) string {
+	if namespace == "" || imageRef == "" {
 		return ""
 	}
 	resp, err := r.NvSnapClient.LookupCheckpoints(ctx, nvsnap.LookupRequest{
-		ImageRef: imageRef,
-		ModelID:  modelID,
+		Namespace: namespace,
+		ImageRef:  imageRef,
+		ModelID:   modelID,
 	})
 	if err != nil {
 		log.WithError(err).Debug("recovery: lookup failed; proceeding with normal capture flow")

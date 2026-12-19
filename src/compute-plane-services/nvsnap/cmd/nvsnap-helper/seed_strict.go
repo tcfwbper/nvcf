@@ -31,6 +31,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/fsaccess"
 )
 
@@ -98,6 +99,10 @@ func strictSeed(from string, to *beneath, manifest, gen string, target fsaccess.
 	for _, e := range man.Entries {
 		if path.Clean(e.Path) != e.Path || strings.HasPrefix(e.Path, "../") || e.Path == ".." || path.IsAbs(e.Path) {
 			return 0, 0, fmt.Errorf("the manifest names %q", e.Path)
+		}
+		// A local capture may predate the agent's credential filter.
+		if cachedirlayout.CredentialFile(e.Path) {
+			return 0, 0, errors.New("credential in the compile-cache manifest")
 		}
 		byPath[e.Path] = e
 	}

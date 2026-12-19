@@ -41,6 +41,11 @@ metadata:
   labels:
     {{- include "nvsnap.agent.labels" . | nindent 4 }}
 rules:
+  # Resolve the agent IP only from ready pods of the current DaemonSet.
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    resourceNames: ["nvsnap-agent"]
+    verbs: ["get"]
   - apiGroups: [""]
     resources: ["pods"]
     # patch: the model volume controller un-pends readers once their
@@ -88,6 +93,12 @@ rules:
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get"]
+  {{- if and .Values.agent.replication.objectStore.provider .Values.agent.replication.objectStore.homeBucket }}
+  # Resolve a replica's destination when deployments use different names.
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["list"]
+  {{- end }}
   # Namespace capture v2 (agent.namespaceCapture,
   # docs/design/NAMESPACE-CAPTURE-V2.md). */scale (get): each member controller's replicas, compared
   # at capture and at restore; only the kinds in nscapture's

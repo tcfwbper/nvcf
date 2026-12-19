@@ -391,7 +391,6 @@ func failRecordUpdate(kc *k8sfake.Clientset) {
 }
 
 func failNamespaceRead(kc *k8sfake.Clientset) {
-	criuScopeCache.Delete("fn")
 	kc.PrependReactor("get", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewServiceUnavailable("apiserver unavailable")
 	})
@@ -509,7 +508,6 @@ func TestRestoreGroup_SupersededSuccessKeepsTheNewerAttempt(t *testing.T) {
 func TestRestoreGroup_UnreadableTenantScopeRetries(t *testing.T) {
 	c, kc, leader := groupFixture(t)
 	ctx := context.Background()
-	criuScopeCache.Delete("fn")
 	kc.PrependReactor("get", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewServiceUnavailable("apiserver unavailable")
 	})

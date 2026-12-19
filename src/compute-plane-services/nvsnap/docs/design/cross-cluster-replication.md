@@ -7,7 +7,33 @@ committed cachedir capture to the home bucket (`internal/agent/replication.go`
 /v1/replicate/{hash}`, `internal/agent/replication_pull.go`) and an elected
 auto-pull poller (`replication_poll.go`). Not built: S3, replication of CRIU
 checkpoints, and a pull from the restore fetch order (`EnsureLocal` tries L1
-to L3 only). The rest of this note is the proposal as written.
+to L3 only).
+
+**Bucket format and upgrades.** Each push stores the tree under
+`<hash>/<generation>/tree/` and publishes `<hash>/replica-v1.json` last.
+The record contains the manifest and a list of paths, sizes and SHA-256
+digests. Readers verify the listed generation before installing or copying
+it to another bucket. Upgrade participating clusters together and re-upload
+legacy captures from a verified local copy. A legacy bucket manifest alone
+cannot prove the tree finished uploading. Old and failed generations stay
+in the bucket. When reclaiming space, preserve the generation named by each
+commit and allow outstanding reads and writes to finish.
+
+**Import authorization.** Limit bucket writes to trusted replication agents.
+A remote manifest must record its namespace UID and the platform identity at
+capture time. The destination must have the same configured tenant label.
+When neither side has a tenant label, both must have the same nonempty
+function version. Supply `?namespace=<destination>` on the import POST to
+choose a deployment explicitly. Otherwise the importer prefers an authorized
+namespace with the original name, then looks for a unique authorized match
+by function version or, for tenant-only records, by tenant. Ambiguous
+matches require an explicit destination. The chart grants the agent namespace
+listing only when object store replication is configured.
+The importer keeps the source
+identity for audit and re-export, binds the local copy to the live namespace
+UID, and registers the importing node for cleanup.
+
+The rest of this note is the proposal as written.
 **Supersedes:** the custom `nvsnap-blobstore` CAS service (L4) as the durability/reach tier.
 **Related:** #18 (S3/GCS store), #46 (cross-cluster mobility), #163 (multi-zone L2), #171 (L2 too GCP-specific).
 

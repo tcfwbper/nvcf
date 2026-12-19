@@ -179,11 +179,11 @@ func TestModelVolumeController_RankOutsideTheEmptyDirIsNotServed(t *testing.T) {
 	r := mux.NewRouter()
 	r.HandleFunc("/v1/cache-rank/{key}/{ordinal}", c.ServeRank)
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/cache-rank/"+modelvolume.Key("cache://abc123")+"/0", nil))
+	r.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/cache-rank/"+modelvolume.Key(testCacheURI)+"/0", http.NoBody))
 	if w.Code != http.StatusForbidden {
 		t.Errorf("a rank outside its emptyDir is refused, got %d", w.Code)
 	}
-	if ranks, _, _, ok, err := c.groupRanks(context.Background(), "cache://abc123"); err != nil || ok || len(ranks) != 0 {
+	if ranks, _, _, ok, err := c.groupRanks(context.Background(), testCacheURI); err != nil || ok || len(ranks) != 0 {
 		t.Errorf("the rank is not a collection source: %v %v %v", ranks, ok, err)
 	}
 }
@@ -254,4 +254,41 @@ func TestModelVolumeController_StrandedPendingReaderReleased(t *testing.T) {
 	if _, err := kc.CoreV1().Pods("other-ns").Get(ctx, "stranded-0", metav1.GetOptions{}); err == nil {
 		t.Error("a reader pending on an identity nothing produces is released")
 	}
+}
+
+func TestModelVolumeController_CacheRanksRecheckTenant(t *testing.T) {
+	ctx := context.Background()
+	kc, cache, c := cacheController(t, "node-a")
+	c.init()
+	p := cacheFixture(t, kc, cache, "node-a", 0, 1, true)
+	p.Annotations[modelvolume.CacheRankReadyAnnotation] = "true"
+	uri := p.Annotations[cacheURIAnnotation]
+	check := func(allowed bool) {
+		t.Helper()
+		if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, ok, err := c.groupRanks(ctx, uri); err != nil || ok != allowed {
+			t.Errorf("group ranks allowed=%t want=%t err=%v", ok, allowed, err)
+		}
+		if !allowed {
+			r := mux.NewRouter()
+			r.HandleFunc("/v1/cache-rank/{key}/{ordinal}", c.ServeRank)
+			for _, suffix := range []string{"", "?stat=1"} {
+				w := httptest.NewRecorder()
+				r.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/cache-rank/"+modelvolume.Key(uri)+"/0"+suffix, http.NoBody))
+				if w.Code != http.StatusNotFound {
+					t.Errorf("foreign rank was selected: HTTP %d", w.Code)
+				}
+			}
+		}
+	}
+	check(true)
+	// Reassign the namespace. A rank with a valid model in its new
+	// tenant cannot keep collecting for the original cache owner.
+	otherTenant(kc, p.Namespace)
+	check(false)
+	p.Annotations[modelvolume.IdentityAnnotation] = modelvolume.ScopedURI("tenant:"+testTenantLabel+"=t2", "model")
+	p.Labels[modelvolume.IdentityLabel] = modelvolume.Key(p.Annotations[modelvolume.IdentityAnnotation])
+	check(false)
 }

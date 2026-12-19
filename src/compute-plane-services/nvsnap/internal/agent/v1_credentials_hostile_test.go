@@ -339,6 +339,14 @@ var hostileCases = map[string]struct {
 		},
 		refused: true,
 	},
+	"launcher consumed a Secret credential path before exec": {
+		env:  []corev1.EnvVar{{Name: "HF_TOKEN_PATH", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "path"}}}},
+		proc: []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor"},
+		lay: func(t *testing.T, vol string) {
+			plant(t, filepath.Join(vol, "cache", "torchinductor", "login.bin"), hostileToken)
+		},
+		refused: true,
+	},
 	"NGC_API_KEY from a Secret": {
 		env:  []corev1.EnvVar{{Name: "NGC_API_KEY", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "key"}}}},
 		proc: []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor", "NGC_API_KEY=nvapi-not-a-path"},

@@ -457,6 +457,8 @@ type Agent struct {
 	// pre-nvsnap#63 era, the CRIU path does NOT promote into this
 	// backend — that's what l2Backend is for now.
 	captureBackend checkpointstore.Backend
+	localCaptures  *checkpointstore.Local
+	captureFetchMu sync.RWMutex // exclude retirement while a peer fetch publishes
 
 	// l2Backend is the per-capture PVC backend (PerCapturePVCBackend,
 	// nvsnap#63) that the CRIU path promotes its hostPath dump into.
@@ -788,6 +790,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		// Completes writer volumes and binds them into pending readers on
 		// this node (docs/design/helm-shared-model-volume.md).
 		mvc := &ModelVolumeController{
+			peerURL:           a.peerAgentURL,
 			Kube:              a.kubeClient,
 			Provisioner:       a.modelVolume,
 			Minter:            a.modelMinter,
@@ -1008,7 +1011,7 @@ func (a *Agent) newRouter() *mux.Router {
 	// {id} with 400 before the caller is authenticated, telling an
 	// unauthenticated client which routes exist and how their variables are
 	// shaped. Authenticate, then validate.
-	if guard := tokenGuard(a.config.AuthMode, a.config.AuthToken, a.log); guard != nil {
+	if guard := tokenGuard(a.config.AuthMode, a.config.AuthToken, a.log, a.checkMountPrep); guard != nil {
 		router.Use(guard)
 		a.log.WithField("mode", a.config.AuthMode).Info("Agent API authentication enabled")
 	} else {
@@ -1105,6 +1108,7 @@ func (a *Agent) newRouter() *mux.Router {
 	// EnsureCaptureLocal (capture_cascade.go) drives these from a peer
 	// agent when the in-agent admission webhook resolves a hash that
 	// landed on a different node than the one answering the webhook.
+	router.HandleFunc("/v1/captures/{hash}", a.retireCaptureHandler).Methods("DELETE")
 	router.HandleFunc("/v1/captures/{hash}/manifest", a.captureManifestHandler).Methods("GET")
 	router.HandleFunc("/v1/captures/{hash}/file", a.captureFileHandler).Methods("GET")
 	// Rootfs cascade fan-out trigger (GH #114). The CRIU sibling
@@ -1169,6 +1173,10 @@ func (a *Agent) listCheckpointsHandler(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		// Old metadata may contain raw argv, including credentials.
+		if info, ok := metadata["catalogInfo"].(map[string]any); ok {
+			delete(info, "engineFlags")
+		}
 		// Add directory size if not in metadata
 		if _, ok := metadata["checkpointSize"]; !ok {
 			dirPath := filepath.Join(a.config.CheckpointDir, entry.Name())

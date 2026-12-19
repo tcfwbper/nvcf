@@ -2054,3 +2054,60 @@ func TestNoteGroupWriteCapsTokensOutsideTheRetryWindow(t *testing.T) {
 		t.Errorf("%d tokens kept, want every live one", n)
 	}
 }
+
+func TestWriteRegistrationsWaitsForDrainingWorker(t *testing.T) {
+	ctx := t.Context()
+	source := kubeRank("a", "w-src", "src", "10.0.0.1", "kubernetes")
+	cr := workerCR("a", "w-src", "w-src", "src", true, workerSpec("10.0.0.1"))
+	record, recordErr := (&Agent{kubeClient: noServices(), dynClient: fakeDyn(cr)}).recordRegistrations(ctx, []*corev1.Pod{source})
+	if recordErr != nil {
+		t.Fatal(recordErr)
+	}
+	one := kubeRank("b", "w-one", "u1", "10.0.0.2", "kubernetes")
+	two := kubeRank("b", "w-two", "u2", "10.0.0.3", "kubernetes")
+	one.Status.Phase = corev1.PodRunning
+	kc := k8sfake.NewSimpleClientset(one, two)
+	a := &Agent{kubeClient: kc, dynClient: fakeDyn()}
+	publish := func(p *corev1.Pod) error {
+		pending, err := a.writeRegistrations(ctx, "attempt-"+p.Name, record, []*corev1.Pod{p})
+		if err != nil {
+			return err
+		}
+		return a.writeRestoredRegistrations(ctx, pending)
+	}
+	if err := publish(one); err != nil {
+		t.Fatal(err)
+	}
+	if err := publish(two); err == nil {
+		t.Fatal("control: duplicate unexpectedly accepted before termination")
+	}
+	// The owner still runs and serves during its grace period.
+	deadline := metav1.NewTime(time.Now().Add(2 * time.Minute))
+	one.DeletionTimestamp = &deadline
+	if _, err := kc.CoreV1().Pods("b").Update(ctx, one, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := publish(two); err == nil {
+		t.Fatal("published duplicate endpoints during termination grace")
+	}
+	// Garbage collection may remove the claim before the still-live
+	// registration. The route must independently prevent takeover.
+	claims, listErr := kc.CoreV1().ConfigMaps("b").List(ctx, metav1.ListOptions{})
+	if listErr != nil || len(claims.Items) != 1 {
+		t.Fatalf("expected one instance claim: %v", listErr)
+	}
+	if err := kc.CoreV1().ConfigMaps("b").Delete(ctx, claims.Items[0].Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := publish(two); err == nil {
+		t.Fatal("ignored a draining worker's live registration")
+	}
+	// Confirmed termination frees the ID even before garbage collection.
+	one.Status.Phase = corev1.PodSucceeded
+	if _, err := kc.CoreV1().Pods("b").UpdateStatus(ctx, one, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := publish(two); err != nil {
+		t.Fatalf("blocked after termination: %v", err)
+	}
+}

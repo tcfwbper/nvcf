@@ -643,6 +643,26 @@ func TestReconcileMissingFunctionVersionAnnotation(t *testing.T) {
 	}
 }
 
+// Hook A marks a cold pod before the admission webhook assigns it to
+// namespace capture. Hook B must not initiate a second, single-pod capture.
+func TestReconcileSkipsNamespaceCapture(t *testing.T) {
+	pod := inferencePod("p1", "ns1", "fv-1")
+	pod.Annotations["nvsnap.io/ns-fingerprint"] = "slot"
+	dyn := newFakeDynamic()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		t.Errorf("unexpected %s %s for a namespace capture", req.Method, req.URL)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	r := newTestReconciler(t, pod, srv, dyn)
+	if err := r.Reconcile(t.Context(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if len(dyn.Actions()) != 0 {
+		t.Fatal("namespace capture should not touch single-pod function state")
+	}
+}
+
 func TestReconcileSkipsWhenAnnotationAbsent(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "ns1"}}
 	nvsnapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

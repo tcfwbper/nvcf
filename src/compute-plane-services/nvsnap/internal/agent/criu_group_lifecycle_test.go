@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -395,6 +396,99 @@ func TestLookupCRIUGroupFor_VerifyingOnlyItsNamespace(t *testing.T) {
 	}
 }
 
+// A node can lose a race to every other peer before recording its epoch.
+// Advance the live resourceVersion between each GET and PUT to force that
+// order, then either let the last node through or supersede its dispatch.
+func TestCheckpointCaptureParticipationConflicts(t *testing.T) {
+	t.Setenv("NVSNAP_DISABLE_CUDA", "false")
+	// LeaveOut can exclude the driver from the plan, leaving all 64
+	// participants to write. Make the last one lose 63 consecutive races.
+	const size = 64
+	const requestDelay = 50 * time.Millisecond
+	members := make([]captureMember, size)
+	for i := range members {
+		id := strconv.Itoa(i)
+		members[i] = captureMember{Name: "rank-" + id, UID: types.UID("uid-" + id), Node: "node-" + id}
+	}
+	encoded, err := json.Marshal(members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := members[size-1]
+	for _, tc := range []struct {
+		name, replace string
+		timeout       time.Duration
+	}{
+		{name: "all peers"},
+		{name: "new claim", replace: nsClaimKey},
+		{name: "new session", replace: captureDispatchKey},
+		{name: "deadline during conflict wait", timeout: 2*requestDelay + 5*time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "nvsnap-system", Name: criuGroupConfigMapName("k1")},
+					Data: map[string]string{"state": criuGroupStateCapturing, "source": "fn/" + members[0].Name,
+						captureMembersKey: string(encoded), captureDriverKey: "driver-outside-plan", captureDriverEpochKey: "driver",
+						nsClaimKey: "claim", captureDispatchKey: "session"}}
+				kc := fake.NewSimpleClientset(cm)
+				casConfigMaps(kc)
+				writes := 0
+				kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+					writes++
+					if writes < size {
+						cm.ResourceVersion = strconv.Itoa(writes)
+						cm.Data[captureEpochPrefix+strconv.Itoa(writes-1)] = "peer"
+						if tc.replace != "" && writes == size-1 {
+							cm.Data[tc.replace] = "replacement"
+						}
+						if err := kc.Tracker().Update(configMapsGVR, cm, cm.Namespace); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return false, nil, nil
+				})
+				slowConfigMaps(kc, requestDelay)
+				a := &Agent{runtime: uidRuntime{uid: string(last.UID)}, kubeClient: kc, config: Config{NodeName: last.Node}, log: quietLog()}
+				req := CheckpointRequest{Namespace: "fn", PodName: last.Name, SourcePodUID: string(last.UID), CapturePath: capturePathCRIU,
+					Recovery: &captureDispatch{Key: "k1", Claim: "claim"}, GroupFreeze: true,
+					GPUShareFabricSession: "session", GPUShareGroupSize: size, GPUShareGroupIndex: size - 1}
+				ctx := t.Context()
+				if tc.timeout != 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.timeout)
+					defer cancel()
+				}
+				start := time.Now()
+				_, err := a.Checkpoint(ctx, req)
+				elapsed := time.Since(start)
+				data := groupData(t, kc)
+				epoch := data[captureEpochPrefix+strconv.Itoa(size-1)]
+				if tc.timeout != 0 {
+					if writes != 1 || epoch != "" || elapsed != tc.timeout || err == nil || !strings.Contains(err.Error(), "record capture participation") {
+						t.Fatalf("cancelled after %v: writes=%d epoch=%q err=%v", elapsed, writes, epoch, err)
+					}
+					return
+				}
+				if tc.replace != "" {
+					if writes != size-1 || epoch != "" || err == nil || !strings.Contains(err.Error(), "capture claim, participant or session changed") {
+						t.Fatalf("superseded capture: writes=%d epoch=%q err=%v", writes, epoch, err)
+					}
+					return
+				}
+				// uidRuntime has PID 0, so the first preflight after acceptance fails.
+				if writes != size || epoch != a.markerEpoch() || elapsed >= groupRecordWriteTimeout || err == nil || !strings.Contains(err.Error(), "cannot list the container's processes") {
+					t.Fatalf("after %v: writes=%d epoch=%q err=%v", elapsed, writes, epoch, err)
+				}
+				for i := 0; i < size-1; i++ {
+					if data[captureEpochPrefix+strconv.Itoa(i)] != "peer" {
+						t.Fatalf("lost epoch for peer %d", i)
+					}
+				}
+			})
+		})
+	}
+}
+
 // An agent restarted during a capture of an instance with a rank on its
 // node fails the capture and replaces the instance; captures elsewhere and
 // captures begun since it started are left alone.
@@ -404,11 +498,24 @@ func TestRecoverInterruptedCaptures(t *testing.T) {
 	c := a.criuRestorer()
 	ctx := context.Background()
 	started := time.Now()
-	rec := func(key, source string, at time.Time) {
-		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key), Namespace: "nvsnap-system",
-			Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}},
-			Data: map[string]string{"state": "capturing", "source": source, "startedAt": at.UTC().Format(time.RFC3339)}}
-		if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Create(ctx, cm, metav1.CreateOptions{}); err != nil {
+	rec := func(key string, at time.Time, names ...string) {
+		pods := make([]*corev1.Pod, 0, len(names))
+		for _, name := range names {
+			p, err := kc.CoreV1().Pods("fn").Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pods = append(pods, p)
+		}
+		driver := &Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: pods[0].Spec.NodeName}}
+		cm, err := driver.criuRestorer().claimCapture(ctx, key, 0, pods)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cm.Data["startedAt"] = at.UTC().Format(time.RFC3339Nano)
+		cm.Data[captureDispatchKey] = "session"
+		cm.Data[captureEpochPrefix+"1"] = "previous-agent"
+		if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -423,9 +530,9 @@ func TestRecoverInterruptedCaptures(t *testing.T) {
 	pod("here-1", "sts-a", "n1") // a rank on this node
 	pod("away-0", "sts-b", "n3")
 	pod("new-0", "sts-c", "n1")
-	rec("here", "fn/here-0", started.Add(-time.Minute))
-	rec("away", "fn/away-0", started.Add(-time.Minute))
-	rec("new", "fn/new-0", started.Add(time.Minute))
+	rec("here", started.Add(-time.Minute), "here-0", "here-1")
+	rec("away", started.Add(-time.Minute), "away-0")
+	rec("new", started.Add(time.Minute), "new-0")
 	c.recoverInterruptedCaptures(ctx, started)
 
 	left := map[string]bool{}
@@ -543,6 +650,10 @@ func TestReplaceCollidingReleasesTheCompanionsSlot(t *testing.T) {
 // on this node and their capture records.
 func vouchCRIU(t *testing.T, c *criuAutoRestorer, ns string, instance bool, ids ...string) {
 	t.Helper()
+	scope, err := c.a.criuGroupScope(t.Context(), ns)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if c.a.config.CheckpointDir == "" {
 		c.a.config.CheckpointDir = t.TempDir()
 	}
@@ -563,7 +674,7 @@ func vouchCRIU(t *testing.T, c *criuAutoRestorer, ns string, instance bool, ids 
 		if err := os.WriteFile(filepath.Join(c.a.config.CheckpointDir, id, "metadata.json"), b, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		meta := map[string]string{"engine": "criu", "checkpoint_id": id, checkpointstore.CRIUScopeMetaKey: criuScopeOf(ns, nil)}
+		meta := map[string]string{"engine": "criu", "checkpoint_id": id, checkpointstore.CRIUScopeMetaKey: scope}
 		if instance {
 			meta[checkpointstore.InstanceCaptureMetaKey] = "true"
 		}
@@ -579,7 +690,11 @@ func vouchCRIU(t *testing.T, c *criuAutoRestorer, ns string, instance bool, ids 
 // in configuration does.
 func aliasGroup(t *testing.T, kc *fake.Clientset, uri, ns, key string) {
 	t.Helper()
-	own := criuGroupKey(uri, criuScopeOf(ns, nil))
+	scope, err := (&Agent{kubeClient: kc}).criuGroupScope(t.Context(), ns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := criuGroupKey(uri, scope)
 	if own == key {
 		return
 	}
@@ -1191,5 +1306,337 @@ func TestLookupCRIUGroup_SaysWhyAStalledRecordIsNotUsed(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "stalled") {
 		t.Errorf("no reason:\n%s", logs.String())
+	}
+}
+
+func TestInterruptedCaptureFencesRecovery(t *testing.T) {
+	for _, mode := range []string{"recycled", "completed", "superseded", "new", "transient", "no-identities", "control"} {
+		t.Run(mode, func(t *testing.T) {
+			noServiceAccount(t)
+			ctx := t.Context()
+			a := &Agent{log: quietLog(), config: Config{NodeName: "n1"}}
+			p := stsRank("kimi-0", "0", "1", "owner", true)
+			p.Spec.NodeName = "n1"
+			kc := fake.NewSimpleClientset(&p)
+			a.kubeClient = kc
+			c := a.criuRestorer()
+			// Install fake reactors before claimCapture starts nameRecordLater.
+			switch mode {
+			case "completed", "superseded":
+				kc.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+					configMaps := corev1.SchemeGroupVersion.WithResource("configmaps")
+					obj, getErr := kc.Tracker().Get(configMaps, a.criuFailedNamespace(), criuGroupConfigMapName("k1"))
+					if getErr != nil {
+						return true, nil, getErr
+					}
+					newer := obj.(*corev1.ConfigMap).DeepCopy()
+					if mode == "completed" {
+						newer.Data["state"] = criuGroupStateComplete
+					} else {
+						newer.Data[nsClaimKey] = "another"
+					}
+					if err := kc.Tracker().Update(configMaps, newer, a.criuFailedNamespace()); err != nil {
+						return true, nil, err
+					}
+					return false, nil, nil
+				})
+			case "transient":
+				setDeleteRetry(t, time.Millisecond, time.Millisecond, time.Second)
+				remaining := 5
+				kc.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if remaining > 0 {
+						remaining--
+						return true, nil, apierrors.NewServiceUnavailable("read interrupted")
+					}
+					return false, nil, nil
+				})
+			}
+			rec, err := c.claimCapture(ctx, "k1", 0, []*corev1.Pod{&p})
+			if err != nil {
+				t.Fatal(err)
+			}
+			started, err := time.Parse(time.RFC3339Nano, rec.Data["startedAt"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			started = started.Add(time.Nanosecond)
+			cm := kc.CoreV1().ConfigMaps(a.criuFailedNamespace())
+			switch mode {
+			case "new":
+				started = started.Add(-2 * time.Nanosecond)
+			case "recycled":
+				replacement := p.DeepCopy()
+				replacement.UID = "other"
+				if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, replacement, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case "no-identities":
+				delete(rec.Data, captureMembersKey)
+				if _, err := cm.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+
+			}
+			c.recoverInterruptedCaptures(ctx, started)
+			left := remainingPods(t, kc)
+			if (len(left) == 0) != (mode == "control" || mode == "transient") {
+				t.Fatalf("members left %v", left)
+			}
+		})
+	}
+}
+
+// A claim for tests of takeover policy without starting a capture.
+func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv int, leader *corev1.Pod, size int, replaceIf ...func(map[string]string) bool) (*corev1.ConfigMap, error) {
+	return c.takeGroupRecord(ctx, key, drv, leader, size, nil, replaceIf...)
+}
+
+func TestFollowerRecoversAfterColdLeader(t *testing.T) {
+	for _, mode := range []string{"cold", "missing", "young", "running", "live-claim", "live-lease", "changed", "failed", "recaptured", "other-scope", "working", "inspect-failed"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			c, kc, leader, _ := kubeGroupRestoreFixture(t)
+			pods := kc.CoreV1().Pods(leader.Namespace)
+			follower, err := pods.Get(ctx, "kimi-1", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.a.config.NodeName = follower.Spec.NodeName
+			follower.Spec.Containers[1].Command = []string{webhook.IdleBin}
+			follower.Spec.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: webhook.CRIURestoredCondition}}
+			follower.CreationTimestamp = metav1.NewTime(time.Now().Add(-3 * time.Hour))
+			switch mode {
+			case "failed":
+				setRecord(t, kc, map[string]string{"state": criuGroupStateRestoreFailed})
+			case "recaptured":
+				setRecord(t, kc, map[string]string{"checkpoint.1": "replacement"})
+			case "working", "inspect-failed":
+				old := podRunsWorkload
+				t.Cleanup(func() { podRunsWorkload = old })
+				podRunsWorkload = func(context.Context, *Agent, *corev1.Pod, string) (bool, bool, error) {
+					if mode == "working" {
+						return true, true, nil
+					}
+					return false, true, errors.New("inspection failed")
+				}
+			case "other-scope":
+				follower.Annotations[cacheURIAnnotation] = "cache://other"
+			}
+			if mode == "young" {
+				follower.CreationTimestamp = metav1.Now()
+			}
+			if mode == "live-lease" {
+				setRecord(t, kc, map[string]string{groupAttemptKey(leader): "in-flight", leaseKey("in-flight"): leaseValue()})
+			}
+			if mode == "live-claim" {
+				follower.Annotations[restoreClaimAnnotation] = claimChosen + " live"
+				c.runningTokens.Store("live", struct{}{})
+			}
+			if follower, err = pods.Update(ctx, follower, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "missing" {
+				if err = pods.Delete(ctx, leader.Name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			} else if mode != "running" {
+				delete(leader.Annotations, webhook.CRIUGroupAnnotation)
+				delete(leader.Annotations, webhook.CRIURestoreAnnotation)
+				if _, err = pods.Update(ctx, leader, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "changed" {
+				live := follower.DeepCopy()
+				live.Annotations[webhook.CRIURestoredAnnotation] = "already"
+				if _, err = pods.Update(ctx, live, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "failed" || mode == "recaptured" || mode == "other-scope" {
+				c.consider(ctx, follower)
+			} else {
+				c.considerGroupRestore(ctx, follower)
+			}
+			_, err = pods.Get(ctx, follower.Name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) != (mode == "cold" || mode == "missing" || mode == "failed" || mode == "recaptured") {
+				t.Errorf("follower read: %v", err)
+			}
+			if mode == "cold" || mode == "missing" {
+				g, ok := parseCRIUGroup("k1", groupData(t, kc))
+				if !ok || !g.ColdUntil[groupAttemptKey(follower)].After(time.Now()) {
+					t.Fatal("replacement can be admitted as another idle follower")
+				}
+				if admit, why := c.a.criuGroupAdmits(ctx, follower, g); admit || !strings.Contains(why, "without a restore leader") {
+					t.Fatalf("orphan admission: %v %s", admit, why)
+				}
+				for _, act := range kc.Actions() {
+					if act.GetVerb() == "delete" && act.(k8stesting.DeleteAction).GetName() == follower.Name {
+						pre := act.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+						if pre == nil || pre.UID == nil || *pre.UID != follower.UID || pre.ResourceVersion == nil || *pre.ResourceVersion != follower.ResourceVersion {
+							t.Error("delete omitted a precondition")
+						}
+					}
+				}
+			}
+			if mode != "missing" {
+				if _, err := pods.Get(ctx, leader.Name, metav1.GetOptions{}); err != nil {
+					t.Errorf("leader touched: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestInterruptedCaptureResumesCleanup(t *testing.T) {
+	noServiceAccount(t)
+	ctx := t.Context()
+	p0 := stsRank("kimi-0", "0", "2", "owner", true)
+	p1 := stsRank("kimi-1", "1", "2", "owner", true)
+	p0.Spec.NodeName, p1.Spec.NodeName = "n1", "n2"
+	kc := fake.NewSimpleClientset(&p0, &p1)
+	restart := func() *criuAutoRestorer {
+		return (&Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: "n1"}}).criuRestorer()
+	}
+	// claimCapture starts an asynchronous lookup on this client. Fake
+	// reactors must be in place before that goroutine can run.
+	// The first agent fails the record, deletes one member and is
+	// interrupted while reading the second.
+	once := true
+	kc.PrependReactor("get", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if once && a.(k8stesting.GetAction).GetName() == p1.Name {
+			once = false
+			return true, nil, apierrors.NewBadRequest("read interrupted")
+		}
+		return false, nil, nil
+	})
+	// Exercise the asynchronous lookup on repeated race-detector runs.
+	recordNamed.Delete(criuGroupConfigMapName("k1"))
+	c := restart()
+	if _, err := c.claimCapture(ctx, "k1", 0, []*corev1.Pod{&p0, &p1}); err != nil {
+		t.Fatal(err)
+	}
+	c.recoverInterruptedCaptures(ctx, time.Now())
+	if left := remainingPods(t, kc); !slices.Equal(left, []string{p1.Name}) || groupData(t, kc)["state"] != criuGroupStateFailed {
+		t.Fatalf("first interruption left %v", left)
+	}
+	p0.UID = "new"
+	if _, err := kc.CoreV1().Pods(p0.Namespace).Create(ctx, &p0, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// During a rollout the next agent would normally be allowed to
+	// take over the failed capture, losing the unfinished cleanup.
+	setRecord(t, kc, map[string]string{groupAgentBundleKey: "old"})
+	if record, err := restart().claimCapture(ctx, "k1", 0, []*corev1.Pod{&p0}); record != nil || err == nil {
+		t.Fatal("new bundle took the record before cleanup completed")
+	}
+	restart().recoverInterruptedCaptures(ctx, time.Now())
+	if left := remainingPods(t, kc); !slices.Equal(left, []string{p0.Name}) || groupData(t, kc)[captureMembersKey] != "" {
+		t.Fatalf("cleanup after second restart left %v, record %v", left, groupData(t, kc))
+	}
+	if record, err := restart().claimCapture(ctx, "k1", 0, []*corev1.Pod{&p0}); err != nil || record == nil {
+		t.Fatalf("new bundle cannot capture after cleanup: %v", err)
+	}
+}
+
+// A failed recovery survives the startup retry budget. Even if the
+// original node has since gone, the next sweep can finish the exact
+// claim, protecting a replacement with the same name.
+func TestInterruptedCaptureSweepRetriesPendingCleanup(t *testing.T) {
+	noServiceAccount(t)
+	setDeleteRetry(t, time.Millisecond, 2*time.Millisecond, 40*time.Millisecond)
+	ctx := t.Context()
+	p, q := stsRank("kimi-0", "0", "2", "owner", true), stsRank("kimi-1", "1", "2", "owner", true)
+	p.Spec.NodeName, q.Spec.NodeName = "gpu1", "gpu2"
+	kc := fake.NewSimpleClientset(&p, &q)
+	down := true
+	kc.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if down {
+			return true, nil, apierrors.NewServiceUnavailable("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	driver := (&Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: "gpu1"}}).criuRestorer()
+	if _, err := driver.claimCapture(ctx, "k1", 0, []*corev1.Pod{&p, &q}); err != nil {
+		t.Fatal(err)
+	}
+	driver.resolveAbandonedVerifies(ctx, time.Now())
+	if got := groupData(t, kc)["state"]; got != criuGroupStateCapturing {
+		t.Fatalf("sweep interrupted a live capture: %s", got)
+	}
+	driver.recoverInterruptedCaptures(ctx, time.Now())
+	down = false
+	if !pendingCaptureCleanup(groupData(t, kc)) {
+		t.Fatal("cleanup marker lost during outage")
+	}
+	p.UID = "new"
+	if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, &p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	setRecord(t, kc, map[string]string{groupAgentBundleKey: "old"})
+	sweeper := (&Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: "gpu3"}}).criuRestorer()
+	sweeper.resolveAbandonedVerifies(ctx, time.Now())
+	if left := remainingPods(t, kc); !slices.Equal(left, []string{p.Name}) || pendingCaptureCleanup(groupData(t, kc)) {
+		t.Fatalf("sweep left pods %v, record %v", left, groupData(t, kc))
+	}
+	if record, err := sweeper.claimCapture(ctx, "k1", 0, []*corev1.Pod{&p}); err != nil || record == nil {
+		t.Fatalf("another bundle cannot claim after recovery: %v", err)
+	}
+}
+
+// LeaveOut can remove the driver from the plan without changing who
+// owns the claim. The first kept rank has not accepted any work yet.
+func TestInterruptedCaptureTrimmedDriver(t *testing.T) {
+	noServiceAccount(t)
+	ctx := t.Context()
+	p := stsRank("kimi-0", "0", "1", "owner", true)
+	p.Spec.NodeName = "gpu1"
+	kc := fake.NewSimpleClientset(&p)
+	node := func(name string) *criuAutoRestorer {
+		return (&Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: name}}).criuRestorer()
+	}
+	if _, err := node("driver").claimCapture(ctx, "k1", 0, []*corev1.Pod{&p}); err != nil {
+		t.Fatal(err)
+	}
+	node("gpu1").recoverInterruptedCaptures(ctx, time.Now())
+	if len(remainingPods(t, kc)) != 1 {
+		t.Fatal("a restart of the first kept rank before dispatch lost the claim")
+	}
+	node("driver").recoverInterruptedCaptures(ctx, time.Now())
+	if len(remainingPods(t, kc)) != 0 {
+		t.Fatal("the original driver could not recover its claim")
+	}
+}
+
+func TestInterruptedCaptureSweepAfterFailedTransition(t *testing.T) {
+	noServiceAccount(t)
+	ctx := t.Context()
+	p := stsRank("kimi-0", "0", "1", "owner", true)
+	p.Spec.NodeName = "gpu1"
+	kc := fake.NewSimpleClientset(&p)
+	down := true
+	kc.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		cm := action.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+		if pendingCaptureCleanup(cm.Data) && down {
+			return true, nil, apierrors.NewServiceUnavailable("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	driver := (&Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: "gpu1"}}).criuRestorer()
+	if _, err := driver.claimCapture(ctx, "k1", 0, []*corev1.Pod{&p}); err != nil {
+		t.Fatal(err)
+	}
+	restarted := (&Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: "gpu1"}}).criuRestorer()
+	restarted.watchStart = time.Now()
+	short, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	restarted.recoverInterruptedCaptures(short, restarted.watchStart)
+	cancel()
+	down = false
+	if len(remainingPods(t, kc)) != 1 || groupData(t, kc)["state"] != criuGroupStateCapturing {
+		t.Fatal("a failed transition deleted a member")
+	}
+	restarted.resolveAbandonedVerifies(ctx, time.Now())
+	if len(remainingPods(t, kc)) != 0 || groupData(t, kc)["state"] != criuGroupStateFailed {
+		t.Fatal("the first sweep after API recovery did not retry the interrupted claim")
 	}
 }

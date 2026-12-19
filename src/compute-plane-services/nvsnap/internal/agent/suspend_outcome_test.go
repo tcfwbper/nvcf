@@ -58,7 +58,7 @@ func TestSuspendFailure(t *testing.T) {
 func stubTool(t *testing.T, fn func(ctx context.Context, args []string) (string, error)) {
 	t.Helper()
 	prev := gpushareToolRun
-	gpushareToolRun = func(ctx context.Context, _ int, _ []string, _ time.Duration, args ...string) (string, error) {
+	gpushareToolRun = func(ctx context.Context, _ gpuToolTarget, _ []string, _ time.Duration, args ...string) (string, error) {
 		return fn(ctx, args)
 	}
 	t.Cleanup(func() { gpushareToolRun = prev })

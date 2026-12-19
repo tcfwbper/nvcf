@@ -31,15 +31,6 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 )
 
-// AgentTokenSecretName / AgentTokenSecretKey locate the shared agent API
-// bearer token (GH #486). The chart creates this Secret only when auth is
-// enabled, so every reference to it is marked optional -- a pod admitted
-// before the operator turns auth on must still start.
-const (
-	AgentTokenSecretName = "nvsnap-agent-token"
-	AgentTokenSecretKey  = "token"
-)
-
 const (
 	// MountPrepContainerName is the canonical name of the injected
 	// init container; surfaces in `kubectl describe pod` and logs.
@@ -90,12 +81,6 @@ func (m *Mutator) emitMountPrepInitContainer(
 	// binding hostPort. AgentBaseURL replaces it with the
 	// internalTrafficPolicy:Local Service under pod networking, which routes
 	// to the node-local endpoint with no node-wide listener (GH #490).
-	// Addressable true for the Secret's Optional field. Inlined rather than
-	// pulling in k8s.io/utils/ptr for a single call: bazel enforces strict
-	// deps, so one import here means a new external dependency in the build
-	// graph for something the language expresses in a line.
-	secretOptional := true
-
 	agentURL := fmt.Sprintf("http://$(NVSNAP_HOST_IP):%d", agentPort)
 	if m.AgentBaseURL != "" {
 		agentURL = strings.TrimRight(m.AgentBaseURL, "/")
@@ -119,16 +104,6 @@ func (m *Mutator) emitMountPrepInitContainer(
 			{Name: "NVSNAP_CAPTURE_NODE", Value: captureNode},
 			{Name: "NVSNAP_PREP_MOUNTS", Value: string(mountsJSON)},
 			{Name: "NVSNAP_PREP_DEADLINE", Value: MountPrepDeadline},
-			// Optional: the Secret only exists once the operator enables
-			// auth, so the reference is marked optional and the init
-			// container simply sends no header until then (GH #486).
-			{Name: "NVSNAP_AGENT_TOKEN", ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{Name: AgentTokenSecretName},
-					Key:                  AgentTokenSecretKey,
-					Optional:             &secretOptional,
-				},
-			}},
 		},
 		Resources: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{
@@ -142,6 +117,20 @@ func (m *Mutator) emitMountPrepInitContainer(
 		},
 	}
 
+	if m.SignMountPrep != nil {
+		token, err := m.SignMountPrep(pod, podUID, captureHash, captureNode, initMounts)
+		if err != nil {
+			return err
+		}
+		if token == "" {
+			return fmt.Errorf("missing mount-prep credential")
+		}
+		c.Env = append(c.Env,
+			corev1.EnvVar{Name: "NVSNAP_PREP_TOKEN", Value: token},
+			corev1.EnvVar{Name: "NVSNAP_PREP_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
+			corev1.EnvVar{Name: "NVSNAP_PREP_UID", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.uid"}}},
+		)
+	}
 	*patches = appendInits(pod, *patches, c)
 	return nil
 }

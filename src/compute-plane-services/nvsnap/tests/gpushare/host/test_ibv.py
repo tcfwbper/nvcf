@@ -260,9 +260,32 @@ int fake_qp_sgid(struct ibv_qp *q) { return ((struct fqp *)q)->sgid; }
 
 static void push(struct fcq *c, struct ibv_wc w) { if (c->n < 256) c->q[c->n++] = w; }
 
+/* Complete a posted receive during the next drain. With a marker error,
+ * put that marker at a chosen position in the destructive poll. */
+static struct fqp *finish;
+static int marker_at;
+void fake_drain(struct ibv_qp *q, int at) { finish = (struct fqp *)q; marker_at = at; }
+
 static int poll_cq(struct ibv_cq *cq, int n, struct ibv_wc *wc)
 {
     struct fcq *c = (struct fcq *)cq;
+    if (finish) {
+        if (finish->nr != 1 || finish->q.recv_cq != cq) abort();
+        struct ibv_wc w = { .wr_id = finish->r[0].wr_id, .qp_num = finish->q.qp_num,
+                            .status = marker_at < 0 ? IBV_WC_WR_FLUSH_ERR : IBV_WC_SUCCESS,
+                            .opcode = IBV_WC_RECV_RDMA_WITH_IMM };
+        finish->nr--;
+        if (marker_at < 0) finish->q.state = IBV_QPS_ERR;
+        push(c, w);
+        if (marker_at >= 0) {
+            if (c->n != 3 || n < 3 || c->q[0].wr_id != 0x6e76736e61706962ULL) abort();
+            struct ibv_wc marker = c->q[0];
+            marker.status = IBV_WC_RETRY_EXC_ERR;
+            memmove(c->q, c->q + 1, marker_at * sizeof(marker));
+            c->q[marker_at] = marker;
+        }
+        finish = NULL;
+    }
     int k = c->n < n ? c->n : n;
     memcpy(wc, c->q, k * sizeof(*wc));
     memmove(c->q, c->q + k, (c->n - k) * sizeof(*wc));
@@ -750,6 +773,7 @@ int main(int argc, char **argv)
             /* A receive on b, posted now, completed by the write after the suspend. */
             struct ibv_recv_wr rw = { .wr_id = 40 + round }, *rb;
             if (b[d]->context->ops.post_recv(b[d], &rw, &rb)) { printf("post_recv failed\n"); return 1; }
+            if (getenv("APP_INIT")) continue;  /* INIT can accept receives but cannot send yet. */
             /* A signaled write from a nobody polls before the suspend. */
             struct ibv_sge sg0 = { (uintptr_t)src[d], 4, lkey[d] };
             struct ibv_send_wr w0 = { .wr_id = 7, .sg_list = &sg0, .num_sge = 1, .opcode = IBV_WR_RDMA_WRITE,
@@ -968,6 +992,20 @@ static int probe_lock(pthread_mutex_t *m)
     return pthread_mutex_lock(m);
 }
 #define pthread_mutex_lock(m) probe_lock(m)
+/* twopollers: pause the first copy of the saved head before it can
+ * return. Another application thread polls the same queue meanwhile. */
+#include <string.h>
+#include <unistd.h>
+static const void *saved_head;
+static int saved_copy, saved_continue;
+static void *probe_copy(void *to, const void *from, size_t len)
+{
+    void *out = memcpy(to, from, len);
+    if (saved_head && from == saved_head && !__atomic_exchange_n(&saved_copy, 1, __ATOMIC_SEQ_CST))
+        while (!__atomic_load_n(&saved_continue, __ATOMIC_SEQ_CST)) usleep(1000);
+    return out;
+}
+#define memcpy(to, from, len) probe_copy(to, from, len)
 /* nomem: the library's malloc and realloc fail while fail_alloc is set. */
 static int fail_alloc;
 static void *probe_malloc(size_t n) { return __atomic_load_n(&fail_alloc, __ATOMIC_SEQ_CST) ? NULL : malloc(n); }
@@ -975,6 +1013,7 @@ static void *probe_realloc(void *p, size_t n) { return __atomic_load_n(&fail_all
 #define malloc(n) probe_malloc(n)
 #define realloc(p, n) probe_realloc(p, n)
 #include "nvsnap_ibv.c"
+#undef memcpy
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <stddef.h>
@@ -1089,6 +1128,7 @@ static int probe_broadcast(pthread_cond_t *c)
 }
 
 #define FK(ret, name, ...) static ret (*name)(__VA_ARGS__)
+FK(void, fake_drain, struct ibv_qp *, int);
 FK(void, fake_move, void); FK(void, fake_port_block, int); FK(void, fake_fail_marker, int);
 FK(void, fake_next_rkey, uint32_t); FK(void, fake_next_qpn, uint32_t); FK(void, fake_create_fail, int);
 FK(void, fake_gid_block, int); FK(int, fake_gid_in, void);
@@ -1104,6 +1144,7 @@ static void fakes(void)
 {
 #define G(name) *(void **)&name = dlsym(real_lib, #name); if (!name) { printf("no %s\n", #name); exit(2); }
     G(fake_next_rkey); G(fake_next_qpn); G(fake_create_fail); G(fake_gid_block); G(fake_gid_in);
+    G(fake_drain);
     G(fake_move); G(fake_port_block); G(fake_fail_marker); G(fake_fail_init); G(fake_fail_destroy); G(fake_fail_close); G(fake_err_opcode);
     G(fake_modify_block); G(fake_modify_in); G(fake_fail_dereg);
     G(fake_next_lkey); G(fake_raise_qp_event); G(fake_async_calls); G(fake_live_pds); G(fake_qp_state);
@@ -1455,11 +1496,45 @@ static void *ko_watch(void *x)
     return x;
 }
 
+static void *poll_saved(void *out)
+{
+    if (cq->context->ops.poll_cq(cq, 1, out) != 1) abort();
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     const char *c = argc > 1 ? argv[1] : "";
     pthread_t t, t2;
     dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);  /* as NCCL's process has it: the PCIe topology reads the GPUs */
+    if (!strcmp(c, "twopollers")) {
+        up(1);
+        for (int i = 0; i < 3; i++) {
+            struct ibv_send_wr w = { .wr_id = 80 + i, .opcode = IBV_WR_RDMA_WRITE, .send_flags = IBV_SEND_SIGNALED }, *bad;
+            if (qa->context->ops.post_send(qa, &w, &bad)) return 3;
+        }
+        if (nvsnap_ibv_fence(rep, sizeof(rep))) return 4;
+        nvsnap_ibv_open();
+        struct vcq *q = (struct vcq *)cq;
+        saved_head = q->held;
+        struct ibv_wc wc[4] = {0};
+        if (pthread_create(&t, NULL, poll_saved, &wc[0])) return 5;
+        while (!__atomic_load_n(&saved_copy, __ATOMIC_SEQ_CST)) usleep(1000);
+        poll_saved(&wc[1]);
+        __atomic_store_n(&saved_continue, 1, __ATOMIC_SEQ_CST);
+        pthread_join(t, NULL);
+        saved_head = NULL;
+        /* A partial drain leaves the third completion for the next
+         * fence, ahead of a fourth completion from the provider. */
+        struct ibv_send_wr w = { .wr_id = 83, .opcode = IBV_WR_RDMA_WRITE, .send_flags = IBV_SEND_SIGNALED }, *bad;
+        if (qa->context->ops.post_send(qa, &w, &bad) || nvsnap_ibv_fence(rep, sizeof(rep))) return 6;
+        nvsnap_ibv_open();
+        if (cq->context->ops.poll_cq(cq, 2, wc + 2) != 2) return 7;
+        int ok = 1;
+        for (int i = 0; i < 4; i++) if (wc[i].wr_id != (uint64_t)(80 + i)) ok = 0;
+        printf("ordered=%d more=%d\n", ok, cq->context->ops.poll_cq(cq, 1, wc));
+        return 0;
+    }
     if (!strcmp(c, "keepomu")) {
         /* Invariant 12: the release and the restore hand verbs files over
          * to libnvsnap_gpushare (which waits for its keeper, and may start
@@ -1570,6 +1645,31 @@ int main(int argc, char **argv)
         pthread_join(t, NULL);
         pthread_join(t2, NULL);
         printf("suspend=%d live_pds=%d\n", sus_rc, fake_live_pds());
+        return 0;
+    }
+    if (!strncmp(c, "badmarker", 9) || !strcmp(c, "flushfence") || !strcmp(c, "flushrelease") ||
+        !strcmp(c, "flushdirect")) {
+        up(1);
+        struct ibv_sge sg = { (uintptr_t)buf, 4, mr->lkey };
+        struct ibv_recv_wr rw = { .wr_id = 722, .num_sge = 1, .sg_list = &sg }, *rb;
+        if (qb->context->ops.post_recv(qb, &rw, &rb)) return 3;
+        struct vqp *a = (struct vqp *)qa, *b = (struct vqp *)qb;
+        int at = !strncmp(c, "badmarker", 9) ? c[9] - '0' : -1;
+        int late = !strcmp(c, "flushrelease");
+        if (late && nvsnap_ibv_fence(rep, sizeof(rep))) return 4;
+        fake_drain(b->real, at);
+        int rc = late || !strcmp(c, "flushdirect") ? nvsnap_ibv_suspend(rep, sizeof(rep)) :
+                                                     nvsnap_ibv_fence(rep, sizeof(rep));
+        nvsnap_ibv_open();
+        printf("rc=%d doomed=%d held=%d markers=%d records=%d posted=%d\n", rc, nvsnap_ibv_doomed(),
+               !!suspended, a->markers + b->markers, b->n_recvs, b->real ? fake_qp_receives(b->real) : -1);
+        if (!suspended && rc < 0) {
+            struct ibv_wc wc[8];
+            int k = cq->context->ops.poll_cq(cq, 8, wc);
+            int match = k == 1 && wc[0].wr_id == 722 && wc[0].qp_num == qb->qp_num &&
+                        wc[0].status == (at < 0 ? IBV_WC_WR_FLUSH_ERR : IBV_WC_SUCCESS);
+            printf("match=%d more=%d\n", match, cq->context->ops.poll_cq(cq, 8, wc));
+        }
         return 0;
     }
     if (!strcmp(c, "markers")) {
@@ -4582,6 +4682,29 @@ class Ibv(unittest.TestCase):
         out = self.probe("pdgate")
         self.assertEqual(out["inflight_while_registering"], "1", "a created object left the gate before its shadow")
         self.assertEqual((out["suspend"], out["live_pds"]), ("0", "0"), out)
+
+    def test_two_pollers_take_distinct_saved_completions(self):
+        out = self.probe("twopollers")
+        self.assertEqual((out["ordered"], out["more"]), ("1", "0"), out)
+
+    def test_a_failed_marker_preserves_the_whole_poll(self):
+        for at in range(3):
+            with self.subTest(at=at):
+                out = self.probe("badmarker%d" % at)
+                self.assertEqual((out["rc"], out["held"], out["markers"]), ("-1", "0", "0"), out)
+                self.assertEqual((out["records"], out["posted"]), ("0", "0"), out)
+                self.assertEqual((out["match"], out["more"]), ("1", "0"), out)
+
+    def test_a_receive_flushed_during_the_drain_cannot_be_replayed(self):
+        for when in ("fence", "direct", "release"):
+            with self.subTest(when=when):
+                out = self.probe("flush" + when)
+                self.assertEqual((out["rc"], out["posted"]), ("-1", "0"), out)
+                if when == "release":  # peers may already have released
+                    self.assertEqual((out["doomed"], out["held"]), ("1", "1"), out)
+                else:
+                    self.assertEqual((out["doomed"], out["held"]), ("0", "0"), out)
+                    self.assertEqual((out["match"], out["more"]), ("1", "0"), out)
 
     def test_fence_writes_never_reach_nccl(self):
         out = self.probe("markers")

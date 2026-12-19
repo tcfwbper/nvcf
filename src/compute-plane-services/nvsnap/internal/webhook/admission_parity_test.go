@@ -98,7 +98,7 @@ func withoutOwnInstanceNames(pod *corev1.Pod) *corev1.Pod {
 
 type anyTenant struct{}
 
-func (anyTenant) Scope(context.Context, string) string { return "tenant:nca=a" }
+func (anyTenant) ModelCacheScope(context.Context, string) string { return "tenant:nca=a" }
 
 // flatPod is a pod as path -> value: list entries with a name are keyed by
 // it, so one added entry does not shift every later one.

@@ -43,6 +43,8 @@ import (
 // of the pod's namespace (modelvolume.ScopedURI).
 const mvURI = "tenant:" + testTenantLabel + "=t1/ngc://org/team/nemotron3-ultra-genrm:bf16-fixed"
 
+const testCacheURI = "tenant:" + testTenantLabel + "=t1/cache://abc123"
+
 const testTenantLabel = "nca-id"
 
 // oneTenant puts every namespace of the fixture in tenant t1 and makes
@@ -662,8 +664,8 @@ func cacheFixture(t *testing.T, kc *fake.Clientset, cache *modelvolume.Provision
 	t.Helper()
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("mini-service-kimi-k3-%d", ordinal), Namespace: "sr-fn", UID: types.UID(fmt.Sprintf("uid-%s-%d", node, ordinal)),
-			Labels: map[string]string{modelvolume.IdentityLabel: modelvolume.Key(mvURI), modelvolume.RoleLabel: "reader", cacheCaptureLabel: "true", modelvolume.CacheKeyLabel: modelvolume.Key("cache://abc123")},
-			Annotations: map[string]string{modelvolume.IdentityAnnotation: mvURI, cacheURIAnnotation: "cache://abc123", cacheVolumeAnnotation: "nvsnap-cachedir", cacheSubpathAnnotation: "cache",
+			Labels: map[string]string{modelvolume.IdentityLabel: modelvolume.Key(mvURI), modelvolume.RoleLabel: "reader", cacheCaptureLabel: "true", modelvolume.CacheKeyLabel: modelvolume.Key(testCacheURI)},
+			Annotations: map[string]string{modelvolume.IdentityAnnotation: mvURI, cacheURIAnnotation: testCacheURI, cacheVolumeAnnotation: "nvsnap-cachedir", cacheSubpathAnnotation: "cache",
 				modelvolume.CacheOrdinalAnnotation: strconv.Itoa(ordinal), modelvolume.CacheGroupSizeAnnotation: strconv.Itoa(group)}},
 		Spec: corev1.PodSpec{NodeName: node, Volumes: cacheDirVolumes},
 	}
@@ -746,7 +748,7 @@ func TestModelVolumeController_SingleRankGroupCollectedFromReadyPod(t *testing.T
 	}
 	c.Handle(ctx, pod)
 	waitUntil(t, "rank ready annotated", func() bool { return rankReady(t, kc, pod) })
-	waitUntil(t, "set complete", func() bool { st, _ := cache.Lookup(ctx, "cache://abc123"); return st.Complete })
+	waitUntil(t, "set complete", func() bool { st, _ := cache.Lookup(ctx, testCacheURI); return st.Complete })
 	// HOME is the collected root; the NGC CLI config (API key) and the Hub
 	// token must never travel in a set shared by every pod of the
 	// configuration.
@@ -768,19 +770,19 @@ func TestModelVolumeController_SingleRankGroupCollectedFromReadyPod(t *testing.T
 		t.Error("a rank is copied keeping owners and modes")
 	}
 	pv, _ := kc.CoreV1().PersistentVolumes().Get(ctx, "pvc-staged", metav1.GetOptions{})
-	if pv.Labels[modelvolume.CacheLabel] != modelvolume.Key("cache://abc123") || pv.Labels[modelvolume.IdentityLabel] != "" {
+	if pv.Labels[modelvolume.CacheLabel] != modelvolume.Key(testCacheURI) || pv.Labels[modelvolume.IdentityLabel] != "" {
 		t.Errorf("set PV labelled under the cache label only: %v", pv.Labels)
 	}
 	if pv.Annotations[modelvolume.CacheOwnersAnnotation] != modelvolume.CacheOwnersKept {
 		t.Errorf("set PV records that it kept owners: %v", pv.Annotations)
 	}
-	if st, _ := cache.Lookup(ctx, "cache://abc123"); !st.OwnersKept {
+	if st, _ := cache.Lookup(ctx, testCacheURI); !st.OwnersKept {
 		t.Errorf("Lookup reports the kept owners: %+v", st)
 	}
 	if size := pv.Spec.Capacity[corev1.ResourceStorage]; size.String() != "1Gi" {
 		t.Errorf("31 MiB set rounds up to the 1Gi floor, got %s", size.String())
 	}
-	if _, err := kc.CoreV1().PersistentVolumeClaims("nvsnap-system").Get(ctx, cache.Cfg.ClaimName("cache://abc123"), metav1.GetOptions{}); err == nil {
+	if _, err := kc.CoreV1().PersistentVolumeClaims("nvsnap-system").Get(ctx, cache.Cfg.ClaimName(testCacheURI), metav1.GetOptions{}); err == nil {
 		t.Error("set claim released after the copy")
 	}
 }
@@ -822,7 +824,7 @@ func TestModelVolumeController_GroupCollectedWhenAllRanksReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Handle(ctx, remote) // event from the other node's pod: this agent only collects, never measures it
-	waitUntil(t, "set complete", func() bool { st, _ := cache.Lookup(ctx, "cache://abc123"); return st.Complete })
+	waitUntil(t, "set complete", func() bool { st, _ := cache.Lookup(ctx, testCacheURI); return st.Complete })
 	if cp.local[filepath.Join(mount, "0")] == "" {
 		t.Errorf("local rank 0 copied into /0/: %v", cp.local)
 	}
@@ -874,7 +876,7 @@ func TestModelVolumeController_RankWaitsForTreeToSettle(t *testing.T) {
 	}
 	c.Handle(ctx, pod) // next event: 31 MiB twice
 	waitUntil(t, "ready once settled", func() bool { return rankReady(t, kc, pod) })
-	waitUntil(t, "collected", func() bool { st, _ := cache.Lookup(ctx, "cache://abc123"); return st.Complete })
+	waitUntil(t, "collected", func() bool { st, _ := cache.Lookup(ctx, testCacheURI); return st.Complete })
 }
 
 // Only this node's Ready pods are measured; a not-Ready pod or another
@@ -907,7 +909,7 @@ func TestModelVolumeController_ServeRank(t *testing.T) {
 	os.WriteFile(filepath.Join(tree, "triton", "k.cubin"), []byte("cubin"), 0o644)
 	r := mux.NewRouter()
 	r.HandleFunc("/v1/cache-rank/{key}/{ordinal}", c.ServeRank)
-	key := modelvolume.Key("cache://abc123")
+	key := modelvolume.Key(testCacheURI)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/cache-rank/"+key+"/3", nil))
 	if w.Code != http.StatusNotFound {
@@ -1026,7 +1028,7 @@ func TestModelVolumeController_SetSizedFromFreshMeasurement(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Handle(ctx, local)
-	waitUntil(t, "set complete", func() bool { st, _ := cache.Lookup(ctx, "cache://abc123"); return st.Complete })
+	waitUntil(t, "set complete", func() bool { st, _ := cache.Lookup(ctx, testCacheURI); return st.Complete })
 	pv, _ := kc.CoreV1().PersistentVolumes().Get(ctx, "pvc-staged", metav1.GetOptions{})
 	if size := pv.Spec.Capacity[corev1.ResourceStorage]; size.String() != "2Gi" {
 		t.Errorf("set sized from fresh measurements (700 MiB + 550 MiB + 10%% -> 2Gi), not from the 1.2 MB stamp: got %s", size.String())
@@ -1382,4 +1384,132 @@ func modelFailureText(t *testing.T, reason string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+func TestModelVolumeController_OversizedGroupAnnotation(t *testing.T) {
+	ctx := context.Background()
+	kc, cache, c := cacheController(t, "node-a")
+	p := cacheFixture(t, kc, cache, "node-b", 0, 1, true)
+	p.Annotations[modelvolume.CacheRankReadyAnnotation] = "true"
+	p.Annotations[modelvolume.CacheGroupSizeAnnotation] = strconv.Itoa(int(^uint(0) >> 1))
+	if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ranks, ready, _, ok, err := c.groupRanks(ctx, p.Annotations[cacheURIAnnotation])
+	if err != nil || ok || ready != 1 || ranks != nil {
+		t.Fatalf("oversized group was not treated as incomplete: ready=%d complete=%t err=%v", ready, ok, err)
+	}
+	// Parse overflow is also untrusted. Neither it nor a nonpositive
+	// count may turn into the default single rank. A corrected event
+	// on this same controller must still work.
+	for _, size := range []string{"999999999999999999999", "-1", "0", "1"} {
+		p.Annotations[modelvolume.CacheGroupSizeAnnotation] = size
+		if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, ok, err := c.groupRanks(ctx, p.Annotations[cacheURIAnnotation]); err != nil || ok != (size == "1") {
+			t.Errorf("rank count %s complete=%t err=%v", size, ok, err)
+		}
+	}
+}
+
+func TestModelVolumeController_DisabledCacheWithLingeringRanks(t *testing.T) {
+	ctx := context.Background()
+	kc, cache, c := cacheController(t, "node-a")
+	p := cacheFixture(t, kc, cache, "node-a", 0, 1, true)
+	p.Annotations[modelvolume.CacheRankReadyAnnotation] = "true"
+	if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// A restart in CRIU mode leaves the model volume controller running
+	// without a cache provisioner. Old capture and refresh events still arrive.
+	c.Cache = nil
+	c.Handle(ctx, p.DeepCopy())
+	delete(p.Labels, cacheCaptureLabel)
+	p.Annotations[modelvolume.CacheRankDeltaAnnotation] = "true"
+	c.Handle(ctx, p)
+	c.mu.Lock()
+	if len(c.inflight) != 0 {
+		t.Errorf("started work with cache disabled: %v", c.inflight)
+	}
+	c.mu.Unlock()
+	r := mux.NewRouter()
+	r.HandleFunc("/v1/cache-rank/{key}/{ordinal}", c.ServeRank)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/cache-rank/"+p.Labels[modelvolume.CacheKeyLabel]+"/0", http.NoBody))
+	if w.Code != http.StatusNotFound {
+		t.Errorf("disabled rank endpoint returned HTTP %d", w.Code)
+	}
+}
+
+func TestModelVolumeController_RefusesUnsafeRankTrees(t *testing.T) {
+	for _, mode := range []string{"redirect", "alias-first", "alias-last", "clean"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			kc, cache, c := cacheController(t, "node-a")
+			host, dst := t.TempDir(), t.TempDir()
+			c.HostFSRoot, c.Copier = host, NewAgentCopier(host, nil)
+			c.collectAttach = func(context.Context, string, string, string) (string, func(context.Context) error, error) {
+				return dst, func(context.Context) error { return nil }, nil
+			}
+			p := cacheFixture(t, kc, cache, "node-a", 0, 1, true)
+			p.Annotations[modelvolume.CacheRankReadyAnnotation] = "true"
+			p.Annotations[cacheSubpathAnnotation] = "nested/cache"
+			root := filepath.Join(host, "var", "lib", "kubelet", "pods", string(p.UID), "volumes", "kubernetes.io~empty-dir", "nvsnap-cachedir")
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(os.MkdirAll(root, 0o755))
+			if mode == "redirect" {
+				must(os.Symlink(t.TempDir(), filepath.Join(root, "nested")))
+			}
+			tree := filepath.Join(root, "nested", "cache")
+			must(os.MkdirAll(tree, 0o755))
+			must(os.WriteFile(filepath.Join(tree, "kernel"), []byte("kernel data"), 0o644))
+			must(os.WriteFile(filepath.Join(tree, ".netrc"), []byte("secret canary"), 0o600))
+			if mode == "alias-first" || mode == "alias-last" {
+				alias := "zzz"
+				if mode == "alias-first" {
+					alias = ".aaa"
+				}
+				must(os.Link(filepath.Join(tree, ".netrc"), filepath.Join(tree, alias)))
+			}
+			_, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{})
+			must(err)
+			c.Handle(ctx, p)
+			waitUntil(t, "collector finished", func() bool {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				return len(c.inflight) == 0
+			})
+			st, err := cache.Lookup(ctx, testCacheURI)
+			must(err)
+			if st.Complete != (mode == "clean") {
+				t.Errorf("local completion=%t", st.Complete)
+			}
+			r := mux.NewRouter()
+			r.HandleFunc("/v1/cache-rank/{key}/{ordinal}", c.ServeRank)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/cache-rank/"+modelvolume.Key(testCacheURI)+"/0", http.NoBody))
+			if mode != "clean" {
+				if w.Code == http.StatusOK || strings.Contains(w.Body.String(), "secret canary") {
+					t.Errorf("served an unsafe rank, HTTP %d", w.Code)
+				}
+				return
+			}
+			peer := t.TempDir()
+			_, _, err = tarstream.Extract(w.Body, peer, false)
+			must(err)
+			for _, dir := range []string{filepath.Join(dst, "0"), peer} {
+				b, err := os.ReadFile(filepath.Join(dir, "kernel"))
+				must(err)
+				if _, err := os.Stat(filepath.Join(dir, ".netrc")); !os.IsNotExist(err) || string(b) != "kernel data" {
+					t.Errorf("unexpected tree in %s", dir)
+				}
+			}
+		})
+	}
 }

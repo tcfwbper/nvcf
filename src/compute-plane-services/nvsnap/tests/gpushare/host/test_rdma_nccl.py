@@ -118,10 +118,15 @@ static void up(void)
  * the scan, after that look. */
 __attribute__((constructor)) static void init(void) { if (!getenv("LATE")) up(); }
 
+/* LAST_CLOSE: the last context closes between count and fence. The next
+ * open is waiting at the gate until nvsnap_ibv_open lets it through. */
+static int empty;
+
 /* FENCE_REFUSE: the fence refuses with that reply (a context it could not
  * record, say: "err not capturable: shim_oom ..."). */
 int nvsnap_ibv_fence(char *r, size_t n)
 {
+    if (getenv("LAST_CLOSE")) empty = 1;
     const char *e = getenv("FENCE_REFUSE");
     snprintf(r, n, "%s", e ? e : "ok");
     return e ? -1 : 0;
@@ -152,8 +157,8 @@ int nvsnap_ibv_map(FILE *fp)
 }
 int nvsnap_ibv_connect(const char *p, char *r, size_t n) { (void)p; snprintf(r, n, "ok"); return 0; }
 int shim_opens;  /* nvsnap_ibv_open calls */
-void nvsnap_ibv_open(void) { shim_opens++; }
-int nvsnap_ibv_count(void) { return 1; }
+void nvsnap_ibv_open(void) { shim_opens++; empty = 0; }
+int nvsnap_ibv_count(void) { return !empty; }
 #ifndef NODOOM
 /* REFUSE: the release refused after the fence; NCCL's calls stay held.
  * nvsnap_ibv_doom_if_fenced: gpushare's release could not run after the
@@ -758,6 +763,11 @@ class RdmaNCCL(unittest.TestCase):
         self.assertEqual(out["quiesce_ok"], "0", out)
         out = self.probe("owned", prog="probe-fakeproc")
         self.assertEqual((out["scanned"], out["pause_open"], out["pause_mapped"]), ("1", "0", "0"), out)
+
+    def test_a_fence_after_the_last_close_still_owns_the_gate(self):
+        out = self.probe("owned", LAST_CLOSE="1")
+        self.assertEqual(out["quiesce_ok"], "1", out)
+        self.assertEqual((out["opens_at_hold"], out["opens_at_open"]), ("1", "1"), out)
 
     def test_running_again_without_a_release_lets_nccls_verbs_run(self):
         out = self.probe("owned")

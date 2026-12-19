@@ -283,7 +283,7 @@ func variesByPodFlightPod(t *testing.T, name, node string, uid types.UID) *corev
 		c.Env = append(c.Env, corev1.EnvVar{Name: "GROVE_PCLQ_POD_INDEX", Value: "1"})
 		c.Args[0] = `echo "downloading on ${HOSTNAME}"; ` + c.Args[0]
 	})
-	if d, _ := webhook.ResolveModelCacheDownload(context.Background(), nil, pod, 0); !d.VariesByPod {
+	if d, _ := webhook.ResolveModelCacheDownload(context.Background(), testCacheTenants{}, pod, 0); !d.VariesByPod {
 		t.Fatal("fixture: the download should vary by pod")
 	}
 	return pod

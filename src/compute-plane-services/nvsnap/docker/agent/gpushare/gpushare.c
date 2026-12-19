@@ -3459,11 +3459,10 @@ static void ibv_unfence(void);
  * its gates stay closed, and every command that would let it run answers
  * DOOMED_REPLY (the tool's rollback fails, and the workload is replaced). */
 static int ibv_doomed_here;
-/* The last "quiesce" fenced NCCL's verbs, and nothing has let them run
- * since (ibv_unfence) or released them. A "release" that then cannot even
- * take the state lock leaves this process as one that refused its release
- * after the fence (do_release). Only the control thread touches both. */
-static int ibv_fenced_here;
+/* A successful fence holds even the first open after the last context
+ * closed. Only a fence with devices can leave stale peer connections
+ * when release refuses. Only the control thread changes these fields. */
+static enum { IBV_UNFENCED, IBV_FENCED, IBV_FENCED_EMPTY } ibv_fenced_here;
 #define DOOMED_REPLY "err this process refused its RDMA release after its peers were fenced; " \
                      "it cannot run again (replace it)"
 
@@ -4004,8 +4003,8 @@ static int fd_identity_refusal(char *reply, size_t n)
 static void ibv_unfence(void)
 {
     if (ibv_doomed_here) return;
-    ibv_fenced_here = 0;
-    if (ibv_devices() > 0) ibv.open();
+    if (ibv_fenced_here != IBV_UNFENCED || ibv_devices() > 0) ibv.open();
+    ibv_fenced_here = IBV_UNFENCED;
 }
 
 /* Pass libnvsnap_ibv each device's PCI bus ID now, by ordinal, from
@@ -4862,7 +4861,8 @@ static void do_quiesce(char *reply, size_t n)
     }
     /* NCCL's sends complete while every peer still has its queue pairs. */
     char fq[200];
-    if (!reply[0] && ibv_devices() > 0 && ibv.fence(fq, sizeof(fq)) < 0) {
+    int need_fence = !reply[0] && ibv_devices() > 0;
+    if (need_fence && ibv.fence(fq, sizeof(fq)) < 0) {
         if (!strncmp(fq, "err not capturable", 18))
             snprintf(reply, n, "%s", fq);  /* for good (shim_oom): not busy, which the tool retries */
         else
@@ -4874,7 +4874,8 @@ static void do_quiesce(char *reply, size_t n)
     }
     else {
         snprintf(reply, n, "ok quiesced");
-        ibv_fenced_here = ibv_devices() > 0;
+        /* A repeated quiesce can find the gate already held and empty. */
+        if (need_fence) ibv_fenced_here = ibv_devices() > 0 ? IBV_FENCED : IBV_FENCED_EMPTY;
     }
     pthread_mutex_unlock(&mu);
 }
@@ -4952,6 +4953,17 @@ static void log_left_to_driver(void)
           nm[0], bm[0] >> 20, nm[1], bm[1] >> 20, nm[2], bm[2] >> 20);
 }
 
+/* A refusal before verbs suspend leaves this rank's queue pairs pointing
+ * at peers that may already be gone. Keep the gates shut even with an
+ * older verbs library. Also called without mu when lock_ctl failed. */
+static void refuse_before_suspend(const char *reply)
+{
+    if (ibv_fenced_here != IBV_FENCED || ibv_doomed_here) return;
+    if (ibv.doom_if_fenced) ibv.doom_if_fenced();
+    ibv_doomed_here = 1;
+    logf_("release: %s after the fence: this process cannot run again", reply);
+}
+
 static void do_release(char *reply, size_t n, const char *args)
 {
     release_untouched = 1;
@@ -4962,16 +4974,7 @@ static void do_release(char *reply, size_t n, const char *args)
     n_pubs = 0;
     if (lock_ctl()) {
         snprintf(reply, n, "err busy (state lock)");
-        /* After the fence, the other ranks release now: this one, which
-         * could not, must never run again (see ibv_doomed_here). Without
-         * the state lock: the library is told on its own (an older one,
-         * without the call, keeps the calls held as gpushare never opens
-         * them again). */
-        if (ibv_fenced_here && !ibv_doomed_here) {
-            if (ibv.doom_if_fenced) ibv.doom_if_fenced();
-            ibv_doomed_here = 1;
-            logf_("release: the state lock is busy after the fence: this process cannot run again");
-        }
+        refuse_before_suspend(reply);
         return;
     }
     if (refuse_doomed(reply, n)) return;
@@ -4989,12 +4992,7 @@ static void do_release(char *reply, size_t n, const char *args)
     reply[0] = 0;
     if (!gin_refuse(reply, n)) shared_refusal(reply, n);
     if (reply[0]) {
-        /* After the fence, as for a busy state lock above. */
-        if (ibv_fenced_here && !ibv_doomed_here) {
-            if (ibv.doom_if_fenced) ibv.doom_if_fenced();
-            ibv_doomed_here = 1;
-            logf_("release: %s after the fence: this process cannot run again", reply);
-        }
+        refuse_before_suspend(reply);
         pthread_mutex_unlock(&mu);
         return;
     }
@@ -5012,8 +5010,8 @@ static void do_release(char *reply, size_t n, const char *args)
     release_untouched = 0;  /* past every refusal that changes nothing */
     /* Before any memory goes: NCCL's registrations of it come first. */
     int nccl = ibv_devices() > 0;
-    /* UCX's registrations of memory come first too; UCX drained at
-     * "quiesce": its release cannot be refused. */
+    /* UCX's registrations of memory come first too. Its event files
+     * may have changed since the drain at "quiesce". */
     char uq[320] = "";
     int ucx_had = nvsnap_ucx_in_use() > 0;  /* contexts to release: a refusal after it is not untouched */
     int ur = nvsnap_ucx_release(uq, sizeof(uq));
@@ -5023,6 +5021,7 @@ static void do_release(char *reply, size_t n, const char *args)
          * broken for good: the lease ends, as after any change. */
         release_untouched = ur == -1;
         snprintf(reply, n, "%s", uq);
+        refuse_before_suspend(reply);
         pthread_mutex_unlock(&mu);
         return;
     }

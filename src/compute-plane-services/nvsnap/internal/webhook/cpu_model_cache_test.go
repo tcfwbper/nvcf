@@ -46,7 +46,7 @@ func TestNSPlaceholderWithoutGPUsSeedsItsDownloadFromTheNodeCache(t *testing.T) 
 	grove := nsShapes[1]
 	b := newNSBed(t)
 	b.labels["sr-b"] = nsFnLabels
-	b.m.NodeModelCache = &NodeModelCache{Root: "/var/lib/kubelet/nvsnap-model-cache", Wait: 600}
+	b.m.NodeModelCache = &NodeModelCache{Root: "/var/lib/kubelet/nvsnap-model-cache", Wait: 600, Tenants: fixedTenants{}}
 	rec := recordOf(t, grove, "sr-src", b.scale, withNGCDownload)
 	b.records[rec.Key] = rec
 	cpu := 0
@@ -84,7 +84,7 @@ func TestGroupCompanionPlaceholderSeedsItsDownloadFromTheNodeCache(t *testing.T)
 	g := CRIUGroup{Checkpoints: []string{"w__1", "fe__1"}, Nodes: []string{"n0", "n1"}, GPUShare: true,
 		Companion: []bool{false, true}, Slots: []int{1}}
 	m, _ := groupMutator(t, g, "")
-	m.NodeModelCache = &NodeModelCache{Root: "/var/lib/kubelet/nvsnap-model-cache", Wait: 600}
+	m.NodeModelCache = &NodeModelCache{Root: "/var/lib/kubelet/nvsnap-model-cache", Wait: 600, Tenants: fixedTenants{}}
 	pod := withNGCDownload(etcdPod())
 	ops, err := m.Mutate(context.Background(), pod)
 	if err != nil {

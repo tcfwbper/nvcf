@@ -418,3 +418,163 @@ func TestRestoreRecordCopyFailureKeepsRecords(t *testing.T) {
 		t.Error("the restore was left without its record")
 	}
 }
+
+// Priming admission and the restorer must not grant a durable capability
+// to either the name of a namespace or the UID of a pod.
+func TestRestoreScopeRechecked(t *testing.T) {
+	for _, op := range []string{"replace", "relabel", "unreadable"} {
+		t.Run(op, func(t *testing.T) {
+			ctx := t.Context()
+			b := newCrossBed(t)
+			api := b.kc.CoreV1().Namespaces()
+			p := b.placeholder("b", "w-0", "1", "ck-w", true)
+			if _, err := b.kc.CoreV1().Pods("b").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.a.namespaceLabels(ctx, p.Namespace); err != nil {
+				t.Fatal(err)
+			}
+			req := RestoreRequest{CheckpointID: "ck-w", PlaceholderNamespace: p.Namespace, PlaceholderPodName: p.Name, PlaceholderPodUID: string(p.UID), PlaceholderContainerName: "main"}
+			if err := b.a.verifyPlaceholder(ctx, req); err != nil {
+				t.Fatalf("control: %v", err)
+			}
+			if !b.c.admitted(ctx, p) {
+				t.Fatal("control rejected")
+			}
+			ns, err := api.Get(ctx, p.Namespace, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ns.Labels["function-version-id"] = "other"
+			if op == "relabel" {
+				_, err = api.Update(ctx, ns, metav1.UpdateOptions{})
+			} else {
+				if err = api.Delete(ctx, p.Namespace, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				if op == "replace" {
+					ns.UID = "successor"
+					_, err = api.Create(ctx, ns, metav1.CreateOptions{})
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			labels, err := b.a.namespaceLabels(ctx, p.Namespace)
+			if op == "unreadable" && err == nil || op != "unreadable" && (err != nil || labels["function-version-id"] != "other") {
+				t.Errorf("labels %v, err %v", labels, err)
+			}
+			if b.c.admitted(ctx, p) {
+				t.Error("prior approval survived the scope change")
+			}
+			if err := b.a.verifyPlaceholder(ctx, req); err == nil {
+				t.Error("target accepted stale authorization")
+			}
+		})
+	}
+}
+
+func TestRestoreRejectsEditedGroupRanks(t *testing.T) {
+	c, kc, p, _ := kubeGroupRestoreFixture(t)
+	ctx := t.Context()
+	if !c.admitted(ctx, p) {
+		t.Fatal("control rank not admitted")
+	}
+	for field, values := range map[string][]string{
+		webhook.CRIUGroupSizeAnnotation:      {"", "1", "3", "500000000", strconv.Itoa(int(^uint(0) >> 1))},
+		webhook.CRIUGroupOrdinalAnnotation:   {"", "-1", "1", "2"},
+		webhook.CRIURestoreAnnotation:        {"", "c1"},
+		webhook.CRIUGroupAnnotation:          {""},
+		webhook.CRIUGroupCompanionAnnotation: {"true"},
+	} {
+		for _, v := range values {
+			q := p.DeepCopy()
+			if v == "" {
+				delete(q.Annotations, field)
+			} else {
+				q.Annotations[field] = v
+			}
+			if c.admitted(ctx, q) {
+				t.Errorf("accepted %s=%q", field, v)
+			}
+		}
+	}
+	// Even moving both annotations together cannot turn kimi-0 into kimi-1.
+	q := p.DeepCopy()
+	q.Annotations[webhook.CRIUGroupOrdinalAnnotation] = "1"
+	q.Annotations[webhook.CRIURestoreAnnotation] = "c1"
+	if c.admitted(ctx, q) {
+		t.Fatal("accepted checkpoint plus ordinal swap")
+	}
+	// A mutable worker label cannot redirect a controller rank whose
+	// immutable checkpoint volume still names the original slot.
+	q.Labels = map[string]string{
+		webhook.GroveScalingGroupLabel: "worker", webhook.GroveScalingGroupReplicaLabel: "0",
+		webhook.GroveScalingGroupPodLabel: "1",
+	}
+	q.Spec.Volumes = []corev1.Volume{{Name: "nvsnap-criu-checkpoints", VolumeSource: corev1.VolumeSource{
+		HostPath: &corev1.HostPathVolumeSource{Path: "/store/c0"},
+	}}}
+	if c.admitted(ctx, q) {
+		t.Fatal("accepted a new worker label and slot over the admitted checkpoint volume")
+	}
+	q.Spec.Volumes[0].HostPath.Path = "/store/c1"
+	if !c.admitted(ctx, q) {
+		t.Fatal("refused matching Grove rank and checkpoint volume")
+	}
+	follower, err := kc.CoreV1().Pods(p.Namespace).Get(ctx, "kimi-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.identityBeforeRestore(ctx, ctx, "k1", []*corev1.Pod{follower, p}, p, quietEntry()); err == nil {
+		t.Fatal("identity accepted reversed routes")
+	}
+}
+
+func TestRestoreDoesNotPublishEditedSlots(t *testing.T) {
+	c, kc, p, dyn := kubeGroupRestoreFixture(t)
+	prev := restoreInstance
+	t.Cleanup(func() { restoreInstance = prev })
+	called := false
+	restoreInstance = func(_ *Agent, ctx context.Context, _ GroupRestoreRequest, _ *logrus.Entry) (*GroupRestoreResult, error) {
+		called = true
+		pods := kc.CoreV1().Pods(p.Namespace)
+		for i, name := range []string{"kimi-0", "kimi-1"} {
+			q, err := pods.Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			q.Annotations[webhook.CRIUGroupOrdinalAnnotation] = strconv.Itoa(1 - i)
+			if _, err := pods.Update(ctx, q, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return &GroupRestoreResult{}, nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	c.restoreGroup(ctx, p, "k1", 2)
+	if !called {
+		t.Fatal("valid ranks did not restore")
+	}
+	routes, err := dyn.Resource(dynamoWorkerMetadata).Namespace(p.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil || len(routes.Items) != 0 {
+		t.Fatalf("routes after slot edit: %v, %v", routes, err)
+	}
+}
+
+func TestUnlabelledCRIUGroupScopeTracksNamespaceUID(t *testing.T) {
+	a, kc := fallbackAgent(t)
+	ctx := t.Context()
+	old := fnScope(t, a)
+	api := kc.CoreV1().Namespaces()
+	if err := api.Delete(ctx, "fn", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn", UID: "successor"}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fnScope(t, a); got == old {
+		t.Fatal("a recreated unlabelled namespace retained the old scope")
+	}
+}

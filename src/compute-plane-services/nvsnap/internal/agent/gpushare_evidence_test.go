@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -1948,5 +1950,42 @@ func TestRecordLogScan_PreviousRunMissingFromEvent(t *testing.T) {
 		if s.Pointer.Run != runPrevious || s.Lines != 1 || s.Pointer.Unverified != (pod == event) {
 			t.Errorf("event ID %q: wrong attribution of previous log: %+v", lastTerminatedID(pod, "engine"), s)
 		}
+	}
+}
+
+// A lone restore without an identity keeper can also outlive the pod
+// while waiting for bytes. Check the actual runtime lookup in Restore.
+func TestLoneRestoreRefusesReplacement(t *testing.T) {
+	for _, key := range []string{"", "k1"} {
+		t.Run("group="+key, func(t *testing.T) {
+			c, _, p, id := loneRestoreFixture(t, "")
+			c.a.runtime = uidRuntime{uid: "replacement"}
+			dir := filepath.Join(c.a.config.CheckpointDir, id)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "metadata.json"), []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", t.TempDir()) // never run a real nsenter
+			prev := restoreForRequest
+			t.Cleanup(func() { restoreForRequest = prev })
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			called := false
+			restoreForRequest = func(a *Agent, ctx context.Context, req RestoreRequest) (*RestoreResult, error) {
+				called = true
+				defer cancel()
+				res, err := a.Restore(ctx, req)
+				if req.PlaceholderPodUID != string(p.UID) || !errors.Is(err, errPlaceholderReplaced) {
+					t.Errorf("request UID %q, restore returned %v", req.PlaceholderPodUID, err)
+				}
+				return res, err
+			}
+			c.restore(ctx, p.Namespace, p.Name, p.UID, id, "inference", key, false)
+			if !called {
+				t.Fatal("restore not reached")
+			}
+		})
 	}
 }

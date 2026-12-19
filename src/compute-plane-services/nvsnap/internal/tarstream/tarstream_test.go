@@ -331,3 +331,38 @@ func TestExtract_UnmarkedStream(t *testing.T) {
 		t.Errorf("content %q", b)
 	}
 }
+
+func TestWriteRootRejectsSwappedParent(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	parent := filepath.Join(root, "nested")
+	if err := os.Mkdir(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for dir, value := range map[string]string{parent: "inside", outside: "secret"} {
+		if err := os.WriteFile(filepath.Join(dir, "file"), []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pinned, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pinned.Close() }()
+	var buf bytes.Buffer
+	swapped := false
+	err = WriteRoot(&buf, pinned, func(rel string, _ os.FileInfo) bool {
+		if !swapped && rel == "nested/file" {
+			swapped = true
+			if moveErr := os.Rename(parent, parent+".moved"); moveErr != nil {
+				t.Fatal(moveErr)
+			}
+			if linkErr := os.Symlink(outside, parent); linkErr != nil {
+				t.Fatal(linkErr)
+			}
+		}
+		return false
+	})
+	if !swapped || err == nil || bytes.Contains(buf.Bytes(), []byte("secret")) {
+		t.Fatalf("swapped=%t err=%v", swapped, err)
+	}
+}

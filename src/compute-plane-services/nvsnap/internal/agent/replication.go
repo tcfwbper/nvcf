@@ -18,24 +18,67 @@ limitations under the License.
 package agent
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
-	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/objectstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
-// objectStoreUploadConcurrency is the number of parallel object PUTs during
-// a push. Object stores sustain many concurrent streams; 8 matches the
-// replication uploader.
-const objectStoreUploadConcurrency = 8
+const replicaConcurrency = 8
+const maxReplicaRecord = 64 << 20
+
+// One atomic PUT of this record makes a generation discoverable. A legacy
+// manifest.json does not prove that its corresponding tree was ever complete.
+const replicaKey = "/replica-v1.json"
+
+type replicaCommit struct {
+	Generation string                   `json:"generation"`
+	Manifest   checkpointstore.Manifest `json:"manifest"`
+	Files      []replicaFile            `json:"files"`
+}
+
+type replicaFile struct {
+	Path   string `json:"path"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+func (c *replicaCommit) validate(hash string) error {
+	if c.Manifest.Hash != hash || !fs.ValidPath(hash) || strings.Contains(hash, "/") || hash == "." ||
+		!fs.ValidPath(c.Generation) || strings.Contains(c.Generation, "/") || c.Generation == "." {
+		return errors.New("invalid replica identity")
+	}
+	seen := make(map[string]bool, len(c.Files))
+	remaining := c.Manifest.TotalSizeBytes
+	for _, f := range c.Files {
+		if !fs.ValidPath(f.Path) || !strings.HasPrefix(f.Path, "tree/") || seen[f.Path] ||
+			f.Size < 0 || f.Size > remaining || len(f.SHA256) != 2*sha256.Size {
+			return fmt.Errorf("invalid replica entry %q", f.Path)
+		}
+		seen[f.Path] = true
+		remaining -= f.Size
+	}
+	if remaining != 0 || len(c.Files) == 0 || int64(len(c.Files)) != c.Manifest.FileCount {
+		return errors.New("replica inventory disagrees with capture manifest")
+	}
+	return nil
+}
 
 // startReplication opens the shared object-store client and resolves the
 // home + peer bucket handles when replication is enabled (provider AND
@@ -84,19 +127,8 @@ func (a *Agent) postCaptureCommit(ctx context.Context, hash string) error {
 	return nil
 }
 
-// UploadCaptureToObjectStore pushes a committed rootfs capture's on-disk
-// tree + manifest to this cluster's home bucket, keyed by content hash:
-//
-//	<HomeBucket>/<hash>/manifest.json
-//	<HomeBucket>/<hash>/tree/...
-//
-// The local layout (<CacheDir>/<hash>/{manifest.json,tree/}) is uploaded
-// verbatim — object keys are "<hash>/<relpath>", so a remote cluster GETs
-// the same files into the same layout and replays the capture commit.
-//
-// Best-effort: a missing HomeBucket or a
-// transient PUT failure returns an error (logged by the PostCommit caller)
-// but never rolls back the local capture.
+// UploadCaptureToObjectStore publishes a complete local capture to the home
+// bucket. A failed upload leaves any previously committed generation intact.
 func (a *Agent) UploadCaptureToObjectStore(ctx context.Context, hash string) error {
 	if a.objectStoreHome == nil {
 		return nil // replication disabled
@@ -107,100 +139,149 @@ func (a *Agent) UploadCaptureToObjectStore(ctx context.Context, hash string) err
 		attribute.String("nvsnap.hash", hash),
 		attribute.String("nvsnap.object_store_bucket", a.objectStoreHome.Name()),
 	)
-	if hash == "" {
+	if !fs.ValidPath(hash) || strings.Contains(hash, "/") || hash == "." {
 		return errors.New("hash required")
 	}
 	cacheRoot := a.config.RootfsCapture.CacheDir
 	if cacheRoot == "" {
 		return errors.New("UploadCaptureToObjectStore: RootfsCapture.CacheDir empty")
 	}
-	captureDir := filepath.Join(cacheRoot, hash)
-	if fi, err := os.Stat(captureDir); err != nil || !fi.IsDir() {
-		return fmt.Errorf("capture dir %s not found", captureDir)
+	cache, err := os.OpenRoot(cacheRoot)
+	if err != nil {
+		return err
 	}
+	defer func() { _ = cache.Close() }()
+	root, err := cache.OpenRoot(hash)
+	if err != nil {
+		return fmt.Errorf("open capture: %w", err)
+	}
+	defer func() { _ = root.Close() }()
 
 	log := a.log.WithFields(map[string]any{"hash": hash, "bucket": a.objectStoreHome.Name()})
 	log.Info("UploadCaptureToObjectStore: starting")
 	start := time.Now()
 
-	files, err := walkDumpDir(captureDir)
+	data, err := root.ReadFile("manifest.json")
+	if err != nil {
+		return err
+	}
+	var c replicaCommit
+	if decodeErr := json.Unmarshal(data, &c.Manifest); decodeErr != nil {
+		return fmt.Errorf("decode capture manifest: %w", decodeErr)
+	}
+	if meta := c.Manifest.SourcePodMeta; meta["replica_origin_"+checkpointstore.SourceNamespaceUIDMetaKey] != "" {
+		for _, k := range replicaScopeKeys {
+			meta[k] = meta["replica_origin_"+k]
+			delete(meta, "replica_origin_"+k)
+		}
+	}
+	err = fs.WalkDir(root.FS(), "tree", func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, statErr := d.Info()
+		if statErr != nil {
+			return statErr
+		}
+		if info.Mode().IsRegular() {
+			c.Files = append(c.Files, replicaFile{Path: path, Size: info.Size()})
+		}
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("walk capture dir: %w", err)
 	}
-
-	if err := a.uploadFilesToObjectStoreParallel(ctx, hash, captureDir, files); err != nil {
-		return fmt.Errorf("upload to object store: %w", err)
+	if err := a.publishReplica(ctx, hash, root, c); err != nil {
+		return err
 	}
-
-	var total int64
-	for _, f := range files {
-		total += f.size
-	}
+	total := c.Manifest.TotalSizeBytes
 	span.SetAttributes(
-		attribute.Int("nvsnap.file_count", len(files)),
+		attribute.Int("nvsnap.file_count", len(c.Files)),
 		attribute.Int64("nvsnap.total_bytes", total),
 	)
 	log.WithFields(map[string]any{
-		"file_count": len(files),
+		"file_count": len(c.Files),
 		"bytes":      total,
 		"elapsed":    time.Since(start).String(),
 	}).Info("UploadCaptureToObjectStore: complete")
 	return nil
 }
 
-// uploadFilesToObjectStoreParallel PUTs each file under captureDir to
-// <HomeBucket>/<hash>/<relpath>, HEAD-skipping objects already present at
-// the same size (idempotent re-push). Workers stop on the first error.
-func (a *Agent) uploadFilesToObjectStoreParallel(ctx context.Context, hash, captureDir string, files []dumpFile) error {
-	jobs := make(chan dumpFile, len(files))
-	for _, f := range files {
-		jobs <- f
+// Locally stamped fields whose original values must travel with the bytes.
+var replicaScopeKeys = [...]string{
+	checkpointstore.SourceNamespaceUIDMetaKey, checkpointstore.SourceTenantMetaKey, checkpointstore.SourceFunctionMetaKey,
+}
+
+// publishReplica uploads into an unshared generation. A pull-through passes
+// the downloaded inventory, so we can also verify the bytes as we copy them
+// to home, even if another writer has already populated the local cache.
+func (a *Agent) publishReplica(ctx context.Context, hash string, root *os.Root, c replicaCommit) error {
+	if c.Manifest.Hash != hash {
+		return errors.New("replica hash mismatch")
+	}
+	c.Generation = rand.Text()
+	transferErr := c.transfer(ctx, func(ctx context.Context, key string, f *replicaFile) error {
+		fh, err := root.Open(f.Path)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = fh.Close() }()
+		h := sha256.New()
+		r := &io.LimitedReader{R: io.TeeReader(fh, h), N: f.Size + 1}
+		if err := a.objectStoreHome.Put(ctx, key, r, f.Size); err != nil {
+			return fmt.Errorf("put %s: %w", key, err)
+		}
+		digest := hex.EncodeToString(h.Sum(nil))
+		if r.N != 1 || (f.SHA256 != "" && f.SHA256 != digest) {
+			return fmt.Errorf("replica source changed: %s", f.Path)
+		}
+		f.SHA256 = digest
+		return nil
+	})
+	if transferErr != nil {
+		return transferErr
+	}
+	if err := c.validate(hash); err != nil {
+		return err
+	}
+	data, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	if len(data) > maxReplicaRecord {
+		return errors.New("replica commit too large")
+	}
+	return a.objectStoreHome.Put(ctx, hash+replicaKey, bytes.NewReader(data), int64(len(data)))
+}
+
+// Each worker owns the digest of its current file. Cancellation or a worker
+// failure prevents the caller from publishing a partially transferred tree.
+func (c *replicaCommit) transfer(ctx context.Context, fn func(context.Context, string, *replicaFile) error) error {
+	prefix := c.Manifest.Hash + "/" + c.Generation + "/"
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	jobs := make(chan *replicaFile, len(c.Files))
+	for i := range c.Files {
+		jobs <- &c.Files[i]
 	}
 	close(jobs)
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	errs := make(chan error, objectStoreUploadConcurrency)
 	var wg sync.WaitGroup
-	for i := 0; i < objectStoreUploadConcurrency; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range replicaConcurrency {
+		wg.Go(func() {
 			for f := range jobs {
 				if ctx.Err() != nil {
 					return
 				}
-				if err := a.uploadOneFileToObjectStore(ctx, hash, captureDir, f); err != nil {
-					select {
-					case errs <- err:
-						cancel()
-					default:
-					}
+				if err := fn(ctx, prefix+f.Path, f); err != nil {
+					cancel(err)
 					return
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
-	close(errs)
-	return <-errs
-}
-
-// uploadOneFileToObjectStore uploads a single file. key = "<hash>/<relpath>".
-func (a *Agent) uploadOneFileToObjectStore(ctx context.Context, hash, captureDir string, f dumpFile) error {
-	key := hash + "/" + f.relPath
-	// Idempotent skip: same key+size already in the bucket.
-	if info, err := a.objectStoreHome.Head(ctx, key); err == nil && info.Size == f.size {
-		return nil
-	}
-	fh, err := os.Open(filepath.Join(captureDir, filepath.FromSlash(f.relPath)))
-	if err != nil {
-		return fmt.Errorf("open %s: %w", f.relPath, err)
-	}
-	defer func() { _ = fh.Close() }()
-	if err := a.objectStoreHome.Put(ctx, key, fh, f.size); err != nil {
-		return fmt.Errorf("put %s: %w", key, err)
-	}
-	return nil
+	return context.Cause(ctx)
 }

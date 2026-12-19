@@ -98,6 +98,7 @@ func electionMutator(t *testing.T, el election.Elector, l2 checkpointstore.Backe
 	t.Helper()
 	return &Mutator{
 		Backend:         newBackend(t),
+		RestoreScope:    testRestoreScope,
 		L2Backend:       l2,
 		CacheDir:        "/opt/nvsnap",
 		Composer:        &rootfsonly.HashInputComposer{CUDADriverMajor: 580},
@@ -275,7 +276,7 @@ func TestElection_PromotedCaptureRestoresWithoutElecting(t *testing.T) {
 		VolumeMount: corev1.VolumeMount{Name: "x", MountPath: "/opt/nvsnap"},
 	}
 	m := electionMutator(t, el, l2)
-	manifest := checkpointstore.Manifest{CaptureMethod: "cachedir", Volumes: []checkpointstore.VolumeMeta{{Name: "v", MountPath: "/cache", Type: "emptyDir", FileCount: 1, SizeBytes: 1}}}
+	manifest := checkpointstore.Manifest{CaptureMethod: "cachedir", SourcePodMeta: testSourceIdentity(pod.Namespace), Volumes: []checkpointstore.VolumeMeta{{Name: "v", MountPath: "/cache", Type: "emptyDir", FileCount: 1, SizeBytes: 1}}}
 	if _, err := m.Backend.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcForManifest(t, manifest)}}, manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -290,6 +291,14 @@ func TestElection_PromotedCaptureRestoresWithoutElecting(t *testing.T) {
 	if v.annotations[election.RoleAnnotation] != "restore" || v.gates != 0 || len(v.claims) != 1 {
 		t.Errorf("restore decoration wrong: role=%q gates=%d claims=%v", v.annotations[election.RoleAnnotation], v.gates, v.claims)
 	}
+
+	m.RestoreScope = func(context.Context, string) (checkpointstore.FilesystemScope, error) {
+		return checkpointstore.FilesystemScope{Namespace: pod.Namespace, UID: "replacement"}, nil
+	}
+	patches, err = m.Mutate(t.Context(), pod)
+	if err != nil || len(withoutStamp(patches)) != 0 || el.called != 0 {
+		t.Fatalf("recreated namespace received %d restore patches, err=%v elected=%d", len(withoutStamp(patches)), err, el.called)
+	}
 }
 
 func TestElection_CaptureWithoutBoundClaimIsLeftAlone(t *testing.T) {
@@ -299,7 +308,7 @@ func TestElection_CaptureWithoutBoundClaimIsLeftAlone(t *testing.T) {
 	l2 := &pendingStub{pendingOK: true}
 	l2.mountErr = checkpointstore.ErrNotFound
 	m := electionMutator(t, el, l2)
-	manifest := checkpointstore.Manifest{CaptureMethod: "cachedir", Volumes: []checkpointstore.VolumeMeta{{Name: "v", MountPath: "/cache", Type: "emptyDir", FileCount: 1, SizeBytes: 1}}}
+	manifest := checkpointstore.Manifest{CaptureMethod: "cachedir", SourcePodMeta: testSourceIdentity(pod.Namespace), Volumes: []checkpointstore.VolumeMeta{{Name: "v", MountPath: "/cache", Type: "emptyDir", FileCount: 1, SizeBytes: 1}}}
 	if _, err := m.Backend.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcForManifest(t, manifest)}}, manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -384,7 +393,7 @@ func TestElection_EveryRolePinnedToTheArchitecture(t *testing.T) {
 		VolumeMount: corev1.VolumeMount{Name: "x", MountPath: "/opt/nvsnap"},
 	}
 	m := electionMutator(t, &fakeElector{role: election.RoleLeader}, l2)
-	manifest := checkpointstore.Manifest{CaptureMethod: "cachedir", Volumes: []checkpointstore.VolumeMeta{{Name: "v", MountPath: "/cache", Type: "emptyDir", FileCount: 1, SizeBytes: 1}}}
+	manifest := checkpointstore.Manifest{CaptureMethod: "cachedir", SourcePodMeta: testSourceIdentity(pod.Namespace), Volumes: []checkpointstore.VolumeMeta{{Name: "v", MountPath: "/cache", Type: "emptyDir", FileCount: 1, SizeBytes: 1}}}
 	if _, err := m.Backend.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcForManifest(t, manifest)}}, manifest); err != nil {
 		t.Fatal(err)
 	}

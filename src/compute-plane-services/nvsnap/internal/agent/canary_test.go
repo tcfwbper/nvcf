@@ -222,7 +222,7 @@ func stubGPUShareTool(t *testing.T, code int) {
 	script := canaryScript(t, code)
 	prev := gpushareToolRun
 	t.Cleanup(func() { gpushareToolRun = prev })
-	gpushareToolRun = func(ctx context.Context, _ int, _ []string, _ time.Duration, args ...string) (string, error) {
+	gpushareToolRun = func(ctx context.Context, _ gpuToolTarget, _ []string, _ time.Duration, args ...string) (string, error) {
 		if toolVerb(args) == "gpus" {
 			return canaryRunTool(ctx, `echo GPU-0`, args)
 		}

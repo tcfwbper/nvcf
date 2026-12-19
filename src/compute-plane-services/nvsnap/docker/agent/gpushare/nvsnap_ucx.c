@@ -49,6 +49,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <link.h>
+#include <limits.h>
 #include <linux/kcmp.h>
 #include <poll.h>
 #include <sched.h>
@@ -222,7 +223,8 @@ struct ux_obj {
     void *app;            /* the value the app holds */
     void *real;           /* UCX's object now; NULL while released, or dead */
     int dead;             /* an endpoint or rkey from before a release */
-    int alloc;            /* app is a stand-in we allocated */
+    int alloc;            /* app is a separately allocated stand-in */
+    int incomplete;       /* missing rebuild data after an allocation failure */
     struct ux_ucpl *lib;
     struct ux_obj *parent;   /* ctx of a worker or memh; worker of an ep; ep of an rkey */
     struct ux_blob *blobs;   /* a worker's addresses, a memh's packed rkeys, as given to the app */
@@ -275,7 +277,7 @@ struct ux_obj {
 
 static pthread_mutex_t ux_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct ux_obj **ux_objs;
-static int ux_n_objs, ux_cap_objs;
+static int ux_n_objs, ux_cap_objs, ux_pending;  /* pending creators have reserved space */
 
 /* By app value: an open-addressing table over objs indices. */
 static int *ux_tab;
@@ -290,11 +292,11 @@ static unsigned ux_hp(void *p)
     return (unsigned)x;
 }
 
-static void ux_tab_rebuild(unsigned cap)
+/* ux_mu held. Reindexing on deletion needs no allocation. Growth
+ * keeps the live table usable if the larger allocation fails. */
+static void ux_tab_rebuild(void)
 {
-    free(ux_tab);
-    ux_tab = malloc(cap * sizeof(int));
-    ux_tab_cap = cap;
+    unsigned cap = ux_tab_cap;
     for (unsigned i = 0; i < cap; i++) ux_tab[i] = -1;
     for (int k = 0; k < ux_n_objs; k++) {
         unsigned i = ux_hp(ux_objs[k]->app) & (cap - 1);
@@ -321,20 +323,51 @@ static int ux_held(void *app)
     return 0;
 }
 
-/* ux_mu held */
-static void ux_add(struct ux_obj *o)
+/* Reserve before calling UCX. Other creators, including callbacks,
+ * can run while ux_mu is dropped for the provider call. */
+static int ux_reserve(void)
 {
-    if (ux_n_objs == ux_cap_objs) {
-        ux_cap_objs = ux_cap_objs ? 2 * ux_cap_objs : 64;
-        ux_objs = realloc(ux_objs, ux_cap_objs * sizeof(*ux_objs));
+    unsigned need = (unsigned)ux_n_objs + ux_pending + 1;
+    if (need > (unsigned)ux_cap_objs) {
+        if (ux_cap_objs > INT_MAX / 2) return -1;
+        int cap = ux_cap_objs ? 2 * ux_cap_objs : 64;
+        struct ux_obj **v = realloc(ux_objs, cap * sizeof(*v));
+        if (!v) return -1;
+        ux_objs = v;
+        ux_cap_objs = cap;
     }
+    if (need >= ux_tab_cap / 2) {
+        if (ux_tab_cap > UINT_MAX / 2) return -1;
+        unsigned cap = ux_tab_cap ? 2 * ux_tab_cap : 128;
+        int *tab = malloc(cap * sizeof(*tab));
+        if (!tab) return -1;
+        free(ux_tab);
+        ux_tab = tab;
+        ux_tab_cap = cap;
+        ux_tab_rebuild();
+    }
+    ux_pending++;
+    return 0;
+}
+
+/* ux_mu held. A reserved record needs no more memory to be published.
+ * Keep its stand-in only if UCX reused an application handle. */
+static void *ux_add(struct ux_obj *o)
+{
+    /* A provider callback may have forked. The child discarded the
+     * reservation and refuses further use of inherited handles. */
+    if (ux_inherited) return o->real;
+    if (o->kind == K_CONFIG || !ux_held(o->real)) {
+        if (o->alloc) free(o->app);
+        o->alloc = 0;
+        o->app = o->real;
+    }
+    unsigned i = ux_hp(o->app) & (ux_tab_cap - 1);
+    while (ux_tab[i] >= 0) i = (i + 1) & (ux_tab_cap - 1);
+    ux_tab[i] = ux_n_objs;
     ux_objs[ux_n_objs++] = o;
-    if (2 * (unsigned)ux_n_objs >= ux_tab_cap) ux_tab_rebuild(ux_tab_cap ? 2 * ux_tab_cap : 128);
-    else {
-        unsigned i = ux_hp(o->app) & (ux_tab_cap - 1);
-        while (ux_tab[i] >= 0) i = (i + 1) & (ux_tab_cap - 1);
-        ux_tab[i] = ux_n_objs - 1;
-    }
+    ux_pending--;
+    return o->app;
 }
 
 static void ux_free_obj(struct ux_obj *o)
@@ -366,10 +399,16 @@ static void ux_keep_blob(struct ux_obj *o, char type, const void *p, size_t len)
 {
     for (int i = 0; i < o->n_blobs; i++)
         if (o->blobs[i].old_len == len && !memcmp(o->blobs[i].old, p, len)) return;
-    o->blobs = realloc(o->blobs, (o->n_blobs + 1) * sizeof(*o->blobs));
-    struct ux_blob *b = &o->blobs[o->n_blobs++];
-    *b = (struct ux_blob){ malloc(len), len, NULL, 0, type };
-    memcpy(b->old, p, len);
+    void *copy = malloc(len ? len : 1);
+    struct ux_blob *v = copy && o->n_blobs < INT_MAX ? realloc(o->blobs, (o->n_blobs + 1) * sizeof(*v)) : NULL;
+    if (!v) {
+        free(copy);
+        o->incomplete = 1;
+        return;
+    }
+    memcpy(copy, p, len);
+    o->blobs = v;
+    o->blobs[o->n_blobs++] = (struct ux_blob){ copy, len, NULL, 0, type };
 }
 
 /* Peers' old -> new bytes ("remap"): a stale address or rkey the app
@@ -668,29 +707,44 @@ static struct ux_obj *ux_take(void *app, enum ux_kind kind)
             }
         for (int k = 0; k < ux_n_objs; k++)
             if (ux_objs[k]->parent == o) ux_objs[k]->parent = NULL;  /* rkeys outlive their endpoint */
-        ux_tab_rebuild(ux_tab_cap);
+        ux_tab_rebuild();
     }
     pthread_mutex_unlock(&ux_mu);
     return o;
 }
 #define ux_take(app, kind) ux_held_by(ux_take(app, kind), __builtin_return_address(0), __func__)
 
-/* ux_mu held: the value to give the app for a new object real. */
-static void *ux_app_value(void *real, int *alloc)
-{
-    *alloc = ux_held(real);
-    return *alloc ? malloc(1) : real;
-}
-
-static struct ux_obj *ux_new_obj(enum ux_kind ux_kind, void *real, struct ux_ucpl *lib, struct ux_obj *parent)
+/* Reserve a record and an unambiguous stand-in before UCX can create
+ * anything. The record itself is live for exactly the handle's lifetime.
+ * Its address might itself be a value held over from a rebuild. */
+static struct ux_obj *ux_new_obj(enum ux_kind kind, void *real, struct ux_ucpl *lib, struct ux_obj *parent)
 {
     struct ux_obj *o = calloc(1, sizeof(*o));
-    o->kind = ux_kind;
+    if (!o) return NULL;
+    o->kind = kind;
     o->real = real;
     o->lib = lib;
     o->parent = parent;
-    if (ux_kind == K_WORKER) o->u.w.efd = o->u.w.real_efd = o->u.w.placeholder = -1;
+    if (kind == K_WORKER) o->u.w.efd = o->u.w.real_efd = o->u.w.placeholder = -1;
+    pthread_mutex_lock(&ux_mu);
+    o->alloc = kind != K_CONFIG && ux_held(o);
+    o->app = o->alloc ? malloc(1) : o;
+    if (!o->app || (o->alloc && ux_held(o->app)) || ux_reserve()) {
+        pthread_mutex_unlock(&ux_mu);
+        ux_free_obj(o);
+        return NULL;
+    }
+    pthread_mutex_unlock(&ux_mu);
     return o;
+}
+
+static void ux_cancel_obj(struct ux_obj *o)
+{
+    if (!o) return;
+    pthread_mutex_lock(&ux_mu);
+    if (!ux_inherited) ux_pending--;
+    pthread_mutex_unlock(&ux_mu);
+    ux_free_obj(o);
 }
 
 /* ---- The gate: new work waits while released. ------------------------- */
@@ -801,7 +855,14 @@ static void ux_track(ucs_status_ptr_t r, const ucp_request_param_t *p)
 
 /* ---- Context and config. --------------------------------------------- */
 
-static char *ux_dup_or_null(const char *s) { return s ? strdup(s) : NULL; }
+/* The provider call already succeeded. A missing copy must prevent
+ * capture while this object or a context using this config is live. */
+static char *ux_dup(struct ux_obj *o, const char *s)
+{
+    char *copy = s ? strdup(s) : NULL;
+    if (s && !copy) o->incomplete = 1;
+    return copy;
+}
 
 /* ucp_params_t's node_local_id (field_mask bit 9; in UCX 1.22's headers,
  * not in 1.16's): Open MPI 5's pml/ucx and osc/ucx set it. It follows name
@@ -859,12 +920,16 @@ API ucs_status_t ucp_config_read(const char *env_prefix, const char *filename, u
     UX_CONFIG_CALL(UCS_ERR_CANCELED);
     struct ux_ucpl *l = ux_lib_for(__builtin_return_address(0));
     if (!l) return UCS_ERR_NO_ELEM;
+    struct ux_obj *o = ux_new_obj(K_CONFIG, NULL, l, NULL);
+    if (!o) return UCS_ERR_NO_MEMORY;
     ucs_status_t s = l->config_read(env_prefix, filename, config_p);
-    if (s != UCS_OK) return s;
-    struct ux_obj *o = ux_new_obj(K_CONFIG, *config_p, l, NULL);
-    o->app = *config_p;
-    o->u.c.env_prefix = ux_dup_or_null(env_prefix);
-    o->u.c.filename = ux_dup_or_null(filename);
+    if (s != UCS_OK) {
+        ux_cancel_obj(o);
+        return s;
+    }
+    o->real = *config_p;
+    o->u.c.env_prefix = ux_dup(o, env_prefix);
+    o->u.c.filename = ux_dup(o, filename);
     pthread_mutex_lock(&ux_mu);
     ux_add(o);
     pthread_mutex_unlock(&ux_mu);
@@ -882,8 +947,13 @@ API ucs_status_t ucp_config_modify(ucp_config_t *config, const char *name, const
     ucs_status_t s = l->config_modify(config, name, value);
     if (s == UCS_OK && o) {
         pthread_mutex_lock(&ux_mu);
-        o->u.c.mods = realloc(o->u.c.mods, (o->u.c.n_mods + 1) * sizeof(*o->u.c.mods));
-        o->u.c.mods[o->u.c.n_mods++] = (struct ux_conf_mod){ strdup(name), strdup(value) };
+        struct ux_conf_mod *mods = o->u.c.n_mods < INT_MAX ?
+            realloc(o->u.c.mods, (o->u.c.n_mods + 1) * sizeof(*mods)) : NULL;
+        if (!mods) o->incomplete = 1;
+        else {
+            o->u.c.mods = mods;
+            mods[o->u.c.n_mods++] = (struct ux_conf_mod){ ux_dup(o, name), ux_dup(o, value) };
+        }
         pthread_mutex_unlock(&ux_mu);
     }
     return s;
@@ -897,7 +967,7 @@ API void ucp_config_release(ucp_config_t *config)
     if (o) {
         for (int k = 0; k < ux_n_objs; k++)
             if (ux_objs[k] == o) { ux_objs[k] = ux_objs[--ux_n_objs]; break; }
-        ux_tab_rebuild(ux_tab_cap);
+        ux_tab_rebuild();
     }
     pthread_mutex_unlock(&ux_mu);
     struct ux_ucpl *l = o ? o->lib : ux_lib_for(__builtin_return_address(0));
@@ -917,16 +987,23 @@ API ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor
     char *maker = ux_maker(__builtin_return_address(0));
     start_ctl(); /* "quiesce" must reach a process that uses UCX */
     ux_enter(1);
+    struct ux_obj *o = ux_new_obj(K_CTX, NULL, l, NULL);
+    if (!o) {
+        free(maker);
+        ux_leave();
+        return UCS_ERR_NO_MEMORY;
+    }
+    o->u.c.maker = maker;
+    if (!maker) o->incomplete = 1;
     ucs_status_t s = l->init_version(api_major_version, api_minor_version, params, config, context_p);
     if (s != UCS_OK) {
-        free(maker);
+        ux_cancel_obj(o);
         ux_leave();
         return s;
     }
-    struct ux_obj *o = ux_new_obj(K_CTX, *context_p, l, NULL);
+    o->real = *context_p;
     o->u.c.major = api_major_version;
     o->u.c.minor = api_minor_version;
-    o->u.c.maker = maker;
     ux_note_holder(__builtin_return_address(0), __func__);
     uint64_t fm = params->field_mask;
     o->u.c.unknown_bits = fm & ~ux_ctx_known;
@@ -939,7 +1016,7 @@ API ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor
     if (fm & UCP_PARAM_FIELD_MT_WORKERS_SHARED) o->u.c.p.mt_workers_shared = params->mt_workers_shared;
     if (fm & UCP_PARAM_FIELD_ESTIMATED_NUM_EPS) o->u.c.p.estimated_num_eps = params->estimated_num_eps;
     if (fm & UCP_PARAM_FIELD_ESTIMATED_NUM_PPN) o->u.c.p.estimated_num_ppn = params->estimated_num_ppn;
-    if (fm & UCP_PARAM_FIELD_NAME) o->u.c.name = ux_dup_or_null(params->name);
+    if (fm & UCP_PARAM_FIELD_NAME) o->u.c.name = ux_dup(o, params->name);
     if (fm & UX_PARAM_FIELD_NODE_LOCAL_ID)
         memcpy(&o->u.c.node_local_id, (const char *)params + UX_NODE_LOCAL_ID_AT, sizeof(o->u.c.node_local_id));
     pthread_mutex_lock(&ux_mu);
@@ -947,16 +1024,17 @@ API ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor
     o->u.c.config_unseen = config && !c;
     if (c) {
         o->u.c.has_config = 1;
-        o->u.c.env_prefix = ux_dup_or_null(c->u.c.env_prefix);
-        o->u.c.filename = ux_dup_or_null(c->u.c.filename);
-        o->u.c.mods = calloc(c->u.c.n_mods ? c->u.c.n_mods : 1, sizeof(*o->u.c.mods));
-        for (int i = 0; i < c->u.c.n_mods; i++)
-            o->u.c.mods[i] = (struct ux_conf_mod){ strdup(c->u.c.mods[i].name), strdup(c->u.c.mods[i].value) };
-        o->u.c.n_mods = c->u.c.n_mods;
+        if (c->incomplete) o->incomplete = 1;
+        o->u.c.env_prefix = ux_dup(o, c->u.c.env_prefix);
+        o->u.c.filename = ux_dup(o, c->u.c.filename);
+        if (c->u.c.n_mods && !(o->u.c.mods = calloc(c->u.c.n_mods, sizeof(*o->u.c.mods)))) o->incomplete = 1;
+        else {
+            for (int i = 0; i < c->u.c.n_mods; i++)
+                o->u.c.mods[i] = (struct ux_conf_mod){ ux_dup(o, c->u.c.mods[i].name), ux_dup(o, c->u.c.mods[i].value) };
+            o->u.c.n_mods = c->u.c.n_mods;
+        }
     }
-    o->app = ux_app_value(*context_p, &o->alloc);
-    *context_p = o->app;
-    ux_add(o);
+    *context_p = ux_add(o);
     pthread_mutex_unlock(&ux_mu);
     ux_leave();
     return s;
@@ -1017,12 +1095,18 @@ API ucs_status_t ucp_worker_create(ucp_context_h context, const ucp_worker_param
         ux_leave();
         return UCS_ERR_NO_ELEM;
     }
+    struct ux_obj *o = c ? ux_new_obj(K_WORKER, NULL, l, c) : NULL;
+    if (c && !o) {
+        ux_leave();
+        return UCS_ERR_NO_MEMORY;
+    }
     ucs_status_t s = l->worker_create(UREAL(c, context), params, worker_p);
     if (s != UCS_OK || !c) {
+        ux_cancel_obj(o);
         ux_leave();
         return s;
     }
-    struct ux_obj *o = ux_new_obj(K_WORKER, *worker_p, l, c);
+    o->real = *worker_p;
     uint64_t fm = params->field_mask;
     o->u.w.unknown_bits = fm & ~ux_worker_known;
     o->u.w.p.field_mask = fm & ux_worker_known;
@@ -1032,13 +1116,11 @@ API ucs_status_t ucp_worker_create(ucp_context_h context, const ucp_worker_param
     if (fm & UCP_WORKER_PARAM_FIELD_USER_DATA) o->u.w.p.user_data = params->user_data;
     if (fm & UCP_WORKER_PARAM_FIELD_EVENT_FD) o->u.w.p.event_fd = params->event_fd;
     if (fm & UCP_WORKER_PARAM_FIELD_FLAGS) o->u.w.p.flags = params->flags;
-    if (fm & UCP_WORKER_PARAM_FIELD_NAME) o->u.w.name = ux_dup_or_null(params->name);
+    if (fm & UCP_WORKER_PARAM_FIELD_NAME) o->u.w.name = ux_dup(o, params->name);
     if (fm & UCP_WORKER_PARAM_FIELD_AM_ALIGNMENT) o->u.w.p.am_alignment = params->am_alignment;
     if (fm & UCP_WORKER_PARAM_FIELD_CLIENT_ID) o->u.w.p.client_id = params->client_id;
     pthread_mutex_lock(&ux_mu);
-    o->app = ux_app_value(*worker_p, &o->alloc);
-    *worker_p = o->app;
-    ux_add(o);
+    *worker_p = ux_add(o);
     pthread_mutex_unlock(&ux_mu);
     ux_leave();
     return s;
@@ -1163,6 +1245,7 @@ static ucs_status_t ux_set_am(struct ux_obj *o, void *real_worker, const ucp_am_
     ucp_am_handler_param_t p = *param;
     if ((p.field_mask & UCP_AM_HANDLER_PARAM_FIELD_CB) && p.cb) {
         struct ux_am_tramp *t = malloc(sizeof(*t));
+        if (!t) return UCS_ERR_NO_MEMORY;
         t->cb = p.cb;
         t->arg = (p.field_mask & UCP_AM_HANDLER_PARAM_FIELD_ARG) ? p.arg : NULL;
         p.cb = ux_am_cb;
@@ -1306,6 +1389,10 @@ API ucs_status_t ucp_ep_create(ucp_worker_h worker, const ucp_ep_params_t *param
      * UCX's value for the endpoint, which differs from the app's only for a
      * stand-in.) */
     struct ux_obj *o = ux_new_obj(K_EP, NULL, l, w);
+    if (!o) {
+        ux_leave();
+        return UCS_ERR_NO_MEMORY;
+    }
     ucp_ep_h real;
     ucp_ep_params_t copy;
     const ucp_ep_params_t *p = params;
@@ -1317,7 +1404,7 @@ API ucs_status_t ucp_ep_create(ucp_worker_h worker, const ucp_ep_params_t *param
     }
     ucs_status_t s = l->ep_create(w->real, p, &real);
     if (s != UCS_OK) {
-        free(o);
+        ux_cancel_obj(o);
         ux_leave();
         return s;
     }
@@ -1326,15 +1413,13 @@ API ucs_status_t ucp_ep_create(ucp_worker_h worker, const ucp_ep_params_t *param
     if ((params->field_mask & UCP_EP_PARAM_FIELD_REMOTE_ADDRESS) && !(params->field_mask & ~ux_ep_known) &&
         !(params->field_mask & (UCP_EP_PARAM_FIELD_SOCK_ADDR | UCP_EP_PARAM_FIELD_CONN_REQUEST))) {
         o->u.e.p = *params;
-        o->u.e.name = (params->field_mask & UCP_EP_PARAM_FIELD_NAME) ? ux_dup_or_null(params->name) : NULL;
+        o->u.e.name = (params->field_mask & UCP_EP_PARAM_FIELD_NAME) ? ux_dup(o, params->name) : NULL;
         o->u.e.addr_n = ux_peek(o->u.e.addr, params->address, sizeof(o->u.e.addr));
         o->u.e.revivable = o->u.e.addr_n >= 16;
     }
     pthread_mutex_lock(&ux_mu);
     o->real = real;
-    o->app = ux_app_value(real, &o->alloc);
-    *ep_p = o->app;
-    ux_add(o);
+    *ep_p = ux_add(o);
     pthread_mutex_unlock(&ux_mu);
     ux_leave();
     return s;
@@ -1433,22 +1518,23 @@ API ucs_status_t ucp_ep_rkey_unpack(ucp_ep_h ep, const void *rkey_buffer, ucp_rk
     struct ux_obj *e = ux_look(ep, K_EP);
     struct ux_ucpl *l = ULIB(e);
     ucs_status_t s;
+    struct ux_obj *o = NULL;
     if (e && e->dead) s = UCS_ERR_CONNECTION_RESET;
     else if (!l) s = UCS_ERR_NO_ELEM;
-    else if ((s = l->ep_rkey_unpack(UREAL(e, ep), ux_rebound_rkey(rkey_buffer), rkey_p)) == UCS_OK && e) {
-        struct ux_obj *o = ux_new_obj(K_RKEY, *rkey_p, l, e);
+    else if (e && !(o = ux_new_obj(K_RKEY, NULL, l, e))) s = UCS_ERR_NO_MEMORY;
+    else if ((s = l->ep_rkey_unpack(UREAL(e, ep), ux_rebound_rkey(rkey_buffer), rkey_p)) == UCS_OK && o) {
+        o->real = *rkey_p;
         unsigned char *kb = malloc(UX_RKEY_MAX);
         size_t kn = kb ? ux_peek(kb, rkey_buffer, UX_RKEY_MAX) : 0;
+        if (!kb) o->incomplete = 1;
         unsigned char *kt = kn ? realloc(kb, kn) : NULL;
-        if (!kt) free(kb), kn = 0;
-        o->u.k.buf = kt;
+        if (!kn) free(kb);
+        o->u.k.buf = kn && !kt ? kb : kt;
         o->u.k.buf_n = kn;
         pthread_mutex_lock(&ux_mu);
-        o->app = ux_app_value(*rkey_p, &o->alloc);
-        *rkey_p = o->app;
-        ux_add(o);
+        *rkey_p = ux_add(o);
         pthread_mutex_unlock(&ux_mu);
-    }
+    } else ux_cancel_obj(o);
     ux_leave();
     return s;
 }
@@ -1483,12 +1569,18 @@ API ucs_status_t ucp_mem_map(ucp_context_h context, const ucp_mem_map_params_t *
         ux_leave();
         return UCS_ERR_NO_ELEM;
     }
+    struct ux_obj *o = c ? ux_new_obj(K_MEMH, NULL, l, c) : NULL;
+    if (c && !o) {
+        ux_leave();
+        return UCS_ERR_NO_MEMORY;
+    }
     ucs_status_t s = l->mem_map(UREAL(c, context), params, memh_p);
     if (s != UCS_OK || !c) {
+        ux_cancel_obj(o);
         ux_leave();
         return s;
     }
-    struct ux_obj *o = ux_new_obj(K_MEMH, *memh_p, l, c);
+    o->real = *memh_p;
     uint64_t fm = params->field_mask;
     o->u.m.p.field_mask = fm & ux_mem_known & ~UCP_MEM_MAP_PARAM_FIELD_EXPORTED_MEMH_BUFFER;
     if (fm & UCP_MEM_MAP_PARAM_FIELD_ADDRESS) o->u.m.p.address = params->address;
@@ -1500,9 +1592,7 @@ API ucs_status_t ucp_mem_map(ucp_context_h context, const ucp_mem_map_params_t *
                           !(fm & UCP_MEM_MAP_PARAM_FIELD_ADDRESS) || !params->address ||
                           ((fm & UCP_MEM_MAP_PARAM_FIELD_FLAGS) && (params->flags & UCP_MEM_MAP_ALLOCATE));
     pthread_mutex_lock(&ux_mu);
-    o->app = ux_app_value(*memh_p, &o->alloc);
-    *memh_p = o->app;
-    ux_add(o);
+    *memh_p = ux_add(o);
     pthread_mutex_unlock(&ux_mu);
     ux_leave();
     return s;
@@ -1847,6 +1937,8 @@ static const char *ux_unreleasable(char *why, size_t n)
 {
     for (int k = 0; k < ux_n_objs; k++) {
         struct ux_obj *o = ux_objs[k];
+        if (o->kind != K_CONFIG && o->incomplete)
+            return "out of memory recording UCX rebuild data";
         if (o->kind == K_CTX && o->u.c.unknown_bits)
             return snprintf(why, n, "a UCX context made by %s set ucp_params_t field_mask bits %#llx, which this "
                             "library cannot give UCX again", o->u.c.maker, (unsigned long long)o->u.c.unknown_bits), why;
@@ -3150,11 +3242,11 @@ int nvsnap_ucx_revive(char *reply, size_t n)
  * close an fd, or run a destructor. Keep the loaded library bindings. */
 static void ux_child_reset(void)
 {
-    if (ux_n_objs || ux_inflight || ux_inflight_req || ux_outstanding || ux_released || ux_poisoned ||
+    if (ux_n_objs || ux_pending || ux_inflight || ux_inflight_req || ux_outstanding || ux_released || ux_poisoned ||
         ux_configuring || ucx_dev_live || n_ucx_dev_tab)
         ux_inherited = 1;
     ux_objs = NULL;
-    ux_n_objs = ux_cap_objs = 0;
+    ux_n_objs = ux_cap_objs = ux_pending = 0;
     ux_tab = NULL;
     ux_tab_cap = 0;
     ux_rb = ux_stage = NULL;

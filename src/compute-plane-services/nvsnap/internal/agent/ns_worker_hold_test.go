@@ -17,7 +17,9 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
@@ -238,6 +240,44 @@ func TestNSStructuralRefusalTriedAgainWhenWhatDecidedItChanges(t *testing.T) {
 		change()
 		if why := blocks(); why != "" {
 			t.Errorf("%s: still refused: %s", name, why)
+		}
+	}
+}
+
+// The Helm utils worker is deliberately outside the captured members.
+// It can be replaced without changing the GPU snapshot of a refusal.
+func TestCaptureDecisionReleasesReplacementWorker(t *testing.T) {
+	ctx := t.Context()
+	const ns = "sr-a"
+	ctrl := true
+	gpu := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "engine", UID: "same-engine",
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "engine", UID: "rs", Controller: &ctrl}}},
+		Spec: corev1.PodSpec{NodeName: "n1", Containers: []corev1.Container{{Name: "main", Image: "example/engine", Command: []string{"serve"},
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}}}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	kc := fake.NewSimpleClientset(gpu, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: "ns-uid", Labels: map[string]string{"function-version-id": "version"}}})
+	a := &Agent{kubeClient: kc, log: quietLog(), config: Config{CheckpointDir: t.TempDir(), NodeName: "n1"}}
+	n := a.namespaceCapture()
+	pods := kc.CoreV1().Pods(ns)
+	for i := range 2 {
+		p := heldPod("utils", "n1", time.Now().Add(time.Minute), time.Minute)
+		p.UID = types.UID("utils-" + strconv.Itoa(i))
+		p.Spec.Containers = []corev1.Container{{Name: "utils", Env: []corev1.EnvVar{{Name: "INSTANCE_ID", Value: "i"}}}}
+		if _, err := pods.Create(ctx, p, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		n.attempt(ctx, ns)
+		if _, ok := n.decided.Load(ns); !ok {
+			t.Fatal("GPU without fingerprint did not produce a decision")
+		}
+		n.renewWorkerHold(ctx, p)
+		if _, held := holdOf(t, kc, p.Name); held {
+			t.Fatalf("worker %d remained held after the refusal", i)
+		}
+		if err := pods.Delete(ctx, p.Name, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

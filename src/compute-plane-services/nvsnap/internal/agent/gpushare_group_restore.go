@@ -413,6 +413,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 				// replaced under the same name since awaitTargetPods
 				// saw it is refused before anything is restored.
 				PlaceholderPodUID:         m.PlaceholderUID,
+				VerifyPlaceholder:         req.refusedIsFailure,
 				ReservePIDs:               m.ReservePIDs,
 				GPUShareFabricSession:     res.Session,
 				InetAddrMap:               addrMap,

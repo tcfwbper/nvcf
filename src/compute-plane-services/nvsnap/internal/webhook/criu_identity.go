@@ -27,9 +27,13 @@ func (m *Mutator) criuIdentityPatches(ctx context.Context, pod *corev1.Pod) []Pa
 	if !ok {
 		return nil
 	}
+	size := m.groupSize(ctx, pod)
+	if size == 0 {
+		return nil
+	}
 	mp := newMetaPatcher(pod)
 	patches := mp.annotation(CacheURIAnnotation, uri)
 	patches = append(patches, mp.annotation(modelvolume.CacheOrdinalAnnotation, strconv.Itoa(podOrdinal(pod)))...)
-	patches = append(patches, mp.annotation(modelvolume.CacheGroupSizeAnnotation, strconv.Itoa(m.groupSize(ctx, pod)))...)
+	patches = append(patches, mp.annotation(modelvolume.CacheGroupSizeAnnotation, strconv.Itoa(size))...)
 	return patches
 }

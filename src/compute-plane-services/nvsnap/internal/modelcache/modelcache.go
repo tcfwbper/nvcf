@@ -159,10 +159,10 @@ type Manifest struct {
 
 // RuleVersion is the completeness rule's version. A verdict an earlier
 // version gave is not served: the agent judges the generation again
-// (Store.Restamp) before any pod seeds from it. Version 2: for a
-// download that varies by pod, a tree is shared only when an index names
-// every shard, in the key's model directory.
-const RuleVersion = 2
+// (Store.Restamp) before any pod seeds from it. Version 3 checks
+// each model component independently. A draft index cannot certify
+// the primary model's weights.
+const RuleVersion = 3
 
 // Servable reports whether a generation with this manifest may be seeded
 // from or served: the completeness rule, in its current version, passed

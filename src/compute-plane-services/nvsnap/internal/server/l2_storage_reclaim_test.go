@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -27,7 +28,7 @@ import (
 
 func l2PV(name, handle string, policy corev1.PersistentVolumeReclaimPolicy, labels map[string]string, claimNS, claim string) *corev1.PersistentVolume {
 	pv := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, UID: types.UID("pv-uid-" + name), ResourceVersion: "1"},
 		Spec: corev1.PersistentVolumeSpec{
 			Capacity:                      corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")},
 			PersistentVolumeReclaimPolicy: policy,
@@ -49,13 +50,20 @@ func l2PV(name, handle string, policy corev1.PersistentVolumeReclaimPolicy, labe
 func claimUID(ns, name string) types.UID { return types.UID("uid-" + ns + "-" + name) }
 
 // boundClaim is an nvsnap claim (managed-by label) naming volume.
-func boundClaim(ns, name, volume string, labels map[string]string) *corev1.PersistentVolumeClaim {
-	l := map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}
+func boundClaim(hash, ns, name, volume string, labels map[string]string) *corev1.PersistentVolumeClaim {
+	l := map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/per-capture": "true"}
+	short := checkpointstore.ShortHash(hash)
+	switch name {
+	case "rox-" + short:
+		l["nvsnap.io/role"], l["nvsnap.io/hash-short"] = "reader", short
+	case "rwx-" + short:
+		l["nvsnap.io/role"] = "writer"
+	}
 	for k, v := range labels {
 		l[k] = v
 	}
 	return &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: l, UID: claimUID(ns, name)},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: l, UID: claimUID(ns, name), ResourceVersion: "1", Annotations: map[string]string{"nvsnap.io/capture-hash": hash}},
 		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: volume},
 	}
 }
@@ -105,8 +113,8 @@ func TestDeleteL2Artifacts_ReclaimsSharedVolumeStorage(t *testing.T) {
 		l2PV("pvc-primary", "zone:csi-primary:uuid1:"+ns, corev1.PersistentVolumeReclaimRetain, nil, ns, "rwx-"+short),
 		l2PV("nvsnap-ro-pv-"+short, "zone:csi-primary:uuid1:"+ns, corev1.PersistentVolumeReclaimRetain, viewLabels, ns, "rox-"+short),
 		l2PV("nvsnap-ro-pv-"+short+"-reader", "zone:csi-primary:uuid1:"+readerNS, corev1.PersistentVolumeReclaimRetain, nsViewLabels, readerNS, "rox-"+short),
-		boundClaim(ns, "rox-"+short, "nvsnap-ro-pv-"+short, nil),
-		boundClaim(readerNS, "rox-"+short, "nvsnap-ro-pv-"+short+"-reader", map[string]string{"nvsnap.io/hash-short": short}),
+		boundClaim(hash, ns, "rox-"+short, "nvsnap-ro-pv-"+short, nil),
+		boundClaim(hash, readerNS, "rox-"+short, "nvsnap-ro-pv-"+short+"-reader", map[string]string{"nvsnap.io/hash-short": short}),
 		// Another checkpoint's volume: must stay as it is.
 		l2PV("pvc-other", "zone:csi-other:uuid2:"+ns, corev1.PersistentVolumeReclaimRetain, nil, "", ""),
 	)
@@ -149,7 +157,7 @@ func TestDeleteL2Artifacts_ReclaimsUnpromotedWriterStorage(t *testing.T) {
 	// provisioned volume under a Retain storage class.
 	mustCreate(t, s,
 		l2PV("pvc-writer", "zone:csi-writer:uuid3:"+ns, corev1.PersistentVolumeReclaimRetain, nil, ns, "rwx-"+short),
-		boundClaim(ns, "rwx-"+short, "pvc-writer", nil),
+		boundClaim(hash, ns, "rwx-"+short, "pvc-writer", nil),
 	)
 
 	var res cascadeDeleteResult
@@ -166,9 +174,8 @@ func TestDeleteL2Artifacts_ReclaimsUnpromotedWriterStorage(t *testing.T) {
 	}
 }
 
-// A delete interrupted after the views went (the promoter finds the
-// primary only through a view) is retried: the Released primary still
-// names the writer claim it was bound to, and is handed back.
+// A verified primary marked before losing the last view must still be
+// handed back if cleanup is interrupted and the claim is already gone.
 func TestDeleteL2Artifacts_RetryReclaimsAnOrphanedPrimary(t *testing.T) {
 	hash := "ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56"
 	short := checkpointstore.ShortHash(hash)
@@ -176,7 +183,7 @@ func TestDeleteL2Artifacts_RetryReclaimsAnOrphanedPrimary(t *testing.T) {
 	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
 	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rwx-"+short, metav1.DeleteOptions{})
 	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rox-"+short, metav1.DeleteOptions{})
-	primary := l2PV("pvc-orphan", "zone:csi-orphan:uuid4:"+ns, corev1.PersistentVolumeReclaimRetain, nil, ns, "rwx-"+short)
+	primary := l2PV("pvc-orphan", "zone:csi-orphan:uuid4:"+ns, corev1.PersistentVolumeReclaimRetain, map[string]string{"nvsnap.io/reclaim-pending": short}, ns, "rwx-"+short)
 	primary.Status.Phase = corev1.VolumeReleased
 	other := l2PV("pvc-elsewhere", "zone:csi-x:uuid5:other", corev1.PersistentVolumeReclaimRetain, nil, "other", "rwx-"+short)
 	other.Status.Phase = corev1.VolumeReleased
@@ -202,7 +209,7 @@ func TestDeleteL2Artifacts_LookupFailureKeepsTheClaims(t *testing.T) {
 	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
 	mustCreate(t, s,
 		l2PV("pvc-w", "zone:csi-w:uuid6:"+ns, corev1.PersistentVolumeReclaimRetain, nil, ns, "rwx-"+short),
-		boundClaim(ns, "rwx-"+short, "pvc-w", nil),
+		boundClaim(hash, ns, "rwx-"+short, "pvc-w", nil),
 	)
 	s.kubeClient.(*kubefake.Clientset).PrependReactor("get", "persistentvolumes", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("apiserver unavailable")
@@ -234,7 +241,7 @@ func TestDeleteL2Artifacts_BoundWriterKeepsPrimaryWhileAViewRemains(t *testing.T
 		"nvsnap.io/hash-short": short, "nvsnap.io/namespace": readerNS, "nvsnap.io/source-pv": "pvc-primary"}
 	mustCreate(t, s,
 		l2PV("pvc-primary", "zone:csi-p:uuid7:"+ns, corev1.PersistentVolumeReclaimRetain, nil, ns, "rwx-"+short),
-		boundClaim(ns, "rwx-"+short, "pvc-primary", nil),
+		boundClaim(hash, ns, "rwx-"+short, "pvc-primary", nil),
 		l2PV(heldView, "zone:csi-p:uuid7:"+readerNS, corev1.PersistentVolumeReclaimRetain, nsViewLabels, readerNS, "rox-"+short),
 	)
 	// A pod still mounts the reader claim: the view's deletion stays
@@ -328,7 +335,7 @@ func TestDeleteL2Artifacts_ReclaimsClonesInOtherNamespaces(t *testing.T) {
 	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rwx-"+short, metav1.DeleteOptions{})
 	mustCreate(t, s,
 		l2PV("pvc-clone", "zone:csi-clone:uuid10:"+cloneNS, corev1.PersistentVolumeReclaimRetain, nil, cloneNS, "rox-"+short),
-		boundClaim(cloneNS, "rox-"+short, "pvc-clone", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}),
+		boundClaim(hash, cloneNS, "rox-"+short, "pvc-clone", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}),
 	)
 
 	var res cascadeDeleteResult
@@ -354,7 +361,7 @@ func TestDeleteL2Artifacts_CloneReclaimFailureKeepsTheClaim(t *testing.T) {
 	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
 	mustCreate(t, s,
 		l2PV("pvc-clone", "zone:csi-clone:uuid11:"+cloneNS, corev1.PersistentVolumeReclaimRetain, nil, cloneNS, "rox-"+short),
-		boundClaim(cloneNS, "rox-"+short, "pvc-clone", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}),
+		boundClaim(hash, cloneNS, "rox-"+short, "pvc-clone", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}),
 	)
 	s.kubeClient.(*kubefake.Clientset).PrependReactor("patch", "persistentvolumes", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		return a.(k8stesting.PatchAction).GetName() == "pvc-clone", nil, errors.New("apiserver unavailable")
@@ -381,7 +388,7 @@ func TestDeleteL2Artifacts_LeavesAnotherNamespacesPromoteVolume(t *testing.T) {
 	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
 	mustCreate(t, s,
 		l2PV("pvc-their-rox", "zone:csi-o:uuid12:"+otherNS, corev1.PersistentVolumeReclaimRetain, nil, otherNS, "rox-"+short),
-		boundClaim(otherNS, "rox-"+short, "pvc-their-rox", map[string]string{"nvsnap.io/hash-short": short}),
+		boundClaim(hash, otherNS, "rox-"+short, "pvc-their-rox", map[string]string{"nvsnap.io/hash-short": short}),
 	)
 	var res cascadeDeleteResult
 	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
@@ -400,9 +407,9 @@ func TestDeleteL2Artifacts_LeavesAnotherNamespacesPromoteClaim(t *testing.T) {
 	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
 	mustCreate(t, s,
 		l2PV("pvc-own-rox", "zone:csi-a:uuid13:"+ns, corev1.PersistentVolumeReclaimRetain, nil, ns, "rox-"+short),
-		boundClaim(ns, "rox-"+short, "pvc-own-rox", map[string]string{"nvsnap.io/hash-short": short}),
+		boundClaim(hash, ns, "rox-"+short, "pvc-own-rox", map[string]string{"nvsnap.io/hash-short": short}),
 		l2PV("pvc-their-rox", "zone:csi-b:uuid14:"+otherNS, corev1.PersistentVolumeReclaimRetain, nil, otherNS, "rox-"+short),
-		boundClaim(otherNS, "rox-"+short, "pvc-their-rox", map[string]string{"nvsnap.io/hash-short": short}),
+		boundClaim(hash, otherNS, "rox-"+short, "pvc-their-rox", map[string]string{"nvsnap.io/hash-short": short}),
 	)
 	var res cascadeDeleteResult
 	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
@@ -433,9 +440,9 @@ func TestDeleteL2Artifacts_KeepsClonesWhileAnotherNamespaceHasItsPromote(t *test
 	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
 	mustCreate(t, s,
 		l2PV("pvc-their-rox", "zone:csi-b:uuid15:"+otherNS, corev1.PersistentVolumeReclaimRetain, nil, otherNS, "rox-"+short),
-		boundClaim(otherNS, "rox-"+short, "pvc-their-rox", map[string]string{"nvsnap.io/hash-short": short}),
+		boundClaim(hash, otherNS, "rox-"+short, "pvc-their-rox", map[string]string{"nvsnap.io/hash-short": short}),
 		l2PV("pvc-clone", "zone:csi-c:uuid16:"+cloneNS, corev1.PersistentVolumeReclaimRetain, nil, cloneNS, "rox-"+short),
-		boundClaim(cloneNS, "rox-"+short, "pvc-clone", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}),
+		boundClaim(hash, cloneNS, "rox-"+short, "pvc-clone", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}),
 	)
 	var res cascadeDeleteResult
 	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
@@ -462,7 +469,7 @@ func TestDeleteL2Artifacts_CloneMintedDuringDeleteKeepsItsClaim(t *testing.T) {
 	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
 	mustCreate(t, s,
 		l2PV("pvc-clone", "zone:csi-c:uuid17:"+cloneNS, corev1.PersistentVolumeReclaimRetain, nil, cloneNS, "rox-"+short),
-		boundClaim(cloneNS, "rox-"+short, "pvc-clone", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}),
+		boundClaim(hash, cloneNS, "rox-"+short, "pvc-clone", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}),
 	)
 	kc := s.kubeClient.(*kubefake.Clientset)
 	late := false
@@ -472,7 +479,7 @@ func TestDeleteL2Artifacts_CloneMintedDuringDeleteKeepsItsClaim(t *testing.T) {
 		}
 		late = true
 		pv := l2PV("pvc-late", "zone:csi-l:uuid18:"+lateNS, corev1.PersistentVolumeReclaimRetain, nil, lateNS, "rox-"+short)
-		c := boundClaim(lateNS, "rox-"+short, "pvc-late", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": lateNS})
+		c := boundClaim(hash, lateNS, "rox-"+short, "pvc-late", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": lateNS})
 		if err := kc.Tracker().Add(pv); err != nil {
 			return true, nil, err
 		}
@@ -503,10 +510,10 @@ func TestDeleteL2Artifacts_NeverReclaimsAPVBoundToAnotherClaim(t *testing.T) {
 	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
 	mustCreate(t, s,
 		l2PV("pvc-service", "zone:csi-s:uuid19:svc", corev1.PersistentVolumeReclaimRetain, nil, "svc-ns", "data"),
-		boundClaim("svc-ns", "data", "pvc-service", nil),
+		boundClaim(hash, "svc-ns", "data", "pvc-service", nil),
 	)
 	for _, name := range []string{"rwx-" + short, "rox-" + short} {
-		c := boundClaim(ns, name, "pvc-service", map[string]string{"app.kubernetes.io/managed-by": "nvsnap"})
+		c := boundClaim(hash, ns, name, "pvc-service", map[string]string{"app.kubernetes.io/managed-by": "nvsnap"})
 		c.Status.Phase = corev1.ClaimPending
 		mustCreate(t, s, c)
 	}
@@ -545,7 +552,7 @@ func TestDeleteL2Artifacts_ReclaimsOnlyAVolumeProvisionedForTheClaim(t *testing.
 			const ns = "fn-o"
 			s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
 			pv := l2PV("pvc-w", "zone:csi-w:uuid20:"+ns, corev1.PersistentVolumeReclaimRetain, nil, ns, "rwx-"+short)
-			c := boundClaim(ns, "rwx-"+short, "pvc-w", nil)
+			c := boundClaim(hash, ns, "rwx-"+short, "pvc-w", nil)
 			spoil(c, pv)
 			mustCreate(t, s, pv, c)
 
@@ -573,7 +580,7 @@ func TestDeleteL2Artifacts_CloneNamingAnotherClaimsPVKeepsIt(t *testing.T) {
 	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
 	mustCreate(t, s,
 		l2PV("pvc-service", "zone:csi-s:uuid21:svc", corev1.PersistentVolumeReclaimRetain, nil, "svc-ns", "data"),
-		boundClaim(cloneNS, "rox-"+short, "pvc-service", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}),
+		boundClaim(hash, cloneNS, "rox-"+short, "pvc-service", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}),
 	)
 	var res cascadeDeleteResult
 	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
@@ -629,8 +636,8 @@ func TestDeleteL2Artifacts_LegacyReaderUnderOverlayTransformKeepsThePrimary(t *t
 		primary,
 		onDriver(l2PV("nvsnap-ro-pv-"+short, "zone:csi-primary:uuid1:"+ns, corev1.PersistentVolumeReclaimRetain, viewLabels, ns, "rox-"+short)),
 		onDriver(l2PV(readerView, "zone:csi-primary:uuid1:"+readerNS, corev1.PersistentVolumeReclaimRetain, readerLabels, readerNS, "rox-"+short)),
-		boundClaim(ns, "rox-"+short, "nvsnap-ro-pv-"+short, nil),
-		boundClaim(readerNS, "rox-"+short, readerView, map[string]string{"nvsnap.io/hash-short": short}),
+		boundClaim(hash, ns, "rox-"+short, "nvsnap-ro-pv-"+short, nil),
+		boundClaim(hash, readerNS, "rox-"+short, readerView, map[string]string{"nvsnap.io/hash-short": short}),
 	)
 	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rwx-"+short, metav1.DeleteOptions{})
 	inUse := true
@@ -674,7 +681,7 @@ func TestDeleteL2Artifacts_RemovesACloneClaimWhosePVIsGone(t *testing.T) {
 	const ns, cloneNS = "fn-gone", "fn-restore"
 	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
 	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rwx-"+short, metav1.DeleteOptions{})
-	mustCreate(t, s, boundClaim(cloneNS, "rox-"+short, "pvc-gone", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}))
+	mustCreate(t, s, boundClaim(hash, cloneNS, "rox-"+short, "pvc-gone", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}))
 
 	var res cascadeDeleteResult
 	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
@@ -684,5 +691,299 @@ func TestDeleteL2Artifacts_RemovesACloneClaimWhosePVIsGone(t *testing.T) {
 	}
 	if _, err := s.kubeClient.CoreV1().PersistentVolumeClaims(cloneNS).Get(context.Background(), "rox-"+short, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("clone claim of a gone PV survived (err=%v)", err)
+	}
+}
+
+func TestPromoteDoesNotPublishUnmanagedReader(t *testing.T) {
+	hash := "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+	s := newCascadeTestServer(t, hash, "fn", []string{"row-1"})
+	mustCreate(t, s, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "rox-" + checkpointstore.ShortHash(hash), Namespace: "fn"}})
+	s.maybeMarkPVCPromoteReady(t.Context(), "fn", hash, s.log)
+	state, _, err := s.catalog.GetPVCPromoteStateByHash(hash)
+	if err != nil || state == "ready" {
+		t.Fatalf("unmanaged claim marked ready: %q, %v", state, err)
+	}
+}
+
+func TestDeleteL2ArtifactsReclaimsOnlyOwnedPerPodClones(t *testing.T) {
+	hash := "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+	short := checkpointstore.ShortHash(hash)
+	const ns = "fn"
+	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
+	for i, suffix := range []string{"111111111111111111111111", "222222222222222222222222", "333333333333333333333333"} {
+		name := "rox-" + short + "-" + suffix
+		volume := "pv-" + suffix
+		c := boundClaim(hash, ns, name, volume, map[string]string{"nvsnap.io/role": "reader-perpod", "nvsnap.io/per-capture": "true", "nvsnap.io/hash-short": short, "nvsnap.io/namespace": ns})
+		c.Annotations = map[string]string{"nvsnap.io/capture-hash": hash}
+		group, sc := "snapshot.storage.k8s.io", "ebs"
+		c.Spec.StorageClassName = &sc
+		c.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+		c.Spec.DataSource = &corev1.TypedLocalObjectReference{APIGroup: &group, Kind: "VolumeSnapshot", Name: "snap-" + short}
+		if i == 2 {
+			c.Annotations["nvsnap.io/capture-hash"] = hash + "b"
+		}
+		pv := l2PV(volume, volume, corev1.PersistentVolumeReclaimRetain, nil, ns, name)
+		pv.Spec.StorageClassName = sc
+		mustCreate(t, s, c, pv)
+	}
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(t.Context(), ns, hash, &res)
+	if len(res.Errors) > 0 {
+		t.Fatal(res.Errors)
+	}
+	for i, suffix := range []string{"111111111111111111111111", "222222222222222222222222", "333333333333333333333333"} {
+		_, err := s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Get(t.Context(), "rox-"+short+"-"+suffix, metav1.GetOptions{})
+		_, policy := pvState(t, s, "pv-"+suffix)
+		if i == 2 {
+			if err != nil || policy != corev1.PersistentVolumeReclaimRetain {
+				t.Fatal("foreign clone changed")
+			}
+		} else if !apierrors.IsNotFound(err) || policy != corev1.PersistentVolumeReclaimDelete {
+			t.Errorf("clone %d unreclaimed: %v, %s", i, err, policy)
+		}
+	}
+}
+
+func TestRetireRejectsUnrelatedClaims(t *testing.T) {
+	const ns = "fn"
+	const hash = "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+	short := checkpointstore.ShortHash(hash)
+	for _, prefix := range []string{"rox-", "rwx-"} {
+		for _, mode := range []string{"pending", "other hash", "other role", "bound other hash", "replaced", "later"} {
+			t.Run(prefix+mode, func(t *testing.T) {
+				ctx := t.Context()
+				s := newCascadeTestServer(t, hash, ns, []string{"row"})
+				name := prefix + short
+				kc := s.kubeClient.(*kubefake.Clientset)
+				c := boundClaim(hash, ns, name, "", nil)
+				switch mode {
+				case "pending":
+					c.Labels = nil
+					c.Annotations = nil
+				case "other hash", "bound other hash":
+					c.Annotations = map[string]string{"nvsnap.io/capture-hash": hash[:63] + "0"}
+				case "other role":
+					c.Labels["nvsnap.io/role"] = "unrelated"
+				case "replaced", "later":
+					if mode == "later" {
+						if err := kc.CoreV1().PersistentVolumeClaims(ns).Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					var deletes int
+					kc.PrependReactor("delete", "persistentvolumeclaims", func(a k8stesting.Action) (bool, runtime.Object, error) {
+						del := a.(k8stesting.DeleteAction)
+						if del.GetName() != name {
+							return false, nil, nil
+						}
+						deletes++
+						pre := del.GetDeleteOptions().Preconditions
+						if mode == "later" || deletes != 1 || pre == nil || pre.UID == nil || *pre.UID != claimUID(ns, name) || pre.ResourceVersion == nil || *pre.ResourceVersion != "1" {
+							t.Errorf("unfenced deletion %d: %+v", deletes, pre)
+						}
+						return false, nil, nil
+					})
+					var res cascadeDeleteResult
+					s.deleteL2Artifacts(ctx, ns, hash, &res)
+					if mode == "replaced" && deletes != 1 {
+						t.Errorf("delete attempts %d", deletes)
+					}
+					return
+				}
+				if mode == "bound other hash" {
+					c.Spec.VolumeName = "foreign"
+					mustCreate(t, s, l2PV("foreign", "volume", corev1.PersistentVolumeReclaimRetain, nil, ns, name))
+				}
+				mustCreate(t, s, c)
+				var res cascadeDeleteResult
+				s.deleteL2Artifacts(ctx, ns, hash, &res)
+				if _, err := kc.CoreV1().PersistentVolumeClaims(ns).Get(ctx, name, metav1.GetOptions{}); err != nil {
+					t.Errorf("deleted unrelated claim %s: %v", name, err)
+				}
+				if mode == "bound other hash" {
+					if _, policy := pvState(t, s, "foreign"); policy != corev1.PersistentVolumeReclaimRetain {
+						t.Errorf("unrelated PV changed to %s", policy)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestRetireRejectsReleasedVolumeByNameAlone(t *testing.T) {
+	const ns = "fn"
+	const hash = "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+	short := checkpointstore.ShortHash(hash)
+	s := newCascadeTestServer(t, hash, ns, []string{"row"})
+	pv := l2PV("old", "volume", corev1.PersistentVolumeReclaimRetain, nil, ns, "rwx-"+short)
+	pv.Status.Phase = corev1.VolumeReleased
+	pv.Spec.ClaimRef.UID = "unrelated"
+	mustCreate(t, s, pv)
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(t.Context(), ns, hash, &res)
+	if _, policy := pvState(t, s, pv.Name); policy != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("released volume changed to %s", policy)
+	}
+}
+
+func TestRetireRejectsUnmanagedSecondary(t *testing.T) {
+	const ns, hash = "fn", "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+	s := newCascadeTestServer(t, hash, ns, []string{"row"})
+	name := "nvsnap-ro-pv-" + checkpointstore.ShortHash(hash)
+	mustCreate(t, s, l2PV(name, "other", corev1.PersistentVolumeReclaimRetain, nil, "", ""))
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(t.Context(), ns, hash, &res)
+	if ok, policy := pvState(t, s, name); !ok || policy != corev1.PersistentVolumeReclaimRetain || len(res.Errors) == 0 {
+		t.Errorf("foreign PV exists=%v policy=%s errors=%v", ok, policy, res.Errors)
+	}
+}
+
+func TestRetireChecksPVVersionsAcrossRetry(t *testing.T) {
+	const ns, hash = "fn", "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+	ctx := t.Context()
+	s := newCascadeTestServer(t, hash, ns, []string{"row"})
+	name := "rwx-" + checkpointstore.ShortHash(hash)
+	pv := l2PV("owned", "volume", corev1.PersistentVolumeReclaimRetain, nil, ns, name)
+	mustCreate(t, s, pv, boundClaim(hash, ns, name, pv.Name, nil))
+	kc := s.kubeClient.(*kubefake.Clientset)
+	var attempts int
+	kc.PrependReactor("patch", "persistentvolumes", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		patch := a.(k8stesting.PatchAction).GetPatch()
+		var update corev1.PersistentVolume
+		if err := json.Unmarshal(patch, &update); err != nil || update.UID != pv.UID || update.ResourceVersion != pv.ResourceVersion {
+			t.Errorf("patch does not pin the volume %s", patch)
+		}
+		attempts++
+		if attempts == 2 {
+			return true, nil, apierrors.NewConflict(corev1.Resource("persistentvolumes"), pv.Name, errors.New("conflict"))
+		}
+		return false, nil, nil
+	})
+	var first, retry cascadeDeleteResult
+	s.deleteL2Artifacts(ctx, ns, hash, &first)
+	if _, err := kc.CoreV1().PersistentVolumeClaims(ns).Get(ctx, name, metav1.GetOptions{}); err != nil || len(first.Errors) == 0 {
+		t.Fatalf("claim not held on conflict, err=%v, result=%+v", err, first)
+	}
+	s.deleteL2Artifacts(ctx, ns, hash, &retry)
+	if _, err := kc.CoreV1().PersistentVolumeClaims(ns).Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) || len(retry.Errors) != 0 {
+		t.Fatalf("retry failed, err=%v, result=%+v", err, retry)
+	}
+	if _, policy := pvState(t, s, pv.Name); policy != corev1.PersistentVolumeReclaimDelete {
+		t.Fatal("volume not reclaimed")
+	}
+}
+
+// Namespace garbage collection can run before retention. Only the UID
+// returned by the original claim CREATE proves whose volume survived.
+func TestRetireVolumesAfterClaimGC(t *testing.T) {
+	const ns, hash = "function", "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+	short := checkpointstore.ShortHash(hash)
+	for _, tc := range []string{"verified", "missing", "wrong-uid", "wrong-hash", "not-released", "retry", "recycled"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx := t.Context()
+			s := newCascadeTestServer(t, hash, ns, []string{"row"})
+			record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+				Namespace: captureManifestNamespace, Name: "nvsnap-claims-" + short + "." + ns,
+				Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/kind": "capture-claims"},
+				UID:    "record", ResourceVersion: "2"},
+				Data: map[string]string{"hash": hash, "namespace": ns}}
+			for _, role := range []string{"rwx", "rox"} {
+				name := role + "-" + short
+				claims := s.kubeClient.CoreV1().PersistentVolumeClaims(ns)
+				c, err := claims.Get(ctx, name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				pv := l2PV(role, "volume-"+role, corev1.PersistentVolumeReclaimRetain, nil, ns, name)
+				if c.UID != pv.Spec.ClaimRef.UID {
+					t.Fatal("fixture claim UID mismatch")
+				}
+				record.Data["uid-"+string(c.UID)] = ns + "/" + name
+				if tc == "wrong-uid" {
+					pv.Spec.ClaimRef.UID = "someone-else"
+				}
+				if tc != "not-released" {
+					pv.Status.Phase = corev1.VolumeReleased
+				}
+				mustCreate(t, s, pv)
+				if err = claims.Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc == "verified" {
+				for _, other := range []struct{ ns, name string }{{ns, "rox-" + short + "-111111111111111111111111"}, {"reader", "rox-" + short}} {
+					pv := l2PV("clone-"+other.ns, "handle-"+other.ns, corev1.PersistentVolumeReclaimRetain, nil, other.ns, other.name)
+					pv.Status.Phase = corev1.VolumeReleased
+					record.Data["uid-"+string(pv.Spec.ClaimRef.UID)] = other.ns + "/" + other.name
+					mustCreate(t, s, pv)
+				}
+			}
+			if tc == "wrong-hash" {
+				record.Data["hash"] = short + "ffff"
+			}
+			cms := s.kubeClient.CoreV1().ConfigMaps(captureManifestNamespace)
+			if tc != "missing" {
+				if _, err := cms.Create(ctx, record, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc == "recycled" {
+				replacement := boundClaim(hash, ns, "rox-"+short, "replacement", nil)
+				replacement.UID = "new-owner"
+				pv := l2PV("replacement", "elsewhere", corev1.PersistentVolumeReclaimRetain, nil, ns, replacement.Name)
+				pv.Spec.ClaimRef.UID = replacement.UID
+				mustCreate(t, s, replacement, pv)
+			}
+			if tc == "retry" {
+				fail := true
+				s.kubeClient.(*kubefake.Clientset).PrependReactor("patch", "persistentvolumes", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if fail {
+						fail = false
+						return true, nil, errors.New("transient storage failure")
+					}
+					return false, nil, nil
+				})
+			}
+			attempt := func(done bool) {
+				t.Helper()
+				r := s.cascadeDeleteCheckpoint(ctx, "row", short+"__capture-a", mustGetRow(t, s, "row"))
+				rows, err := s.catalog.ListByHash(hash)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if done != (len(rows) == 0) || done != (len(r.Errors) == 0) || done == r.CatalogRetained {
+					t.Fatalf("done=%t rows=%d result=%+v", done, len(rows), r)
+				}
+				for _, role := range []string{"rwx", "rox"} {
+					if ok, policy := pvState(t, s, role); !ok || done && policy != corev1.PersistentVolumeReclaimDelete || !done && tc != "retry" && policy != corev1.PersistentVolumeReclaimRetain {
+						t.Fatalf("volume %s policy=%s exists=%t", role, policy, ok)
+					}
+				}
+				if tc != "missing" {
+					if _, err = cms.Get(ctx, record.Name, metav1.GetOptions{}); done != apierrors.IsNotFound(err) {
+						t.Fatalf("record removal: %v", err)
+					}
+				}
+			}
+			attempt(tc == "verified")
+			if tc == "recycled" {
+				if _, policy := pvState(t, s, "replacement"); policy != corev1.PersistentVolumeReclaimRetain {
+					t.Errorf("replacement volume changed to %s", policy)
+				}
+				if _, err := s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "rox-"+short, metav1.GetOptions{}); err != nil {
+					t.Errorf("replacement claim lost: %v", err)
+				}
+			}
+			if tc == "verified" {
+				for _, n := range []string{"clone-" + ns, "clone-reader"} {
+					if _, policy := pvState(t, s, n); policy != corev1.PersistentVolumeReclaimDelete {
+						t.Errorf("registered clone %s left %s", n, policy)
+					}
+				}
+			}
+			if tc == "retry" {
+				attempt(true)
+			}
+		})
 	}
 }

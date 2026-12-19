@@ -289,25 +289,39 @@ func CachedirMounts(c *corev1.Container) []corev1.VolumeMount {
 	return mounts
 }
 
+// The launcher and process checks share the complete set of variables
+// that can select a credential destination. A nil list names the file
+// or directory itself. Other lists also check well-known files below it.
+var cachedirLoginFiles = map[string][]string{
+	"KUBECONFIG": nil,
+	"HOME": {".netrc", ".git-credentials", ".gitconfig", ".npmrc", ".pypirc", ".boto", ".s3cfg", ".curlrc", ".wgetrc",
+		".ssh", ".gnupg", ".aws", ".aws/config", ".aws/credentials", ".azure", ".kube", ".kube/config",
+		".docker/config.json", ".ngc/config", ".config", ".config/gh/hosts.yml", ".config/gcloud/application_default_credentials.json",
+		".cache/huggingface/token", ".cache/huggingface/stored_tokens", ".huggingface/token", ".huggingface/stored_tokens"},
+	"XDG_CONFIG_HOME": {"gh/hosts.yml", "gcloud/application_default_credentials.json", "git/credentials"},
+	"HF_HOME":         {"token", "stored_tokens"},
+	"XDG_CACHE_HOME":  {"huggingface/token", "huggingface/stored_tokens"},
+	"GH_CONFIG_DIR":   {"hosts.yml"},
+	"NGC_CLI_HOME":    {"config"},
+	"DOCKER_CONFIG":   {"config.json"},
+	"CLOUDSDK_CONFIG": {"application_default_credentials.json"},
+	"HF_TOKEN_PATH":   nil, "HF_STORED_TOKENS_PATH": nil, "NETRC": nil, "AWS_CONFIG_FILE": nil,
+	"AWS_SHARED_CREDENTIALS_FILE": nil, "GOOGLE_APPLICATION_CREDENTIALS": nil, "AZURE_CONFIG_DIR": nil,
+	"GNUPGHOME": nil, "GIT_CONFIG_GLOBAL": nil, "NPM_CONFIG_USERCONFIG": nil,
+}
+
 // CachedirLoginPaths names the paths a launcher or a running process can
 // use for credentials. Its private home can itself contain links into a
 // cache mount. Keep link/.. intact for the lookup in the process's root.
 func CachedirLoginPaths(mounts []corev1.VolumeMount, cwd, key, value string) []string {
-	if value == "" {
+	files, login := cachedirLoginFiles[key]
+	if !login || value == "" {
 		return nil
 	}
 	paths := []string{value}
-	var files []string
 	switch key {
 	case "KUBECONFIG":
 		return filepath.SplitList(value)
-	case "HOME":
-		files = []string{".netrc", ".git-credentials", ".gitconfig", ".npmrc", ".pypirc", ".boto", ".s3cfg", ".curlrc", ".wgetrc",
-			".ssh", ".gnupg", ".aws", ".aws/config", ".aws/credentials", ".azure", ".kube", ".kube/config",
-			".docker/config.json", ".ngc/config", ".config", ".config/gh/hosts.yml", ".config/gcloud/application_default_credentials.json",
-			".cache/huggingface/token", ".cache/huggingface/stored_tokens", ".huggingface/token", ".huggingface/stored_tokens"}
-	case "XDG_CONFIG_HOME":
-		files = []string{"gh/hosts.yml", "gcloud/application_default_credentials.json", "git/credentials"}
 	case "HF_HOME":
 		// The normal model home is intentional. Its token names and
 		// links are already handled by the capture and seed filters.
@@ -317,23 +331,8 @@ func CachedirLoginPaths(mounts []corev1.VolumeMount, cwd, key, value string) []s
 		if known && in && cachedirPathSafe(key, rel) && !strings.Contains("/"+value+"/", "/../") {
 			return nil
 		}
-		files = []string{"token", "stored_tokens"}
 	case "XDG_CACHE_HOME":
 		paths = nil // the cache directory itself can be shared
-		files = []string{"huggingface/token", "huggingface/stored_tokens"}
-	case "GH_CONFIG_DIR":
-		files = []string{"hosts.yml"}
-	case "NGC_CLI_HOME":
-		files = []string{"config"}
-	case "DOCKER_CONFIG":
-		files = []string{"config.json"}
-	case "CLOUDSDK_CONFIG":
-		files = []string{"application_default_credentials.json"}
-	case "HF_TOKEN_PATH", "HF_STORED_TOKENS_PATH", "NETRC", "AWS_CONFIG_FILE",
-		"AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_CONFIG_DIR",
-		"GNUPGHOME", "GIT_CONFIG_GLOBAL", "NPM_CONFIG_USERCONFIG":
-	default:
-		return nil
 	}
 	for _, f := range files {
 		paths = append(paths, value+"/"+f)
@@ -847,7 +846,9 @@ func (m *Mutator) tryL2CacheDir(ctx context.Context, pod *corev1.Pod, hash strin
 			m.MainContainer, len(pod.Spec.Containers))
 	}
 	// Resolve the rox PVC (ErrNotFound = not Bound → caller falls to L1).
-	pm, err := m.L2Backend.Mount(ctx, hash, cacheDirVolumeMeta(m.CacheDir, pod.Namespace))
+	vol := cacheDirVolumeMeta(m.CacheDir, pod.Namespace)
+	vol.CloneID = restorePodKey(ctx, pod)
+	pm, err := m.L2Backend.Mount(ctx, hash, vol)
 	if err != nil {
 		return nil, err
 	}

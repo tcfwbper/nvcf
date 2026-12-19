@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -72,9 +73,8 @@ const InjectDisabled = "false"
 // and any case where the operator wants control over scheduling rather than
 // letting nvsnap pin to the capture-source node.
 //
-// If the named node does not actually have the capture cached, the agent's
-// EnsureCaptureLocal cascade kicks in: tier-2 peer fetch from a node in
-// CapturedOnNodes, falling back to tier-3 blobstore.
+// A direct hostPath mount cannot fetch or validate the capture on the
+// destination node. Such a restore starts cold if the node is not a holder.
 const TargetNodeAnnotation = "nvsnap.io/target-node"
 
 // CaptureLabel is the opt-in marker for capture-side injection. cachedir
@@ -520,6 +520,9 @@ type Mutator struct {
 	// Kube reads what admission needs beyond the pod: the replicas of the
 	// StatefulSet that owns it. Nil: such a pod counts as a group of one.
 	Kube kubernetes.Interface
+	// AdmissionContext lets the agent share a single namespace read
+	// among the decisions for this pod. It runs once per Mutate call.
+	AdmissionContext func(context.Context, string) context.Context
 	// CRIUGroups returns the complete group capture recorded under a
 	// configuration key (criu_group.go). Nil: multi-pod instances are not
 	// restored with CRIU.
@@ -542,10 +545,9 @@ type Mutator struct {
 	// capture records under checkpointstore.CRIUScopeMetaKey. Nil: the
 	// scope is the namespace itself.
 	CRIUScope func(ctx context.Context, namespace string) (string, error)
-	// SameTenant reports whether pods in namespace podNS may restore a
-	// rootfs or cachedir capture taken in namespace captureNS
-	// (restore_scope.go). Nil: only captures of the pod's own namespace.
-	SameTenant func(ctx context.Context, podNS, captureNS string) (bool, error)
+	// RestoreScope reads the destination namespace's live identity for
+	// rootfs and cachedir admission. Without it a pod starts cold.
+	RestoreScope func(ctx context.Context, namespace string) (checkpointstore.FilesystemScope, error)
 
 	// CRIUGroupAdmits reports whether pod's instance of several ranks can
 	// restore as a group, and why not: a group restore needs every rank to
@@ -611,6 +613,10 @@ type Mutator struct {
 	// otherwise. Typically matches the nvsnap-agent version so the
 	// init binary and agent API are in lockstep.
 	MountPrepInitImage string
+
+	// SignMountPrep returns the credential for one admitted prep job.
+	// Absent when agent authentication is off.
+	SignMountPrep func(*corev1.Pod, string, string, string, []checkpointstore.VolumeMeta) (string, error)
 
 	// AgentHostPort is the agent's HTTP listen port (default 8081).
 	// The nvsnap-mount-prep init container reads it from NVSNAP_AGENT_URL
@@ -693,6 +699,9 @@ func (m *Mutator) admissionIdentityPatches(ctx context.Context, pod *corev1.Pod)
 func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error) {
 	if pod == nil {
 		return nil, nil
+	}
+	if m.AdmissionContext != nil {
+		ctx = m.AdmissionContext(ctx, pod.Namespace)
 	}
 	admitted := pod.DeepCopy()
 	patches, err := m.mutate(ctx, pod)
@@ -1054,6 +1063,10 @@ func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 	}
 
 	patches, err := m.buildPatches(ctx, pod, hash, manifest)
+	if errors.Is(err, ErrRestoreScope) {
+		plog.WithError(err).Warn("restore mount refused; cold start")
+		return coldStart()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1186,6 +1199,7 @@ func (m *Mutator) buildPatches(
 	// loops "unmounted volumes=[<name>]" forever. Dedupe by name; emit
 	// the volumeMount (with its subPath) every time.
 	addedVolumes := map[string]struct{}{}
+	directHostPath := false
 
 	emitMount := func(vm checkpointstore.VolumeMeta) error {
 		// Conflict check: customer already mounts something here? Skip.
@@ -1203,6 +1217,7 @@ func (m *Mutator) buildPatches(
 			return fmt.Errorf("backend mount %s (%s): %w", vm.Name, vm.MountPath, err)
 		}
 		if _, dupe := addedVolumes[pm.Volume.Name]; !dupe {
+			directHostPath = directHostPath || pm.Volume.HostPath != nil
 			patches = append(patches, PatchOp{Op: "add", Path: "/spec/volumes/-", Value: pm.Volume})
 			addedVolumes[pm.Volume.Name] = struct{}{}
 		}
@@ -1218,11 +1233,7 @@ func (m *Mutator) buildPatches(
 		return nil
 	}
 
-	// pod.UID is NOT populated in mutating admission webhooks for
-	// CREATE (despite some K8s docs suggesting otherwise — empirically
-	// confirmed 2026-06-05 on GCP-H100-a). Fall back to ns/name as
-	// the overlay key; the pod-delete watcher uses the same mapping.
-	overlayKey := overlayKeyFor(pod)
+	overlayKey := restorePodKey(ctx, pod)
 
 	// targetNode is the node where the captured tree lives. The pod
 	// will be nodeAffinity-pinned to the same list via step 3, so
@@ -1249,17 +1260,17 @@ func (m *Mutator) buildPatches(
 	// OverlayFS union and emit a writable bind. Returns true when the
 	// overlay was successfully injected. Returns false (without erroring)
 	// when there's no OverlayPreparer wired, the overlay key is empty,
-	// or the prepare call fails — caller falls back to RO emitMount.
-	tryOverlayMount := func(vm checkpointstore.VolumeMeta) bool {
+	// or the prepare call fails. Only a scope refusal forbids a RO fallback.
+	tryOverlayMount := func(vm checkpointstore.VolumeMeta) (bool, error) {
 		if m.OverlayPreparer == nil || overlayKey == "" {
-			return false
+			return false, nil
 		}
 		if _, conflict := customerMountPaths[vm.MountPath]; conflict {
 			m.logger().WithFields(logrus.Fields{
 				"hash":      checkpointstore.ShortHash(hash),
 				"mountPath": vm.MountPath,
 			}).Info("skip overlay injection: customer pod already mounts this path")
-			return true // treated as handled; caller skips
+			return true, nil // treated as handled; caller skips
 		}
 		// init-container path: predict the merged mountpoint with
 		// MountpointFor (pure function), emit the hostPath volume
@@ -1274,15 +1285,18 @@ func (m *Mutator) buildPatches(
 					"volumeType": vm.Type,
 					"mountPath":  vm.MountPath,
 				}).Warn("MountpointFor failed; falling back to RO bind for this path")
-				return false
+				return false, nil
 			}
 			m.emitOverlayMount(&patches, addedVolumes, vm, mp)
 			initMounts = append(initMounts, vm)
-			return true
+			return true, nil
 		}
 		// Inline path: do the mount syscall now. See RestorePrepStrategy
 		// for why this is the not-default path going forward.
 		mp, err := m.OverlayPreparer.PrepareOverlay(overlayKey, hash, vm, overlayTargetNode)
+		if errors.Is(err, ErrRestoreScope) {
+			return false, err
+		}
 		if err != nil {
 			m.logger().WithError(err).WithFields(logrus.Fields{
 				"hash":       checkpointstore.ShortHash(hash),
@@ -1290,7 +1304,7 @@ func (m *Mutator) buildPatches(
 				"volumeType": vm.Type,
 				"mountPath":  vm.MountPath,
 			}).Warn("overlay prepare failed; falling back to RO bind for this path")
-			return false
+			return false, nil
 		}
 		m.logger().WithFields(logrus.Fields{
 			"overlayKey": overlayKey,
@@ -1299,7 +1313,7 @@ func (m *Mutator) buildPatches(
 			"mountpoint": mp,
 		}).Info("nvsnap#88: overlay prepared, injecting writable bind")
 		m.emitOverlayMount(&patches, addedVolumes, vm, mp)
-		return true
+		return true, nil
 	}
 
 	// 1. Captured user-data volumes (hostPath / emptyDir). Whole-rootfs
@@ -1312,7 +1326,11 @@ func (m *Mutator) buildPatches(
 		if vm.Type == "rootfs" {
 			continue
 		}
-		if tryOverlayMount(vm) {
+		handled, err := tryOverlayMount(vm)
+		if err != nil {
+			return nil, err
+		}
+		if handled {
 			continue
 		}
 		if err := emitMount(vm); err != nil {
@@ -1335,7 +1353,11 @@ func (m *Mutator) buildPatches(
 			SizeBytes: p.SizeBytes,
 			FileCount: p.FileCount,
 		}
-		if tryOverlayMount(vm) {
+		handled, err := tryOverlayMount(vm)
+		if err != nil {
+			return nil, err
+		}
+		if handled {
 			continue
 		}
 		if err := emitMount(vm); err != nil {
@@ -1365,20 +1387,21 @@ func (m *Mutator) buildPatches(
 		}).Info("nvsnap#202: nvsnap-mount-prep init container injected")
 	}
 
-	// 3. Pin FRESH pod to a node where the cache data lives (only
-	//    relevant for per-node-storage backends like Local; for
-	//    shared-storage backends manifest.CapturedOnNodes is empty
-	//    and this is a no-op).
-	//
-	//    nvsnap.io/target-node overrides the auto-pin: when set, the
-	//    pod is pinned to that single node instead, and the agent's
-	//    EnsureCaptureLocal cascade fetches the bytes if they aren't
-	//    already cached locally.
-	affinityNodes := manifest.CapturedOnNodes
-	if target := pod.Annotations[TargetNodeAnnotation]; target != "" {
-		affinityNodes = []string{target}
+	// A bare hostPath requires a verified holder even when the manifest
+	// lists none. Shared PVC mounts have no such requirement.
+	if directHostPath {
+		pin, err := directHostPathAffinity(pod, manifest.CapturedOnNodes)
+		if err != nil {
+			return nil, err
+		}
+		patches = append(patches, pin)
+	} else {
+		affinityNodes := manifest.CapturedOnNodes
+		if target := pod.Annotations[TargetNodeAnnotation]; target != "" {
+			affinityNodes = []string{target}
+		}
+		patches = append(patches, m.nodeAffinityPatches(pod, affinityNodes)...)
 	}
-	patches = append(patches, m.nodeAffinityPatches(pod, affinityNodes)...)
 
 	// 4. securityContext: runAsUser=0 for rootfs warm restore.
 	//    The captured tree is root-owned, and the engine WRITES into its
@@ -1401,6 +1424,56 @@ func (m *Mutator) buildPatches(
 	}
 
 	return patches, nil
+}
+
+// A bare hash path may still hold a retired generation on a nonholder.
+// Match the Node name exactly in every customer term (terms are ORed).
+// spec.nodeName bypasses the scheduler, so check it at admission too.
+func directHostPathAffinity(pod *corev1.Pod, holders []string) (PatchOp, error) {
+	op := "replace"
+	affinity := pod.Spec.Affinity.DeepCopy()
+	if affinity == nil {
+		op = "add"
+		affinity = &corev1.Affinity{}
+	}
+	if affinity.NodeAffinity == nil {
+		affinity.NodeAffinity = &corev1.NodeAffinity{}
+	}
+	required := affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+	terms := []corev1.NodeSelectorTerm{{}}
+	if required != nil {
+		terms = required.NodeSelectorTerms
+	}
+	target := pod.Annotations[TargetNodeAnnotation]
+	pinned := &corev1.NodeSelector{}
+	for _, node := range holders {
+		if node == "" || (target != "" && target != node) || (pod.Spec.NodeName != "" && pod.Spec.NodeName != node) {
+			continue
+		}
+		// A metadata.name field selector accepts one name per term.
+	alternatives:
+		for i := range terms {
+			term := terms[i].DeepCopy()
+			if required != nil && len(term.MatchExpressions)+len(term.MatchFields) == 0 {
+				continue // An empty term matches no nodes.
+			}
+			for _, field := range term.MatchFields {
+				if field.Key == "metadata.name" && ((field.Operator == corev1.NodeSelectorOpIn && !slices.Contains(field.Values, node)) ||
+					(field.Operator == corev1.NodeSelectorOpNotIn && slices.Contains(field.Values, node))) {
+					continue alternatives
+				}
+			}
+			term.MatchFields = append(term.MatchFields, corev1.NodeSelectorRequirement{
+				Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{node},
+			})
+			pinned.NodeSelectorTerms = append(pinned.NodeSelectorTerms, *term)
+		}
+	}
+	if len(pinned.NodeSelectorTerms) == 0 {
+		return PatchOp{}, fmt.Errorf("%w: direct hostPath requires a current capture holder", ErrRestoreScope)
+	}
+	affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = pinned
+	return PatchOp{Op: op, Path: "/spec/affinity", Value: affinity}, nil
 }
 
 // nodeAffinityPatches produces JSON Patch ops that ensure the FRESH pod
@@ -1537,24 +1610,6 @@ func (m *Mutator) emitOverlayMount(
 		Path:  fmt.Sprintf("/spec/containers/%d/volumeMounts/-", m.MainContainer),
 		Value: vMount,
 	})
-}
-
-// overlayKeyFor returns a stable per-restore-pod identifier suitable for
-// keying the OverlayManager's per-pod scratch tree. Mutating admission
-// webhooks for CREATE don't get pod.UID populated, so we fall back to
-// ns/name. Filesystem-safe (underscore separator) since the manager
-// uses it as a directory name.
-func overlayKeyFor(pod *corev1.Pod) string {
-	if pod == nil {
-		return ""
-	}
-	if uid := string(pod.UID); uid != "" {
-		return uid
-	}
-	if pod.Name == "" || pod.Namespace == "" {
-		return ""
-	}
-	return pod.Namespace + "_" + pod.Name
 }
 
 func (m *Mutator) logger() logrus.FieldLogger {

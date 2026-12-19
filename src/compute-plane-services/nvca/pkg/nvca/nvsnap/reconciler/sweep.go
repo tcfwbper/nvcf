@@ -34,6 +34,7 @@ SPDX-License-Identifier: Apache-2.0
 package reconciler
 
 import (
+	"cmp"
 	"context"
 	"time"
 
@@ -60,6 +61,10 @@ func (r *Reconciler) SweepOnce(ctx context.Context) {
 		return
 	}
 
+	// Namespace names belong to deployments, not to the function state.
+	// Resolve live candidates once, lazily, for all recoverable functions.
+	var live map[string][]string
+	var unlabelled map[string]bool
 	for i := range list.Items {
 		cfs := &list.Items[i]
 		fvID := cfs.GetName()
@@ -77,7 +82,43 @@ func (r *Reconciler) SweepOnce(ctx context.Context) {
 			// died before persisting) — can't look up without inputs
 		}
 
-		hash := r.findUsableCapture(ctx, imageRef, modelID, log)
+		if live == nil {
+			if r.KubeClient == nil {
+				return
+			}
+			spaces, listErr := r.KubeClient.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
+			if listErr != nil {
+				log.WithError(listErr).Debug("sweep: cannot resolve live function namespaces")
+				return
+			}
+			live = make(map[string][]string)
+			unlabelled = make(map[string]bool)
+			for j := range spaces.Items {
+				ns := &spaces.Items[j]
+				if ns.DeletionTimestamp != nil || ns.UID == "" {
+					continue
+				}
+				key := cmp.Or(ns.Labels["function-version-id"], ns.Labels["FUNCTION_VERSION_ID"])
+				if key != "" {
+					live[key] = append(live[key], ns.Name)
+				} else {
+					unlabelled[ns.Name] = true
+				}
+			}
+		}
+		candidates := live[fvID]
+		// A shared namespace without function labels can still be the
+		// current deployment. Never use a deleted or relabelled hint.
+		if hint := cfs.GetAnnotations()[lookupNamespaceAnnotation]; len(candidates) == 0 && unlabelled[hint] {
+			candidates = []string{hint}
+		}
+		var hash string
+		for _, ns := range candidates {
+			hash = r.findUsableCapture(ctx, ns, imageRef, modelID, log)
+			if hash != "" {
+				break
+			}
+		}
 		if hash == "" {
 			continue // no usable capture yet — leave for a future tick
 		}

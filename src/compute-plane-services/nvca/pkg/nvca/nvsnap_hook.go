@@ -15,7 +15,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -206,44 +205,27 @@ func (c K8sComputeBackend) stampNvSnapAnnotations(ctx context.Context, pod *core
 	state, _, _ := unstructured.NestedString(cfsObj.Object, "status", "localCacheState")
 
 	if hash != "" && state == string(nvsnapv1alpha1.LocalCacheStateWarm) {
-		// Fast path: this function-version already has its own
-		// checkpoint cached locally. Stamp restore-from; do NOT
-		// stamp checkpoint-on-warm, otherwise the restore pod would
-		// also be queued by Hook B and N restored replicas would each
-		// POST a redundant CreateCheckpoint, overwriting each other's
-		// hash in CFS. (Greptile P2 on MR !1698.) Refresh-driven
-		// re-checkpoint is a separate flow (CFS-level state machine,
-		// not per-pod), so unconditional re-stamping here is wrong.
-		//
-		// Self-heal (nvca#190): the artifact can be deleted out from
-		// under us — UI delete, retention GC, cross-cluster eviction —
-		// without anything resetting this CFS (the nvsnap-side delete
-		// cascade owns nvsnap tiers, not NVCA's CFS). A stale Warm then
-		// makes us stamp restore-from for a hash whose bytes are gone:
-		// the pod silently cold-starts AND never re-captures (stuck
-		// Warm forever). So verify the artifact still exists on
-		// nvsnap-server before honoring Warm. Fail-OPEN: a transient
-		// nvsnap-server error must not break otherwise-valid restores.
-		stale := false
-		if c.nvsnapClient != nil {
-			vctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			exists, checkErr := nvsnapArtifactExists(vctx, c.nvsnapClient, hash)
-			cancel()
-			if checkErr != nil {
-				log.WithError(checkErr).WithFields(logrus.Fields{
-					"functionVersionID": fvID, "hash": hash,
-				}).Debug("nvsnap: artifact existence check failed; failing open (honoring Warm)")
-			} else if !exists {
-				stale = true
-			}
+		// The saved hash belongs to a cluster-wide function state.
+		// Recheck the current namespace before restoring. On an
+		// inconclusive read this pod starts cold and the saved status
+		// stays intact for a later admission.
+		if c.nvsnapClient == nil {
+			return
 		}
-		if stale {
-			// Definitive: nvsnap-server has no record of this hash. Reset
-			// CFS to Cold and fall through to the cold/capture path so
-			// Hook B re-captures. Do NOT stamp restore-from.
-			if err := resetCFSToCold(ctx, c.dynClient, fvID); err != nil {
+		vctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		eligible, checkErr := c.nvsnapClient.CheckpointEligible(vctx, pod.Namespace, hash)
+		cancel()
+		if checkErr != nil {
+			log.WithError(checkErr).WithField("functionVersionID", fvID).
+				Debug("nvsnap: cannot verify warm checkpoint eligibility, preserving saved state")
+			return
+		}
+		if !eligible {
+			cfsObj, err = resetCFSToCold(ctx, c.dynClient, cfsObj)
+			if err != nil {
 				log.WithError(err).WithField("functionVersionID", fvID).
-					Warn("nvsnap: failed to reset stale-Warm CFS to Cold; pod will still cold-start")
+					Warn("nvsnap: could not reset stale warm checkpoint, skipping capture")
+				return
 			}
 			span.SetAttributes(
 				otelattr.String("nvsnap.decision", "warm_artifact_missing_recapture"),
@@ -252,7 +234,7 @@ func (c K8sComputeBackend) stampNvSnapAnnotations(ctx context.Context, pod *core
 			log.WithFields(logrus.Fields{
 				"functionVersionID": fvID,
 				"hash":              hash,
-			}).Warn("nvsnap: CFS=Warm but nvsnap-server has no artifact for hash; reset to Cold, will re-capture")
+			}).Warn("nvsnap: saved checkpoint is unavailable in this namespace, reset to Cold")
 			// fall through to the cold/capture path below (no return).
 		} else {
 			pod.Annotations[NvSnapRestoreFromAnnotation] = hash
@@ -290,10 +272,10 @@ func (c K8sComputeBackend) stampNvSnapAnnotations(ctx context.Context, pod *core
 		// Update our CFS to Warm with the dedup'd hash so subsequent
 		// pods for THIS fvID hit the fvID-keyed fast path above
 		// (avoids one lookup RPC per admission once we know).
-		if err := markCFSWarmFromLookup(ctx, c.dynClient, fvID, match.Hash); err != nil {
+		if persistErr := markCFSWarmFromLookup(ctx, c.dynClient, cfsObj, match.Hash); persistErr != nil {
 			// Non-fatal — the annotation is already stamped on this
 			// pod; the next admission will just re-do the lookup.
-			log.WithError(err).Debug("nvsnap: failed to persist dedup'd hash into CFS; will re-lookup next admission")
+			log.WithError(persistErr).Debug("nvsnap: failed to persist dedup'd hash into CFS; will re-lookup next admission")
 		}
 		return
 	}
@@ -342,6 +324,8 @@ func (c K8sComputeBackend) lookupContentAddressedMatch(ctx context.Context, pod 
 	defer cancel()
 
 	resp, err := c.nvsnapClient.LookupCheckpoints(lookupCtx, nvsnap.LookupRequest{
+		Namespace:   pod.Namespace,
+		Limit:       1, // Admission uses only the freshest authorized match.
 		ImageRef:    target.Image,
 		ModelID:     extractModelID(target),
 		EngineFlags: canonicalizeArgs(target.Args),
@@ -487,92 +471,64 @@ func canonicalizeArgs(args []string) []string {
 	return out
 }
 
-// markCFSWarmFromLookup persists a content-addressed dedup hit into
-// NvSnapFunctionState.status. Result: subsequent pods for this fvID
-// take the fvID-keyed fast path in stampNvSnapAnnotations and skip the
-// lookup RPC. capturedHere stays false — we didn't capture, we
-// borrowed someone else's checkpoint.
-//
-// Mirrors writeStatus semantics from pkg/nvca/nvsnap/reconciler/state.go
-// but avoids importing reconciler to dodge the import cycle (same
-// rationale as createInitialCFS).
-// nvsnapArtifactExists reports whether nvsnap-server still has a catalog
-// record for hash. Returns (false,nil) on a definitive 404, (true,nil)
-// when present, and (false,err) on any other error so callers can
-// fail-open (a transient nvsnap-server blip must not invalidate Warm).
-func nvsnapArtifactExists(ctx context.Context, client *nvsnap.Client, hash string) (bool, error) {
-	if _, err := client.GetCheckpoint(ctx, hash); err != nil {
-		var apiErr *nvsnap.APIError
-		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
-}
-
-// resetCFSToCold flips a stale Warm NvSnapFunctionState back to Cold and
-// clears the dangling checkpoint hash, so the next admission stamps
-// checkpoint-on-warm and Hook B re-captures. Mirrors markCFSWarmFromLookup's
-// UpdateStatus/Update fallback for CRDs without a /status subresource.
-func resetCFSToCold(ctx context.Context, dc dynamic.Interface, fvID string) error {
-	cur, err := dc.Resource(nvsnapFunctionStateGVR).Get(ctx, fvID, metav1.GetOptions{})
+// updateHookStatus applies a hook decision to the function state read before
+// the network call. A fresh GET must not authorize an earlier decision to
+// overwrite a concurrent capture or an object recreated under the same name.
+func updateHookStatus(
+	ctx context.Context, dc dynamic.Interface, observed *unstructured.Unstructured,
+	state nvsnapv1alpha1.NvSnapFunctionStateLocalCacheState, hash string,
+) (*unstructured.Unstructured, error) {
+	states := dc.Resource(nvsnapFunctionStateGVR)
+	cur, err := states.Get(ctx, observed.GetName(), metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("get NvSnapFunctionState %s: %w", fvID, err)
+		return nil, fmt.Errorf("get NvSnapFunctionState %s: %w", observed.GetName(), err)
 	}
-	status, _, _ := unstructured.NestedMap(cur.Object, "status")
+	if cur.GetUID() != observed.GetUID() || cur.GetResourceVersion() != observed.GetResourceVersion() || cur.GetDeletionTimestamp() != nil {
+		return nil, errors.New("function state changed during checkpoint lookup")
+	}
+	status, _, err := unstructured.NestedMap(cur.Object, "status")
+	if err != nil {
+		return nil, fmt.Errorf("read function status: %w", err)
+	}
 	if status == nil {
 		status = map[string]any{}
 	}
-	status["localCacheState"] = string(nvsnapv1alpha1.LocalCacheStateCold)
-	status["checkpointHash"] = ""
-	status["capturedHere"] = false
-	status["lastError"] = ""
-	if err := unstructured.SetNestedField(cur.Object, status, "status"); err != nil {
-		return fmt.Errorf("set status: %w", err)
-	}
-	if _, err := dc.Resource(nvsnapFunctionStateGVR).UpdateStatus(ctx, cur, metav1.UpdateOptions{}); err != nil {
-		if apierrors.IsNotFound(err) || apierrors.IsMethodNotSupported(err) {
-			if _, err := dc.Resource(nvsnapFunctionStateGVR).Update(ctx, cur, metav1.UpdateOptions{}); err != nil {
-				return fmt.Errorf("update NvSnapFunctionState %s: %w", fvID, err)
-			}
-			return nil
+	if state == nvsnapv1alpha1.LocalCacheStateCold {
+		prior, _, _ := unstructured.NestedString(observed.Object, "status", "checkpointHash")
+		if status["localCacheState"] != string(nvsnapv1alpha1.LocalCacheStateWarm) || status["checkpointHash"] != prior {
+			return nil, errors.New("function state changed during warm checkpoint verification")
 		}
-		return fmt.Errorf("update status %s: %w", fvID, err)
-	}
-	return nil
-}
-
-func markCFSWarmFromLookup(ctx context.Context, dc dynamic.Interface, fvID, hash string) error {
-	cur, err := dc.Resource(nvsnapFunctionStateGVR).Get(ctx, fvID, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("get NvSnapFunctionState %s: %w", fvID, err)
-	}
-	status, _, _ := unstructured.NestedMap(cur.Object, "status")
-	if status == nil {
-		status = map[string]any{}
+	} else {
+		status["capturedAt"] = time.Now().UTC().Format(time.RFC3339)
 	}
 	status["checkpointHash"] = hash
-	status["localCacheState"] = string(nvsnapv1alpha1.LocalCacheStateWarm)
+	status["localCacheState"] = string(state)
 	status["capturedHere"] = false
-	status["capturedAt"] = time.Now().UTC().Format(time.RFC3339)
 	status["lastError"] = ""
-	if err := unstructured.SetNestedField(cur.Object, status, "status"); err != nil {
-		return fmt.Errorf("set status: %w", err)
+	if err = unstructured.SetNestedField(cur.Object, status, "status"); err != nil {
+		return nil, fmt.Errorf("set status: %w", err)
 	}
-	if _, err := dc.Resource(nvsnapFunctionStateGVR).UpdateStatus(ctx, cur, metav1.UpdateOptions{}); err != nil {
-		if apierrors.IsNotFound(err) || apierrors.IsMethodNotSupported(err) {
-			// CRD without /status subresource — fall back to full Update.
-			// Same known TOCTOU on spec as state.go writeStatus; same fix
-			// (registering subresource:status) resolves both.
-			if _, err := dc.Resource(nvsnapFunctionStateGVR).Update(ctx, cur, metav1.UpdateOptions{}); err != nil {
-				return fmt.Errorf("update NvSnapFunctionState %s: %w", fvID, err)
-			}
-			return nil
-		}
-		return fmt.Errorf("update status %s: %w", fvID, err)
+	// Both writes retain the observed resourceVersion. A concurrent update
+	// after the GET conflicts, including on CRDs without a status subresource.
+	updated, err := states.UpdateStatus(ctx, cur, metav1.UpdateOptions{})
+	if apierrors.IsNotFound(err) || apierrors.IsMethodNotSupported(err) {
+		updated, err = states.Update(ctx, cur, metav1.UpdateOptions{})
 	}
-	return nil
+	if err != nil {
+		return nil, fmt.Errorf("update status %s: %w", observed.GetName(), err)
+	}
+	return updated, nil
+}
+
+// resetCFSToCold returns the new version to guard the subsequent lookup.
+func resetCFSToCold(ctx context.Context, dc dynamic.Interface, observed *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	return updateHookStatus(ctx, dc, observed, nvsnapv1alpha1.LocalCacheStateCold, "")
+}
+
+// markCFSWarmFromLookup records the borrowed checkpoint for later admissions.
+func markCFSWarmFromLookup(ctx context.Context, dc dynamic.Interface, observed *unstructured.Unstructured, hash string) error {
+	_, err := updateHookStatus(ctx, dc, observed, nvsnapv1alpha1.LocalCacheStateWarm, hash)
+	return err
 }
 
 // modelServedFromCache reports whether the pod's model volume was

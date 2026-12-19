@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"sort"
 	"strings"
@@ -457,6 +458,9 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 	if r := c.Config.SameMembers(plan, now); r != nil {
 		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, asRefusal(r), warmAt))
 	}
+	if mode == HoldModeWorker && !c.workersStillHeld(ctx, plan, now, held) {
+		return c.with(res, c.refuse(ctx, key, plan.Edge, refuse(ReasonEdgeNotHeld, "the worker holds changed during capture preflight")))
+	}
 	// The Services the record names (Record.Services) are the ones the
 	// namespace still has: one added or changed since the plan's read
 	// could be a name a member holds that a restore elsewhere would not
@@ -517,6 +521,18 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, refuse(ReasonRecordBusy, "another capture holds the record"), warmAt))
 	}
 	addrs := c.Engine.ServiceAddrs(ctx, plan)
+	if mode == HoldModeWorker {
+		// Claiming the record and looking up Services can outlast a
+		// lease. The edge was never sampled in worker mode, so losing
+		// even one acknowledgement cannot fall back to the edge here.
+		_, latest, _, readErr := c.Engine.Read(ctx, ns)
+		if readErr != nil || c.Config.SameMembers(plan, latest) != nil || !c.workersStillHeld(ctx, plan, latest, held) {
+			r := refuse(ReasonEdgeNotHeld, "cannot confirm the worker holds before the checkpoint")
+			c.Engine.EndCapture(context.WithoutCancel(ctx), key, claim, r.Error())
+			c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
+			return c.with(res, c.refuse(ctx, key, plan.Edge, r))
+		}
+	}
 	results, stopped, err := c.Engine.Checkpoint(ctx, plan)
 	if err == nil && len(results) != len(plan.Members) {
 		err = fmt.Errorf("%d checkpoints for %d members", len(results), len(plan.Members))
@@ -1369,7 +1385,7 @@ func (c *Capturer) holdMode(ctx context.Context, plan *Plan, pods []corev1.Pod) 
 			return HoldModeEdge, nil, fmt.Sprintf("pod %s: cannot read worker %s's state: %v", p.Name, w, err), false
 		}
 		if present && st.Held {
-			held[p.Name] = HeldWorker{Container: w, Since: st.Since}
+			held[p.Name] = HeldWorker{PodUID: string(p.UID), Container: w, Since: st.Since}
 			continue
 		}
 		if !inferenceReady || !ownContainersReady(p, w) {
@@ -1389,6 +1405,25 @@ func (c *Capturer) holdMode(ctx context.Context, plan *Plan, pods []corev1.Pod) 
 		return HoldModeEdge, nil, "no worker container in the namespace", false
 	}
 	return HoldModeWorker, held, why, wait
+}
+
+// workersStillHeld checks the active lease and the same worker's
+// acknowledgement, including workers outside the captured members.
+func (c *Capturer) workersStillHeld(ctx context.Context, plan *Plan, pods []corev1.Pod, held map[string]HeldWorker) bool {
+	mode, current, _, wait := c.holdMode(ctx, plan, pods)
+	if mode != HoldModeWorker || wait || !maps.Equal(current, held) {
+		return false
+	}
+	// Peer state reads can themselves outlast a worker's deadline.
+	now := c.now()
+	for i := range pods {
+		if _, ok := held[pods[i].Name]; ok {
+			if deadline, ok := HoldDeadline(&pods[i]); !ok || !deadline.After(now) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // anyHeld reports whether a pod carries a worker hold.

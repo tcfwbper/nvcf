@@ -89,3 +89,24 @@ func (r *Resolver) Scope(ctx context.Context, ns string) string {
 	r.mu.Unlock()
 	return scope
 }
+
+// ModelCacheScope authorizes a node-local model cache mount or a write
+// for this pod. A cached name can belong to an earlier namespace. Read
+// the current tenant on every decision, isolate unlabelled namespaces by
+// UID, and return the empty string when the identity cannot be verified.
+func (r *Resolver) ModelCacheScope(ctx context.Context, ns string) string {
+	if r == nil || r.Kube == nil || ns == "" {
+		return ""
+	}
+	n, err := r.Kube.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	if err != nil || n.DeletionTimestamp != nil {
+		return ""
+	}
+	if v := n.Labels[r.Label]; r.Label != "" && v != "" {
+		return "tenant:" + r.Label + "=" + v
+	}
+	if n.UID == "" {
+		return ""
+	}
+	return "namespace-uid:" + string(n.UID)
+}

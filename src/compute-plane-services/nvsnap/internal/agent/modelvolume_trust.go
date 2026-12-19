@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // What the controller acts on comes from pod and Job metadata. The webhook
@@ -26,42 +27,25 @@ import (
 // download-owner Lease writes or finishes a download, and host paths are
 // resolved from the pod spec, never joined from annotations.
 
-// scopeTTL is how long a namespace's tenant is remembered. Pod events
-// arrive per pod update and on every resync; a tenant label rarely changes.
-const scopeTTL = time.Minute
-
-type scopeEntry struct {
-	scope string
-	until time.Time
-}
-
-// scopeOf is Provisioner.Scope, remembered for scopeTTL.
-func (c *ModelVolumeController) scopeOf(ctx context.Context, ns string) (string, error) {
-	now := time.Now()
-	c.mu.Lock()
-	e, ok := c.scopes[ns]
-	c.mu.Unlock()
-	if ok && now.Before(e.until) {
-		return e.scope, nil
+// A rank can enter through a pod event, a cluster-wide list or a peer
+// request. Its model and its independent compile-cache identity must
+// both belong to the live tenant. Legacy unscoped sets are not trusted.
+func (c *ModelVolumeController) trustedCacheRank(ctx context.Context, p *corev1.Pod) bool {
+	uri := p.Annotations[cacheURIAnnotation]
+	if c.Cache == nil || p.DeletionTimestamp != nil || p.Annotations[webhook.CRIURestoreAnnotation] != "" ||
+		uri == "" || p.Labels[modelvolume.CacheKeyLabel] != modelvolume.Key(uri) {
+		return false
 	}
-	scope, err := c.Provisioner.Scope(ctx, ns)
-	if err != nil {
-		return "", err
-	}
-	c.mu.Lock()
-	if c.scopes == nil {
-		c.scopes = map[string]scopeEntry{}
-	}
-	c.scopes[ns] = scopeEntry{scope: scope, until: now.Add(scopeTTL)}
-	c.mu.Unlock()
-	return scope, nil
+	scope, err := c.Provisioner.Scope(ctx, p.Namespace)
+	return err == nil && strings.HasPrefix(p.Annotations[modelvolume.IdentityAnnotation], scope+"/") &&
+		strings.HasPrefix(uri, scope+"/cache://")
 }
 
 // inScope reports whether model identity uri belongs to the tenant of
 // namespace ns (modelvolume.ScopedURI). A pod or Job naming another
 // tenant's model is ignored, logged once per object.
 func (c *ModelVolumeController) inScope(ctx context.Context, ns, uri, object string) bool {
-	scope, err := c.scopeOf(ctx, ns)
+	scope, err := c.Provisioner.Scope(ctx, ns)
 	if err != nil {
 		c.log().WithError(err).WithFields(logrus.Fields{"object": object, "model": uri}).Warn("model volume: tenant of namespace unknown; ignoring")
 		return false

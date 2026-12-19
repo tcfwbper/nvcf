@@ -302,6 +302,13 @@ func (a *Agent) containerColdEntrypoint(ctx context.Context, ns, name, container
 	if err != nil {
 		return nil
 	}
+	return a.podColdEntrypoint(ctx, pod, container)
+}
+
+func (a *Agent) podColdEntrypoint(ctx context.Context, pod *corev1.Pod, container string) []string {
+	if a.runtime == nil || pod.Name == "" {
+		return nil
+	}
 	if container == "" {
 		container = gpuContainer(pod)
 	}

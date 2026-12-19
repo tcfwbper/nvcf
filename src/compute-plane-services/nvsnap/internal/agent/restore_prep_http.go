@@ -63,6 +63,12 @@ func (a *Agent) startRestorePrepHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	status := a.prepJobs.Start(r.Context(), req)
+	// The init container polls by pod key after any successful POST. It
+	// must never poll an older job when Start rejected this request.
+	if status.State == PrepStateFailed {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("overlay preparation failed or conflicts with an existing job"))
+		return
+	}
 	respondJSON(w, true, status)
 }
 
@@ -86,7 +92,7 @@ func (a *Agent) statusRestorePrepHandler(w http.ResponseWriter, r *http.Request)
 		fail(w, http.StatusServiceUnavailable, codeUnavailable, report.Msg("restore-prep manager not initialized"))
 		return
 	}
-	status, ok := a.prepJobs.Status(podUID)
+	status, ok := a.prepJobs.statusFor(podUID, ownerFromContext(r.Context()))
 	if !ok {
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("no prep job for pod-uid"))
 		return

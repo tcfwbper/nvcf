@@ -926,9 +926,6 @@ func TestCheckpointScope_ReadsTheNamespaceFresh(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(dir, "ck-v1"), 0o755)
 	b, _ := json.Marshal(CheckpointMetadata{Hash: hash})
 	_ = os.WriteFile(filepath.Join(dir, "ck-v1", "metadata.json"), b, 0o600)
-	// The cache still holds the namespace's old scope.
-	criuScopeCache.Store("fn-ns", criuScopeEntry{scope: "function-version/v1", at: time.Now()})
-	t.Cleanup(func() { criuScopeCache.Delete("fn-ns") })
 	scopeOf, err := a.checkpointScope(t.Context(), "ck-v1")
 	if err != nil {
 		t.Fatal(err)
@@ -965,20 +962,11 @@ func TestCheckpointScope_ReadsTheNamespaceFresh(t *testing.T) {
 	}
 }
 
-// A read for a pod-serve decision neither uses nor fills the
-// group-admission cache: a namespace the serve path read must not have its
-// scope served from the cache after its label changed. Group admission
-// fills the cache on its own miss.
-func TestCriuGroupScopeFresh_LeavesTheGroupCacheAlone(t *testing.T) {
+func TestCriuGroupScopeFresh_SeesRelabel(t *testing.T) {
 	c := newRailsCluster(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fresh-ns", Labels: map[string]string{"function-version-id": "v1"}}})
 	a, _ := railsAgent(t, "", c)
-	criuScopeCache.Delete("fresh-ns")
-	t.Cleanup(func() { criuScopeCache.Delete("fresh-ns") })
 	if scope, err := a.criuGroupScopeFresh(t.Context(), "fresh-ns"); err != nil || scope != "function-version/v1" {
 		t.Fatalf("fresh: %q %v", scope, err)
-	}
-	if _, ok := criuScopeCache.Load("fresh-ns"); ok {
-		t.Fatal("a fresh read filled the group-admission cache")
 	}
 	ns, err := c.kube.CoreV1().Namespaces().Get(t.Context(), "fresh-ns", metav1.GetOptions{})
 	if err != nil {
@@ -991,9 +979,7 @@ func TestCriuGroupScopeFresh_LeavesTheGroupCacheAlone(t *testing.T) {
 	if scope, err := a.criuGroupScope(t.Context(), "fresh-ns"); err != nil || scope != "function-version/v2" {
 		t.Errorf("group admission after the label changed: %q %v, want function-version/v2", scope, err)
 	}
-	if e, ok := criuScopeCache.Load("fresh-ns"); !ok || e.(criuScopeEntry).scope != "function-version/v2" {
-		t.Errorf("group admission did not cache its own read: %+v %v", e, ok)
-	}
+
 }
 
 // The request ending is not the wait running out: no grace lookup runs,

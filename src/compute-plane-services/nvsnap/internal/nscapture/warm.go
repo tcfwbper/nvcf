@@ -23,6 +23,7 @@ func WarmSince(p *corev1.Pod) (since time.Time, why string) {
 // HeldWorker is a member's worker container that reported itself held,
 // and since when (WorkerState.Since): its inference was ready then.
 type HeldWorker struct {
+	PodUID    string
 	Container string
 	Since     time.Time
 }

@@ -202,16 +202,7 @@ func (c *Controller) enqueueIfEligible(obj any) {
 // the agent startup code can use the same predicate to install
 // per-namespace informers conditionally.
 func PodEligibleForCheckpointOnWarm(pod *corev1.Pod) bool {
-	if pod == nil || pod.Annotations == nil {
-		return false
-	}
-	if pod.Annotations[nvsnapreconciler.CheckpointOnWarmAnnotation] != "true" {
-		return false
-	}
-	if pod.Annotations[nvsnapreconciler.FunctionVersionIDAnnotation] == "" {
-		return false
-	}
-	return true
+	return nvsnapreconciler.WantsCheckpointOnWarm(pod)
 }
 
 // IsPodReady returns true iff the pod's PodReady condition is True.

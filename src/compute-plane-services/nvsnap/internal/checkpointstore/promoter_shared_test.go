@@ -150,9 +150,10 @@ func TestSharedVolumePromoter_Promote(t *testing.T) {
 func TestSharedVolumePromoter_MountSpec(t *testing.T) {
 	const hash, ns = "abc123def456", "nvcf-backend"
 	roxName := "rox-" + ShortHash(hash)
-	kc := fake.NewSimpleClientset(&corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: roxName, Namespace: ns},
-	})
+	reader := snapshotReaderFixture(hash, ns, "nvmesh-sc", corev1.ClaimPending)
+	reader.Spec.DataSource = nil
+	reader.Spec.VolumeName = secondaryPVName(hash)
+	kc := fake.NewSimpleClientset(reader)
 	p := &SharedVolumePromoter{KubeClient: kc, StorageClass: "nvmesh-sc"}
 
 	pm, err := p.MountSpec(context.Background(), hash, VolumeMeta{Namespace: ns, MountPath: "/opt/nvsnap"})
@@ -164,6 +165,15 @@ func TestSharedVolumePromoter_MountSpec(t *testing.T) {
 	}
 	if !pm.VolumeMount.ReadOnly {
 		t.Error("shared-volume mount must be ReadOnly")
+	}
+
+	// A reader pointing at an unrelated PV must be refused on reuse.
+	reader.Spec.VolumeName = "unrelated"
+	if _, err := kc.CoreV1().PersistentVolumeClaims(ns).Update(t.Context(), reader, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.MountSpec(t.Context(), hash, VolumeMeta{Namespace: ns}); err == nil {
+		t.Error("mounted a foreign PV")
 	}
 
 	// Missing rox ⇒ ErrNotFound.

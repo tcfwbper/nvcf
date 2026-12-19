@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -737,11 +738,11 @@ func (a *Agent) selfAgentURL() string {
 	if ip == "" {
 		return ""
 	}
-	port := "8081"
-	if addr := a.config.ListenAddr; len(addr) > 1 && addr[0] == ':' {
-		port = addr[1:]
+	port := a.peerPort()
+	if port < 1 || port > 65535 {
+		return ""
 	}
-	return fmt.Sprintf("http://%s:%s", ip, port)
+	return "http://" + net.JoinHostPort(ip, strconv.Itoa(port))
 }
 
 // bytesReader returns an io.Reader for a byte slice. Tiny helper to

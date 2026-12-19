@@ -164,6 +164,20 @@ restored the same way, through an overlay.
 | L2 overlay (`rootfs` captures) | The `rox-<hash>` volume is bound | One OverlayFS per pod, the volume as the read-only lower and a scratch upper, built by `nvsnap-rootfs-restore`, which then switches the workload's root into it; the Pod object carries one mount however many paths the capture holds | `internal/webhook/rootfs_l2_overlay.go` `tryL2RootfsOverlay`; `cmd/nvsnap-rootfs-restore` |
 | L1 host overlay | No bound `rox-<hash>` volume | The pod is pinned to a node that holds the capture, and the agent there builds the overlay mounts. By default (`webhook.restorePrepStrategy: inline`) the webhook builds them during admission; with `init-container` the agent builds them in the background while the `nvsnap-mount-prep` init container waits, because mount work inside admission timed out on captures with hundreds of paths | `internal/webhook/mutate.go` `buildPatches`, `nodeAffinityPatches`; `internal/webhook/mount_prep_init.go`; `internal/agent/restore_prep.go` |
 
+With agent authentication enabled, admission signs the exact mount-prep
+request. The init container gets a credential for one job that expires
+an hour after admission. The local agent checks the current pod UID,
+node and injected credential before starting work. The credential also
+permits polling that job. See `internal/agent/prep_auth.go`
+`mountPrepToken` and `checkMountPrep`.
+
+Agents and the server resolve peers by the ready pod owned by the current
+`nvsnap-agent` DaemonSet. Its pod IP also works on the host network.
+An ambiguous rollout or a missing endpoint stops the request
+(`internal/agentendpoint/resolve.go` `Resolver.BaseURL`). The capture
+and overlay requests use the authenticated, redirect-refusing
+`peerHTTPClient` in `internal/agent/cascade_fetch.go`.
+
 Election followers that restore from a capture still being promoted wait in
 the `nvsnap-l2-wait` init container until the server reports the volume
 ready or failed (`cmd/nvsnap-l2-wait`; `internal/webhook/election.go`).

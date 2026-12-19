@@ -25,8 +25,7 @@ import (
 func identityAgent(t *testing.T, ns string, records ...*corev1.ConfigMap) (*Agent, *fake.Clientset) {
 	t.Helper()
 	recordNamed.Clear()
-	nsLabelsCache.Delete(ns)
-	t.Cleanup(func() { recordNamed.Clear(); nsLabelsCache.Delete(ns) })
+	t.Cleanup(recordNamed.Clear)
 	cs := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: map[string]string{
 		"function-version-id": "v-1", "function-id": "f-1", "nca-id": "tenant-1"}}})
 	a := &Agent{config: Config{TenantLabel: "nca-id"}, kubeClient: cs, log: logrus.New()}

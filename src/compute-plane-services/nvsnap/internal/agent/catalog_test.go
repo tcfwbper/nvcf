@@ -19,8 +19,14 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -446,5 +452,27 @@ func TestCollectCatalogInfo_GKELabelFallbacks(t *testing.T) {
 	}
 	if info.DriverVersion != "550.90.07" {
 		t.Errorf("DriverVersion composed: got %q", info.DriverVersion)
+	}
+}
+
+func TestInventoryOmitsConfidentialArguments(t *testing.T) {
+	const secret = "ArgumentCanary"
+	dir := t.TempDir()
+	a := &Agent{config: Config{CheckpointDir: dir}}
+	md := CheckpointMetadata{ID: "demo", CatalogInfo: &CatalogInfo{EngineFlags: []string{"--api-key", secret}}}
+	data, err := json.Marshal(md)
+	if err != nil || strings.Contains(string(data), secret) {
+		t.Errorf("raw flags in new metadata, err = %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "demo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "demo", "metadata.json"), []byte(`{"id":"demo","catalogInfo":{"engineFlags":["--api-key","ArgumentCanary"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	a.listCheckpointsHandler(w, httptest.NewRequestWithContext(t.Context(), "GET", "/v1/checkpoints", http.NoBody))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "demo") || strings.Contains(w.Body.String(), secret) {
+		t.Error("unsafe or missing legacy inventory")
 	}
 }

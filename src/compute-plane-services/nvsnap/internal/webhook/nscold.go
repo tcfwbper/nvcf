@@ -4,7 +4,7 @@
 package webhook
 
 // The cold namespace cachedir (FallbackNSCold). A GPU pod that namespace
-// capture admits cold although its function version has a record gets
+// capture admits cold due to a record or incomplete driver reports gets
 // its own compile-cache volume at a path only nvsnap uses, the four
 // compile-cache variables pointing into it, and, when its rank has a
 // capture and the identity its engine runs as is known, a seed from that

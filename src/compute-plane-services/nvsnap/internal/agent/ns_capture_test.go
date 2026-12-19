@@ -20,9 +20,12 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
@@ -913,5 +916,205 @@ func TestColdVerifyOfOlderRuleSlotsGivesTheAttemptBack(t *testing.T) {
 	}
 	if criuGroupRecaptures(d, time.Now(), "any") {
 		t.Fatal("a failed last attempt is captured again")
+	}
+}
+
+// A remote agent may start after the claim but before the driver sends
+// any request. Even if startup lists the record late, it cannot treat the
+// previous agent as having stopped the members. After dispatch either a
+// GPU rank or a CPU companion can be interrupted.
+func TestNamespaceCaptureRecoveryOnlyAfterDispatch(t *testing.T) {
+	for _, mode := range []string{"companion", "rank", "trimmed", "superseded", "before dispatch", "undelivered", "stale session", "wrong node"} {
+		t.Run(mode, func(t *testing.T) {
+			noServiceAccount(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			t.Setenv("NVSNAP_DISABLE_CUDA", "false")
+			p, q := memberPod("leader", true, 0), memberPod("peer", true, 0)
+			p.Namespace, q.Namespace = "fn", "fn"
+			p.Spec.NodeName, q.Spec.NodeName = "driver", "remote"
+			kc := fake.NewClientset(p, q)
+			peer := &Agent{runtime: uidRuntime{uid: string(q.UID)}, kubeClient: kc, config: Config{NodeName: "remote"}, log: quietLog()}
+			if mode == "wrong node" {
+				peer.config.NodeName = "other"
+			}
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/checkpoint" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				requests.Add(1)
+				var req CheckpointRequest
+				if decodeErr := json.NewDecoder(r.Body).Decode(&req); decodeErr != nil {
+					t.Error(decodeErr)
+				}
+				if req.PodName == q.Name && mode != "undelivered" {
+					// Stop the real receiver after reservation and recovery
+					// bookkeeping, without running a dump.
+					req.CapturePath = capturePathRootfs
+					if mode == "stale session" {
+						req.GroupSession = "old"
+					}
+					_, receiveErr := peer.Checkpoint(r.Context(), req)
+					var redirect *BackendRedirectError
+					if got, want := errors.As(receiveErr, &redirect), mode != "stale session" && mode != "wrong node"; got != want {
+						t.Errorf("receiver reached redirect=%t, want %t, err %v", got, want, receiveErr)
+					}
+				}
+				w.WriteHeader(http.StatusConflict)
+			}))
+			defer srv.Close()
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			node := func(name string) *corev1.Node {
+				return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name},
+					Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: u.Hostname()}}}}
+			}
+			for _, name := range []string{"driver", "remote"} {
+				if _, createErr := kc.CoreV1().Nodes().Create(ctx, node(name), metav1.CreateOptions{}); createErr != nil {
+					t.Fatal(createErr)
+				}
+			}
+			a := &Agent{kubeClient: kc, config: Config{NodeName: "driver", ListenAddr: ":" + u.Port()}, log: quietLog()}
+			e := &nsEngine{n: &nsCapture{a: a, c: a.criuRestorer()}, log: quietEntry()}
+			plan := &nscapture.Plan{Members: []nscapture.Member{{Pod: p, GPU: true}, {Pod: q, GPU: mode == "rank"}}}
+			if mode == "trimmed" {
+				plan.Members[0], plan.Members[1] = plan.Members[1], plan.Members[0]
+				plan.Members[0].GPU = true
+			}
+			claimed, claim, err := e.ClaimRecord(ctx, "k1", plan)
+			if err != nil || !claimed {
+				t.Fatalf("claim: %v", err)
+			}
+			restart := func(at time.Time) {
+				fresh := &Agent{kubeClient: kc, config: Config{NodeName: "remote"}, log: quietLog()}
+				fresh.criuRestorer().recoverInterruptedCaptures(ctx, at)
+			}
+			early := time.Now()
+			if mode == "before dispatch" {
+				restart(early)
+				if len(remainingPods(t, kc)) != 2 || groupData(t, kc)["state"] != criuGroupStateCapturing {
+					t.Fatal("claim alone caused deletion")
+				}
+				return
+			}
+			if mode == "superseded" {
+				setRecord(t, kc, map[string]string{nsClaimKey: claim + "new"})
+			}
+			// The fixture's peers return errors. Leave the capturing record
+			// in place as if a participating agent had stopped mid-dispatch.
+			_, _, _ = e.Checkpoint(ctx, plan)
+			if mode == "superseded" {
+				if requests.Load() != 0 {
+					t.Fatalf("sent %d requests after losing claim", requests.Load())
+				}
+				return
+			}
+			if requests.Load() != 2 {
+				t.Fatalf("requests = %d, want 2", requests.Load())
+			}
+			// The receiver's delayed startup scan must not interrupt
+			// its own request, even when its clock is ahead.
+			peer.criuRestorer().recoverInterruptedCaptures(ctx, early.Add(time.Hour))
+			if len(remainingPods(t, kc)) != 2 {
+				t.Fatal("a delayed startup scan lost the current capture")
+			}
+			restart(time.Now())
+			if mode == "undelivered" || mode == "stale session" || mode == "wrong node" {
+				if len(remainingPods(t, kc)) != 2 || groupData(t, kc)["state"] != criuGroupStateCapturing {
+					t.Fatal("a peer that never accepted the request deleted the group")
+				}
+				return
+			}
+			if left := remainingPods(t, kc); len(left) != 0 || groupData(t, kc)["state"] != criuGroupStateFailed {
+				t.Fatalf("interrupted group survived: %v", left)
+			}
+		})
+	}
+}
+
+// A restart can occur after a failed dump is recorded but before any
+// delete. A failure before stopping anyone never carries this obligation.
+func TestNamespaceCaptureStoppedCleanup(t *testing.T) {
+	for _, mode := range []string{"restart", "normal", "conflict", "not stopped"} {
+		t.Run(mode, func(t *testing.T) {
+			noServiceAccount(t)
+			setDeleteRetry(t, time.Millisecond, 2*time.Millisecond, 40*time.Millisecond)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			p := memberPod("leader", true, 0)
+			p.Namespace, p.Spec.NodeName = "fn", "driver"
+			// A GPU rank that fails after the vote has stopped. Before
+			// the vote the same error leaves the source serving.
+			voted := make(chan struct{}, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v1/checkpoint":
+					if mode != "not stopped" {
+						select {
+						case <-voted:
+						case <-r.Context().Done():
+						}
+					}
+					w.WriteHeader(http.StatusConflict)
+				case strings.HasPrefix(r.URL.Path, "/v1/gpushare/fabric/") && r.Method == http.MethodGet && mode != "not stopped":
+					_ = json.NewEncoder(w).Encode(fabricState{Vote: &fabricVote{Attempt: 1, OK: true}})
+				case r.URL.Query().Get("verdict") == "go":
+					select {
+					case voted <- struct{}{}:
+					default:
+					}
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusNoContent)
+				}
+			}))
+			defer srv.Close()
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "driver"},
+				Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: u.Hostname()}}}}
+			kc := fake.NewClientset(p, node)
+			conflict := mode == "conflict"
+			kc.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if conflict {
+					return true, nil, apierrors.NewConflict(action.GetResource().GroupResource(), p.Name, errors.New("pod changed"))
+				}
+				return false, nil, nil
+			})
+			a := &Agent{kubeClient: kc, config: Config{NodeName: "driver", ListenAddr: ":" + u.Port()}, log: quietLog()}
+			e := &nsEngine{n: a.namespaceCapture(), log: quietEntry()}
+			plan := &nscapture.Plan{Members: []nscapture.Member{{Pod: p, GPU: true}}}
+			ok, claim, err := e.ClaimRecord(ctx, "k1", plan)
+			if !ok || err != nil {
+				t.Fatalf("claim: %v", err)
+			}
+			_, stopped, dumpErr := e.Checkpoint(ctx, plan)
+			if dumpErr == nil || stopped != (mode != "not stopped") {
+				t.Fatalf("stopped = %t, dump = %v", stopped, dumpErr)
+			}
+			record := nscapture.Record{Key: "k1", State: nscapture.StateFailed}
+			ok, err = e.CommitRecord(ctx, "k1", claim, record, &nscapture.Refusal{Reason: nscapture.ReasonCaptureFailed})
+			if !ok || err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+			if mode == "normal" || conflict {
+				e.DeleteMembers(ctx, nscapture.Deletion{Record: "k1"}, plan.Pods())
+				if pendingCaptureCleanup(groupData(t, kc)) != conflict {
+					t.Fatalf("cleanup marker after delete, conflict = %v", conflict)
+				}
+				conflict = false
+			}
+			restart := &Agent{kubeClient: kc, config: Config{NodeName: "other"}, log: quietLog()}
+			restart.criuRestorer().recoverInterruptedCaptures(ctx, time.Now())
+			if gone := len(remainingPods(t, kc)) == 0; gone != stopped || pendingCaptureCleanup(groupData(t, kc)) {
+				t.Fatalf("deleted=%v, stopped failure=%v, record=%v", gone, stopped, groupData(t, kc))
+			}
+		})
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -40,34 +41,27 @@ func promotedSharedFixture() *fake.Clientset {
 		},
 	}
 	sec := primary.DeepCopy()
-	sec.ObjectMeta = metav1.ObjectMeta{Name: secondaryPVName(xnsHash), Labels: map[string]string{"nvsnap.io/role": "reader-shared"}}
+	sec.ObjectMeta = metav1.ObjectMeta{Name: secondaryPVName(xnsHash), Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/role": "reader-shared"}}
 	sec.Spec.ClaimRef = &corev1.ObjectReference{Kind: "PersistentVolumeClaim", Name: sharedROXName(xnsHash), Namespace: "capture-ns"}
-	rox := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: sharedROXName(xnsHash), Namespace: "capture-ns", Labels: map[string]string{labelHashShort: ShortHash(xnsHash)}},
-		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: sec.Name, StorageClassName: &sc},
-	}
+	rox := snapshotReaderFixture(xnsHash, "capture-ns", sc, corev1.ClaimBound)
+	rox.Spec.DataSource = nil
+	rox.Spec.VolumeName = sec.Name
 	owner := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: ownerRecordName(xnsHash), Namespace: "nvsnap-system"},
 		Data:       map[string]string{"hash": xnsHash, "tenant": "tenant:nca-id=a", "namespace": "capture-ns"},
 	}
-	return fake.NewSimpleClientset(primary, sec, rox, owner)
-}
-
-// testTenants: capture-ns and fn-ns belong to tenant a, other-ns to b.
-func testTenants(_ context.Context, ns string) string {
-	switch ns {
-	case "capture-ns", "fn-ns":
-		return "tenant:nca-id=a"
-	case "other-ns":
-		return "tenant:nca-id=b"
+	ns := func(name, id string) *corev1.Namespace {
+		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name + "-uid"), Labels: map[string]string{"nca-id": id}}}
 	}
-	return "namespace:" + ns
+	src := ns("capture-ns", "a")
+	NewFilesystemScope(src, "nca-id").Stamp(owner.Data)
+	return fake.NewSimpleClientset(primary, sec, rox, owner, src, ns("fn-ns", "a"), ns("other-ns", "b"), ns("third-ns", "a"))
 }
 
 // sharedBackend is the backend over promotedSharedFixture's capture,
 // with its tenants.
 func sharedBackend(kc *fake.Clientset) *PerCapturePVCBackend {
-	return &PerCapturePVCBackend{KubeClient: kc, Namespace: "nvsnap-system", StorageClass: "nvmesh-sc", Promoter: sharedPromoter(kc), Log: logrus.New(), TenantOf: testTenants}
+	return &PerCapturePVCBackend{KubeClient: kc, Namespace: "nvsnap-system", StorageClass: "nvmesh-sc", Promoter: sharedPromoter(kc), Log: logrus.New(), TenantLabel: "nca-id"}
 }
 
 func sharedPromoter(kc *fake.Clientset) *SharedVolumePromoter {
@@ -226,6 +220,14 @@ func TestSnapshotClone_EnsureClaimPreProvisionsSnapshot(t *testing.T) {
 		"metadata": map[string]any{"name": snapName, "namespace": "fn-ns", "labels": map[string]any{"nvsnap.io/per-capture": "true", labelHashShort: ShortHash(xnsHash), labelNamespace: "fn-ns"}},
 		"status":   map[string]any{"readyToUse": true},
 	}}
+	for _, snap := range []*unstructured.Unstructured{promoted, nsSnap} {
+		labels := snap.GetLabels()
+		labels["app.kubernetes.io/managed-by"] = "nvsnap"
+		snap.SetLabels(labels)
+		snap.SetAnnotations(map[string]string{captureHashAnnotation: xnsHash})
+	}
+	promoted.Object["spec"] = map[string]any{"source": map[string]any{"persistentVolumeClaimName": "rwx-" + ShortHash(xnsHash)}}
+	nsSnap.Object["spec"] = map[string]any{"source": map[string]any{"volumeSnapshotContentName": "snapcontent-1-" + nsSuffix("fn-ns")}}
 	for _, o := range []*unstructured.Unstructured{promoted, content, nsSnap} {
 		gvr := volumeSnapshotGVR
 		if o.GetKind() == "VolumeSnapshotContent" {
@@ -236,9 +238,24 @@ func TestSnapshotClone_EnsureClaimPreProvisionsSnapshot(t *testing.T) {
 		}
 	}
 	kc := fake.NewSimpleClientset()
-	p := &SnapshotClonePromoter{KubeClient: kc, DynClient: dyn, StorageClass: "hyperdisk-ml", SnapshotClass: "hdml", ReadOnlyMany: true, SnapshotTimeout: 5 * time.Second, Log: logrus.New()}
+	assignCreatedClaimUIDs(kc)
+	p := &SnapshotClonePromoter{RecordNamespace: "control", KubeClient: kc, DynClient: dyn, StorageClass: "hyperdisk-ml", SnapshotClass: "hdml", ReadOnlyMany: true, SnapshotTimeout: 5 * time.Second, Log: logrus.New()}
 	if err := p.EnsureClaim(ctx, xnsHash, "fn-ns"); err != nil {
 		t.Fatal(err)
+	}
+	perPod := &SnapshotClonePromoter{RecordNamespace: "control", KubeClient: kc, DynClient: dyn, StorageClass: "gp3", ReadOnlyMany: false}
+	clone, err := perPod.ensurePerPodClone(ctx, "capture-ns", xnsHash, VolumeMeta{CloneID: "pod"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := CaptureClaimRecord(ctx, kc, "control", xnsHash, "capture-ns")
+	if err != nil || record == nil {
+		t.Fatalf("missing claim record: %v", err)
+	}
+	for name, path := range map[string]string{sharedROXName(xnsHash): "fn-ns/", clone: "capture-ns/"} {
+		if record.Data["uid-uid-"+name] != path+name {
+			t.Errorf("unrecorded clone %s: %v", name, record.Data)
+		}
 	}
 	pre, err := dyn.Resource(volumeSnapshotContentGVR).Get(ctx, "snapcontent-1-"+nsSuffix("fn-ns"), metav1.GetOptions{})
 	if err != nil {
@@ -258,7 +275,6 @@ func TestSnapshotClone_EnsureClaimPreProvisionsSnapshot(t *testing.T) {
 		t.Errorf("clone must come from the namespaced snapshot at the promote's restore size: %+v", pvc.Spec)
 	}
 	// Per-pod-clone storage has no shared claim to reproduce.
-	perPod := &SnapshotClonePromoter{KubeClient: kc, DynClient: dyn, StorageClass: "gp3", ReadOnlyMany: false}
 	if err := perPod.EnsureClaim(ctx, xnsHash, "fn-ns"); !errors.Is(err, ErrUnsupported) {
 		t.Errorf("per-pod clone: want ErrUnsupported, got %v", err)
 	}
@@ -329,10 +345,33 @@ func TestPerCapturePVCBackend_StampedClaimsOnlyForTenantFollowers(t *testing.T) 
 // another tenant's namespace does not take the record over.
 func TestRecordOwnerKeepsTheFirst(t *testing.T) {
 	ctx := context.Background()
-	kc := fake.NewSimpleClientset()
-	b := &PerCapturePVCBackend{KubeClient: kc, Namespace: "nvsnap-system", Log: logrus.New(), TenantOf: testTenants}
-	b.recordOwner(ctx, xnsHash, "capture-ns")
-	b.recordOwner(ctx, xnsHash, "other-ns")
+	kc := promotedSharedFixture()
+	b := sharedBackend(kc)
+	if err := kc.CoreV1().ConfigMaps(b.Namespace).Delete(ctx, ownerRecordName(xnsHash), metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	capture := func(ns string) Manifest {
+		src, getErr := kc.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		m := Manifest{CaptureMethod: "cachedir", SourcePodMeta: map[string]string{}}
+		NewFilesystemScope(src, b.TenantLabel).Stamp(m.SourcePodMeta)
+		return m
+	}
+	m := capture("capture-ns")
+	if err := b.recordOwner(ctx, xnsHash, m, true); err == nil {
+		t.Fatal("adopted an unverified existing artifact")
+	}
+	if err := b.recordOwner(ctx, xnsHash, m, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.recordOwner(ctx, xnsHash, m, true); err != nil {
+		t.Fatalf("idempotent promotion: %v", err)
+	}
+	if err := b.recordOwner(ctx, xnsHash, capture("other-ns"), false); err == nil {
+		t.Fatal("accepted foreign owner")
+	}
 	cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, ownerRecordName(xnsHash), metav1.GetOptions{})
 	if err != nil || cm.Data["tenant"] != "tenant:nca-id=a" || cm.Data["namespace"] != "capture-ns" || cm.Data["hash"] != xnsHash {
 		t.Fatalf("owner record %v, %v", cm, err)
@@ -387,5 +426,63 @@ func TestPerCapturePVCBackend_StampedClaimFailureIsReturned(t *testing.T) {
 	b := sharedBackend(kc)
 	if err := b.ensureClaimsForStampedPods(context.Background(), xnsHash, "capture-ns"); err == nil {
 		t.Fatal("a claim that never got made must be reported, so ready is not published")
+	}
+}
+
+func TestSnapshotDeleteScopesPodClones(t *testing.T) {
+	b := newTestBackend(t)
+	b.applyDefaults()
+	p := b.Promoter.(*SnapshotClonePromoter)
+	for _, ns := range []string{"capture", "independent"} {
+		c := snapshotReaderFixture(xnsHash, ns, p.StorageClass, corev1.ClaimPending)
+		c.Name += "-aaaaaaaaaaaaaaaaaaaaaaaa"
+		c.Labels["nvsnap.io/role"] = "reader-perpod"
+		c.Labels[labelNamespace] = ns
+		c.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+		if _, err := b.KubeClient.CoreV1().PersistentVolumeClaims(ns).Create(t.Context(), c, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.Delete(t.Context(), xnsHash, "capture"); err != nil {
+		t.Fatal(err)
+	}
+	left, err := b.KubeClient.CoreV1().PersistentVolumeClaims("").List(t.Context(), metav1.ListOptions{})
+	if err != nil || len(left.Items) != 1 || left.Items[0].Namespace != "independent" {
+		t.Fatalf("wrong clone cleanup, %v claims remaining: %v", len(left.Items), err)
+	}
+}
+
+// A claim may predate a namespace change. Its name does not authorize a
+// mount, even if the current namespace still has the same tenant label.
+func TestPerCapturePVCBackend_RecreatedNamespaceRefusesExistingClaim(t *testing.T) {
+	kc := promotedSharedFixture()
+	b := sharedBackend(kc)
+	ctx := t.Context()
+	vol := VolumeMeta{Name: "c", MountPath: "/c", Namespace: "capture-ns"}
+	if _, err := b.Mount(ctx, xnsHash, vol); err != nil {
+		t.Fatal(err)
+	}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "capture-ns", UID: "replacement", Labels: map[string]string{"nca-id": "a"}}}
+	if _, err := kc.CoreV1().Namespaces().Update(ctx, ns, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Mount(ctx, xnsHash, vol); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("recreated namespace could still mount old claim: %v", err)
+	}
+}
+
+func TestPerCapturePVCBackend_RelabelBeforeFollowerClaim(t *testing.T) {
+	kc := promotedSharedFixture()
+	b := sharedBackend(kc)
+	ctx := t.Context()
+	if !b.mayClaim(ctx, xnsHash, "fn-ns") {
+		t.Fatal("eligible follower refused")
+	}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn-ns", UID: "fn-ns-uid", Labels: map[string]string{"nca-id": "b"}}}
+	if _, err := kc.CoreV1().Namespaces().Update(ctx, ns, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if b.mayClaim(ctx, xnsHash, "fn-ns") {
+		t.Fatal("relabeled follower still receives old tenant's claim")
 	}
 }

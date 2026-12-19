@@ -24,6 +24,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -305,6 +307,37 @@ func (s *Server) demoCheckpoint(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusAccepted, map[string]string{"message": "Checkpoint started"})
 }
 
+// A checkpoint ID can also be a single component of a hostPath.
+var demoCheckpointID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$`)
+
+// Decode the configured manifest before binding any session data. A
+// checkpoint ID must never introduce fields, volumes or containers.
+func bindRestorePod(manifest, node, id string, pod *corev1.Pod) error {
+	if !demoCheckpointID.MatchString(id) {
+		return fmt.Errorf("invalid checkpoint ID")
+	}
+	if err := sigsyaml.Unmarshal([]byte(manifest), pod); err != nil {
+		return err
+	}
+	if pod.Spec.NodeName == "__NODE_NAME__" {
+		pod.Spec.NodeName = node
+	}
+	for _, containers := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for i := range containers {
+			for j := range containers[i].Env {
+				e := &containers[i].Env[j]
+				e.Value = strings.ReplaceAll(e.Value, "__CHECKPOINT_ID__", id)
+			}
+		}
+	}
+	for i := range pod.Spec.Volumes {
+		if hp := pod.Spec.Volumes[i].HostPath; hp != nil {
+			hp.Path = strings.ReplaceAll(hp.Path, "__CHECKPOINT_ID__", id)
+		}
+	}
+	return nil
+}
+
 func (s *Server) demoRestore(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		CheckpointID string `json:"checkpointId"`
@@ -316,8 +349,11 @@ func (s *Server) demoRestore(w http.ResponseWriter, r *http.Request) {
 		// tier-3 blobstore fetch.
 		TargetNode string `json:"targetNode"`
 	}
-	// Body is optional
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	// An empty body selects the latest checkpoint.
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
+		s.writeError(w, http.StatusBadRequest, "invalid restore request")
+		return
+	}
 
 	s.demo.mu.Lock()
 	phase := s.demo.state.Phase
@@ -337,7 +373,7 @@ func (s *Server) demoRestore(w http.ResponseWriter, r *http.Request) {
 	if ckptID == "" && len(checkpoints) > 0 {
 		ckptID = checkpoints[len(checkpoints)-1].ID
 	}
-	if ckptID == "" {
+	if !demoCheckpointID.MatchString(ckptID) || !slices.ContainsFunc(checkpoints, func(c DemoCheckpoint) bool { return c.ID == ckptID }) {
 		s.writeError(w, http.StatusBadRequest, "no checkpoint available")
 		return
 	}
@@ -394,12 +430,8 @@ func (s *Server) demoScaleOut(w http.ResponseWriter, r *http.Request) {
 		suffix := string(rune('a' + i))
 		podName := fmt.Sprintf("%s-%s", cfg.RestorePodName, suffix)
 
-		manifest := cfg.RestoreManifest
-		manifest = strings.ReplaceAll(manifest, "__NODE_NAME__", nodeName)
-		manifest = strings.ReplaceAll(manifest, "__CHECKPOINT_ID__", ckptID)
-
 		var pod corev1.Pod
-		if err := sigsyaml.Unmarshal([]byte(manifest), &pod); err != nil {
+		if err := bindRestorePod(cfg.RestoreManifest, nodeName, ckptID, &pod); err != nil {
 			log.WithError(err).Error("Failed to parse manifest")
 			continue
 		}
@@ -684,14 +716,14 @@ func (s *Server) demoCheckpointFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	ckptID := checkpoints[len(checkpoints)-1].ID
 
-	nodeIP, err := s.nodeIP(r.Context(), nodeName)
+	base, err := s.agentBaseURL(r.Context(), nodeName)
 	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "node IP lookup failed: "+err.Error())
+		s.writeError(w, http.StatusInternalServerError, "agent lookup failed: "+err.Error())
 		return
 	}
 
 	path := r.URL.Query().Get("path")
-	url := fmt.Sprintf("http://%s:%d/v1/checkpoints/%s/files?path=%s", nodeIP, s.config.AgentPort, ckptID, path)
+	url := fmt.Sprintf("%s/v1/checkpoints/%s/files?path=%s", base, ckptID, path)
 	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, url, http.NoBody)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
@@ -721,9 +753,9 @@ func (s *Server) demoCheckpointFile(w http.ResponseWriter, r *http.Request) {
 	}
 	ckptID := checkpoints[len(checkpoints)-1].ID
 
-	nodeIP, err := s.nodeIP(r.Context(), nodeName)
+	base, err := s.agentBaseURL(r.Context(), nodeName)
 	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "node IP lookup failed: "+err.Error())
+		s.writeError(w, http.StatusInternalServerError, "agent lookup failed: "+err.Error())
 		return
 	}
 
@@ -733,7 +765,7 @@ func (s *Server) demoCheckpointFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	url := fmt.Sprintf("http://%s:%d/v1/checkpoints/%s/file?path=%s", nodeIP, s.config.AgentPort, ckptID, path)
+	url := fmt.Sprintf("%s/v1/checkpoints/%s/file?path=%s", base, ckptID, path)
 	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, url, http.NoBody)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
@@ -849,10 +881,10 @@ func (s *Server) runDemoCheckpoint(ctx context.Context, _, podName, nodeName str
 		return
 	}
 
-	nodeIP, err := s.nodeIP(ctx, nodeName)
+	base, err := s.agentBaseURL(ctx, nodeName)
 	if err != nil {
-		log.WithError(err).Error("Failed to get node IP")
-		s.demoSetError("Node IP lookup failed: " + err.Error())
+		log.WithError(err).Error("Failed to resolve agent")
+		s.demoSetError("Agent lookup failed: " + err.Error())
 		return
 	}
 
@@ -862,7 +894,7 @@ func (s *Server) runDemoCheckpoint(ctx context.Context, _, podName, nodeName str
 		"podName":      podName,
 		"leaveRunning": false,
 	})
-	url := fmt.Sprintf("http://%s:%d/v1/checkpoint", nodeIP, s.config.AgentPort)
+	url := base + "/v1/checkpoint"
 	log.WithField("url", url).Info("Proxying checkpoint to agent")
 
 	s.demoLog("Freezing cgroup and dumping GPU memory...")
@@ -1007,13 +1039,8 @@ func (s *Server) runDemoRestore(ctx context.Context, workloadType, nodeName, che
 	// webhook overrides this when nvsnap.io/target-node is set, so for
 	// cross-node restore we keep __NODE_NAME__ pointing to the source
 	// and let the annotation drive the actual pin.
-	manifest := cfg.RestoreManifest
-	manifest = strings.ReplaceAll(manifest, "__NODE_NAME__", nodeName)
-	manifest = strings.ReplaceAll(manifest, "__CHECKPOINT_ID__", checkpointID)
-
-	// Parse and create restore pod
 	var pod corev1.Pod
-	if err := sigsyaml.Unmarshal([]byte(manifest), &pod); err != nil {
+	if err := bindRestorePod(cfg.RestoreManifest, nodeName, checkpointID, &pod); err != nil {
 		log.WithError(err).Error("Failed to parse restore manifest")
 		s.demoSetError("Failed to parse restore manifest: " + err.Error())
 		return

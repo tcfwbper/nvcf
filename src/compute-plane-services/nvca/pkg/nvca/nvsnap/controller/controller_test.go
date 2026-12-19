@@ -46,6 +46,11 @@ func TestPodEligibleForCheckpointOnWarm(t *testing.T) {
 		{"only function-version", podWithAnnotations(map[string]string{
 			nvsnapreconciler.FunctionVersionIDAnnotation: "fv-1",
 		}), false},
+		{"owned by namespace capture", podWithAnnotations(map[string]string{
+			nvsnapreconciler.CheckpointOnWarmAnnotation:  "true",
+			nvsnapreconciler.FunctionVersionIDAnnotation: "fv-1",
+			"nvsnap.io/ns-fingerprint":                   "slot",
+		}), false},
 		{"both annotations set", podWithAnnotations(map[string]string{
 			nvsnapreconciler.CheckpointOnWarmAnnotation:  "true",
 			nvsnapreconciler.FunctionVersionIDAnnotation: "fv-1",

@@ -18,6 +18,7 @@ limitations under the License.
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"time"
@@ -96,91 +97,54 @@ func (d *DB) DeleteRetentionPolicy(id int64) error {
 
 // FindExpiredCheckpoints returns checkpoint IDs that violate the given policy.
 func (d *DB) FindExpiredCheckpoints(p *RetentionPolicy) ([]Checkpoint, error) {
-	var allExpired []Checkpoint
-
-	nsCondition := ""
-	var nsArgs []any
-	if p.Namespace != "*" {
-		nsCondition = " AND namespace = ?"
-		nsArgs = append(nsArgs, p.Namespace)
+	if p.MaxAgeHours <= 0 && p.MaxCount <= 0 && p.MaxTotalBytes <= 0 {
+		return nil, nil
 	}
-	wtCondition := ""
-	var wtArgs []any
-	if p.WorkloadType != "*" {
-		wtCondition = " AND workload_type = ?"
-		wtArgs = append(wtArgs, p.WorkloadType)
+	// Preview and enforcement share one ordered snapshot. The id breaks
+	// ties for rows captured in the same second. Deduplication below
+	// compares parsed timestamps (including sub-second precision).
+	rows, err := d.db.QueryContext(context.Background(), "SELECT "+checkpointColumns+`
+ FROM checkpoints WHERE status='Completed'
+ AND (?='*' OR namespace=?) AND (?='*' OR workload_type=?)
+ ORDER BY id DESC`, p.Namespace, p.Namespace, p.WorkloadType, p.WorkloadType)
+	if err != nil {
+		return nil, err
 	}
-
-	baseCondition := "status = 'Completed'" + nsCondition + wtCondition
-	baseArgs := make([]any, 0, len(nsArgs)+len(wtArgs))
-	baseArgs = append(baseArgs, nsArgs...)
-	baseArgs = append(baseArgs, wtArgs...)
-
-	// Max age: find checkpoints older than max_age_hours
-	if p.MaxAgeHours > 0 {
-		cutoff := time.Now().UTC().Add(-time.Duration(p.MaxAgeHours) * time.Hour).Format(time.RFC3339)
-		// #nosec G201 -- checkpointColumns is a const; baseCondition is a
-		// fixed predicate with ? placeholders; all values bound via args.
-		query := fmt.Sprintf("SELECT "+checkpointColumns+
-			" FROM checkpoints WHERE %s AND created_at < ? ORDER BY created_at ASC", baseCondition)
-		args := make([]any, 0, len(baseArgs)+1)
-		args = append(args, baseArgs...)
-		args = append(args, cutoff)
-		rows, err := d.db.Query(query, args...)
+	defer func() { _ = rows.Close() }()
+	var candidates []Checkpoint
+	for rows.Next() {
+		c, err := scanCheckpointRow(rows)
 		if err != nil {
 			return nil, err
 		}
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			c, err := scanCheckpointRow(rows)
-			if err != nil {
-				return nil, err
+		candidates = append(candidates, *c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var expired []Checkpoint
+	now := time.Now().UTC()
+	remaining := p.MaxTotalBytes
+	ordered := DedupeCheckpointsByHash(candidates)
+	for i := range ordered {
+		c := &ordered[i]
+		// Keep the newest prefix which fits every bound. Subtract
+		// instead of adding sizes so an overflow cannot bypass a limit.
+		tooOld := p.MaxAgeHours > 0 && now.Sub(c.CreatedAt).Hours() > float64(p.MaxAgeHours)
+		overCount := p.MaxCount > 0 && i >= p.MaxCount
+		overBytes := p.MaxTotalBytes > 0 && (remaining < 0 || c.CheckpointSize > remaining)
+		if tooOld || overCount || overBytes {
+			expired = append(expired, *c)
+			if overBytes {
+				remaining = -1
 			}
-			allExpired = append(allExpired, *c)
+			continue
 		}
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-	}
-
-	// Max count: keep only the newest maxCount, expire the rest
-	if p.MaxCount > 0 {
-		// #nosec G201 -- checkpointColumns is a const; baseCondition is a
-		// fixed predicate with ? placeholders; all values bound via args.
-		query := fmt.Sprintf("SELECT "+checkpointColumns+
-			" FROM checkpoints WHERE %s ORDER BY created_at DESC LIMIT -1 OFFSET ?", baseCondition)
-		args := make([]any, 0, len(baseArgs)+1)
-		args = append(args, baseArgs...)
-		args = append(args, p.MaxCount)
-		rows, err := d.db.Query(query, args...)
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			c, err := scanCheckpointRow(rows)
-			if err != nil {
-				return nil, err
-			}
-			allExpired = append(allExpired, *c)
-		}
-		if err := rows.Err(); err != nil {
-			return nil, err
+		if p.MaxTotalBytes > 0 && c.CheckpointSize > 0 {
+			remaining -= c.CheckpointSize
 		}
 	}
-
-	// Deduplicate by ID
-	seen := make(map[string]bool)
-	var unique []Checkpoint
-	for i := range allExpired {
-		c := allExpired[i]
-		if !seen[c.ID] {
-			seen[c.ID] = true
-			unique = append(unique, c)
-		}
-	}
-
-	return unique, nil
+	return expired, nil
 }
 
 func scanRetentionPolicy(row *sql.Row) (*RetentionPolicy, error) {

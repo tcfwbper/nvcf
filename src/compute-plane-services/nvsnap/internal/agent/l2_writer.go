@@ -42,6 +42,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/treecopy"
 )
@@ -118,10 +119,7 @@ func (c *AgentCopier) Copy(ctx context.Context, destRoot string, sources []check
 				"source": src.DstSubpath,
 			}))
 			tc.SetFaithful(src.Faithful)
-			if src.SkipCredentials {
-				tc.SetCachedir(src.CheckedFiles, src.BeforeCommit)
-			}
-			bytes, files, err := tc.CopyInRoot(ctx, fullSrc, root, src.DstSubpath)
+			bytes, files, err := copyCaptureSource(ctx, tc, fullSrc, root, src)
 			if err != nil {
 				return totalBytes, totalFiles, fmt.Errorf("%s copy %s → %s: %w", kind, fullSrc, fullDst, err)
 			}
@@ -148,3 +146,27 @@ func (c *AgentCopier) Copy(ctx context.Context, destRoot string, sources []check
 
 // Compile-time check that AgentCopier satisfies the interface.
 var _ checkpointstore.Copier = (*AgentCopier)(nil)
+
+// Keep the source descriptor alive for this copy only. A capture may
+// contain multiple sources, each with its own root.
+func copyCaptureSource(ctx context.Context, tc *treecopy.Copier, fullSrc string, root *os.Root, src checkpointstore.CaptureSource) (bytesCopied, filesCopied int64, copyErr error) {
+	if src.SkipCredentials {
+		// SrcPath can include a pod-writable subdirectory. Pin it
+		// before treecopy opens its root and keep it pinned through
+		// the workers and the final alias scan.
+		dir, err := pinCacheTree(fullSrc)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer func() { _ = dir.Close() }()
+		fullSrc = pinnedCachePath(dir)
+		if src.CheckedFiles == nil {
+			src.CheckedFiles, err = cachedirlayout.BeforeCheck(ctx, fullSrc)
+			if err != nil {
+				return 0, 0, err
+			}
+		}
+		tc.SetCachedir(src.CheckedFiles, src.BeforeCommit)
+	}
+	return tc.CopyInRoot(ctx, fullSrc, root, src.DstSubpath)
+}

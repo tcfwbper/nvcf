@@ -46,7 +46,7 @@ func frontendCachePod(t *testing.T, name, node string, uid types.UID) *corev1.Po
 // relabel sets the key label the pod's (changed) recipe resolves to.
 func relabel(t *testing.T, pod *corev1.Pod) *corev1.Pod {
 	t.Helper()
-	d, ok := webhook.ResolveModelCacheDownload(context.Background(), nil, pod, 0)
+	d, ok := webhook.ResolveModelCacheDownload(context.Background(), testCacheTenants{}, pod, 0)
 	if !ok {
 		t.Fatal("fixture is not a cache download")
 	}
@@ -56,7 +56,7 @@ func relabel(t *testing.T, pod *corev1.Pod) *corev1.Pod {
 
 func familyOf(t *testing.T, pod *corev1.Pod) string {
 	t.Helper()
-	d, _ := webhook.ResolveModelCacheDownload(context.Background(), nil, pod, 0)
+	d, _ := webhook.ResolveModelCacheDownload(context.Background(), testCacheTenants{}, pod, 0)
 	return d.Family
 }
 
@@ -249,7 +249,7 @@ func TestModelCacheCountsEachInitsSourceAndBytes(t *testing.T) {
 	kube := fake.NewSimpleClientset()
 	a := newMCNode(t, kube, "a", map[string]string{})
 	model := func(p *corev1.Pod) string {
-		d, _ := webhook.ResolveModelCacheDownload(context.Background(), nil, p, 0)
+		d, _ := webhook.ResolveModelCacheDownload(context.Background(), testCacheTenants{}, p, 0)
 		return d.ShareKey
 	}
 	get := func(v *prometheus.CounterVec, m, src string) float64 {

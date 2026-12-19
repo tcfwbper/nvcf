@@ -22,9 +22,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // makeTree builds a small tree at root with predictable contents for round-trip checks.
@@ -307,5 +309,42 @@ func TestLocal_UnfilteredLegacyMetadataIsPreserved(t *testing.T) {
 	got, err = store.Stat(t.Context(), "old")
 	if err != nil || got.FileCount != 7 || got.TotalSizeBytes != 41 {
 		t.Errorf("legacy metadata was overwritten: %+v, %v", got, err)
+	}
+}
+
+func TestStaleExchangeCannotRacePublication(t *testing.T) {
+	ctx := t.Context()
+	store, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := strings.Repeat("a", 64)
+	meta := map[string]string{}
+	FilesystemScope{Namespace: "ns", UID: "uid"}.Stamp(meta)
+	old, err := store.Put(ctx, hash, nil, Manifest{CaptureMethod: "rootfs", SourcePodMeta: meta})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := old
+	next.CapturedAt = old.CapturedAt.Add(time.Second)
+	stage := filepath.Join(store.Root(), hash+".tmp.peer")
+	mustMkdir(t, filepath.Join(stage, "tree"))
+	if err = writeManifest(filepath.Join(stage, "manifest.json"), next); err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	swap := func() error {
+		count++
+		return nil
+	}
+	lock := store.publicationLock(hash)
+	lock.Lock()
+	err = store.WithStaleCapture(ctx, old, next, stage, swap)
+	lock.Unlock()
+	if err == nil || count != 0 {
+		t.Fatal("exchanged a capture during publication")
+	}
+	if err = store.WithStaleCapture(ctx, old, next, stage, swap); err != nil || count != 1 {
+		t.Fatalf("unlocked retry failed: count %d, error %v", count, err)
 	}
 }

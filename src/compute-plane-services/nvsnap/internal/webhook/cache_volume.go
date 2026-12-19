@@ -158,7 +158,7 @@ func (m *Mutator) SpecCacheURI(pod *corev1.Pod) (string, bool) {
 // group's pod count, else the LeaderWorkerSet size annotation, else, for a
 // rank of a StatefulSet engine (statefulSetRanks), the StatefulSet's
 // replicas, else 1. A set is only collected once every rank is ready, so
-// this must not guess low.
+// this must not guess low. Zero means the controller could not be verified.
 func (m *Mutator) groupSize(ctx context.Context, pod *corev1.Pod) int {
 	if _, ok := pod.Labels[GroveScalingGroupLabel]; ok {
 		for _, c := range pod.Spec.Containers {
@@ -177,14 +177,18 @@ func (m *Mutator) groupSize(ctx context.Context, pod *corev1.Pod) int {
 		}
 	}
 	for _, o := range pod.OwnerReferences {
-		if o.Kind != "StatefulSet" || m.Kube == nil || !statefulSetRanks(pod) {
+		if o.Kind != "StatefulSet" || !statefulSetRanks(pod) {
 			continue
 		}
+		if m.Kube == nil {
+			return 0
+		}
 		sts, err := m.Kube.AppsV1().StatefulSets(pod.Namespace).Get(ctx, o.Name, metav1.GetOptions{})
-		if err == nil && sts.Spec.Replicas != nil && *sts.Spec.Replicas > 0 {
+		if err == nil && (o.UID == "" || o.UID == sts.UID) && sts.Spec.Replicas != nil && *sts.Spec.Replicas > 0 {
 			return int(*sts.Spec.Replicas)
 		}
-		m.logger().WithError(err).WithField("statefulset", pod.Namespace+"/"+o.Name).Warn("cache volume: group size unknown; treating the pod as a group of one")
+		m.logger().WithError(err).WithField("statefulset", pod.Namespace+"/"+o.Name).Warn("cache volume: group size unknown; skipping group admission")
+		return 0
 	}
 	return 1
 }
@@ -202,7 +206,20 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 	if !ok {
 		return patches
 	}
+	// The agent cannot reconstruct the original config hash from a
+	// mutated pod. Keep its tenant explicit so every collector and
+	// peer can verify the sharing boundary independently of the hash.
+	scope, err := m.CacheVolume.Scope(ctx, pod.Namespace)
+	if err != nil {
+		log.WithError(err).Warn("cache volume: tenant unknown; pod compiles locally")
+		return patches
+	}
+	uri = modelvolume.ScopedURI(scope, uri)
 	log = log.WithField("cache", uri)
+	size := m.groupSize(ctx, pod)
+	if size == 0 {
+		return patches
+	}
 	st, err := m.CacheVolume.Lookup(ctx, uri)
 	if err != nil {
 		log.WithError(err).Warn("cache volume: lookup failed; pod compiles locally")
@@ -238,7 +255,7 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 		// be measured, listed and streamed by the agents when the set is
 		// refreshed (docs/ARCHITECTURE.md, section 7).
 		patches = append(patches, mp.label(modelvolume.CacheKeyLabel, modelvolume.Key(uri))...)
-		patches = append(patches, mp.annotation(modelvolume.CacheGroupSizeAnnotation, strconv.Itoa(m.groupSize(ctx, pod)))...)
+		patches = append(patches, mp.annotation(modelvolume.CacheGroupSizeAnnotation, strconv.Itoa(size))...)
 		patches = append(patches, mp.annotation(modelvolume.CacheSeedGenerationAnnotation, strconv.Itoa(st.Generation))...)
 		patches = append(patches, mp.annotation(CacheVolumeAnnotation, cacheDirVolumeName)...)
 		// The tree the seed writes, in the volume: under the app's own
@@ -273,7 +290,6 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 			log.Warn("cache volume: the app's cachedir mount cannot be matched (read-only, subPathExpr, more than one, or not an emptyDir of the pod); not collecting it")
 			return patches
 		}
-		size := m.groupSize(ctx, pod)
 		patches = append(patches, mp.label(CacheCaptureLabel, "true")...)
 		patches = append(patches, mp.label(modelvolume.CacheKeyLabel, modelvolume.Key(uri))...)
 		patches = append(patches, mp.annotation(CacheURIAnnotation, uri)...)

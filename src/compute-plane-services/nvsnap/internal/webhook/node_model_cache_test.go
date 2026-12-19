@@ -11,14 +11,18 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelcache"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tenant"
 )
 
 type fixedTenants map[string]string
 
-func (f fixedTenants) Scope(_ context.Context, ns string) string {
+func (f fixedTenants) ModelCacheScope(_ context.Context, ns string) string {
 	if s, ok := f[ns]; ok {
 		return s
 	}
@@ -307,7 +311,7 @@ func TestModelCacheKeyFollowsEnvFromOrder(t *testing.T) {
 		for _, n := range names {
 			c.EnvFrom = append(c.EnvFrom, corev1.EnvFromSource{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: n}}})
 		}
-		d, ok := ResolveModelCacheDownload(context.Background(), nil, p, 0)
+		d, ok := ResolveModelCacheDownload(context.Background(), fixedTenants{}, p, 0)
 		if !ok {
 			t.Fatal("not a cache download")
 		}
@@ -343,7 +347,7 @@ func TestModelCacheKeyIgnoresPodLocalVolumeNames(t *testing.T) {
 			Sources: []corev1.VolumeProjection{{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"}}}}}}})
 		c := initByName(p, "download-ngc-model")
 		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: tokenVol, MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true})
-		d, ok := ResolveModelCacheDownload(context.Background(), nil, p, 0)
+		d, ok := ResolveModelCacheDownload(context.Background(), fixedTenants{}, p, 0)
 		if !ok {
 			t.Fatal("not a cache download")
 		}
@@ -405,7 +409,7 @@ func TestModelCacheKeyCoversUserPodAndNodeEnv(t *testing.T) {
 			p := ngcFunctionPod()
 			c := initByName(p, "download-ngc-model")
 			c.Env = append(c.Env, corev1.EnvVar{Name: name, Value: v})
-			d, ok := ResolveModelCacheDownload(context.Background(), nil, p, 0)
+			d, ok := ResolveModelCacheDownload(context.Background(), fixedTenants{}, p, 0)
 			if !ok {
 				t.Fatal("not a cache download")
 			}
@@ -516,7 +520,7 @@ func TestModelCacheKeyKeepsAUserPodUIDEnvOnAnUnwrappedInit(t *testing.T) {
 		p := ngcFunctionPod()
 		c := initByName(p, "download-ngc-model")
 		c.Env = append(c.Env, corev1.EnvVar{Name: PodUIDEnv, Value: v})
-		d, _ := ResolveModelCacheDownload(context.Background(), nil, p, 0)
+		d, _ := ResolveModelCacheDownload(context.Background(), fixedTenants{}, p, 0)
 		return d.Key
 	}
 	if key("a") == key("b") {
@@ -726,7 +730,7 @@ func TestModelCacheMarksADownloadThatReadsItsPodsIdentity(t *testing.T) {
 		if mutate != nil {
 			mutate(p, c)
 		}
-		d, ok := ResolveModelCacheDownload(context.Background(), nil, p, 0)
+		d, ok := ResolveModelCacheDownload(context.Background(), fixedTenants{}, p, 0)
 		if !ok {
 			t.Fatal("not a cache download")
 		}
@@ -814,7 +818,7 @@ func TestNodeModelCacheGivesSingleFlightToADownloadThatVariesByPod(t *testing.T)
 		t.Run(name, func(t *testing.T) {
 			pod := ngcFunctionPod()
 			mutate(initByName(pod, "download-ngc-model"))
-			d, ok := ResolveModelCacheDownload(context.Background(), nil, pod, m.MainContainer)
+			d, ok := ResolveModelCacheDownload(context.Background(), fixedTenants{}, pod, m.MainContainer)
 			if !ok || d.VariesByPod != (name != "does not vary by pod") {
 				t.Fatalf("fixture: resolved %v, varies by pod %v", ok, d.VariesByPod)
 			}
@@ -856,4 +860,54 @@ func hasArgWebhook(ss []string, s string) bool {
 		}
 	}
 	return false
+}
+
+func TestModelCacheMountRequiresLiveTenant(t *testing.T) {
+	ctx := context.Background()
+	ns := ngcFunctionPod().Namespace
+	kube := fake.NewSimpleClientset()
+	resolver := &tenant.Resolver{Kube: kube, Label: "account"}
+	m := nodeCacheMutator(t)
+	m.NodeModelCache.Tenants = resolver
+	m.HostBundleRoot = "/bundle"
+	admit := func() (string, string) {
+		t.Helper()
+		pod := ngcFunctionPod()
+		pod.Annotations = map[string]string{GPUShareAnnotation: "true"}
+		ops, err := m.Mutate(ctx, pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := applyPatches(t, pod, ops)
+		for _, v := range out.Spec.Volumes {
+			if v.Name == ModelCacheVolume && v.HostPath != nil {
+				return out.Labels[ModelCacheKeyLabel], v.HostPath.Path
+			}
+		}
+		return "", ""
+	}
+	api := kube.CoreV1().Namespaces()
+	create := func(uid, account string) {
+		t.Helper()
+		n := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: types.UID(uid), Labels: map[string]string{"account": account}}}
+		if _, err := api.Create(ctx, n, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var key, mount string
+	for _, tc := range []struct{ uid, account string }{{"old", "a"}, {"new", "b"}, {"unlabelled", ""}, {"reused", ""}} {
+		create(tc.uid, tc.account)
+		resolver.Scope(ctx, ns) // warm the ordinary content-hash cache
+		k, hostPath := admit()
+		if k == "" || hostPath == "" || key == k || hostPath == mount {
+			t.Errorf("tenant %q UID %q reused or missed a cache mount", tc.account, tc.uid)
+		}
+		key, mount = k, hostPath
+		if err := api.Delete(ctx, ns, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if k, hostPath := admit(); k != "" || hostPath != "" {
+			t.Error("granted cache access after a failed namespace lookup")
+		}
+	}
 }

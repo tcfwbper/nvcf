@@ -30,8 +30,11 @@ package agent
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -52,13 +55,8 @@ const overlaySweepInterval = 5 * time.Minute
 
 // startOverlayWatcher starts a goroutine that:
 //
-//  1. Runs an initial Sweep — any per-pod overlay scratch dir whose key
-//     (UID or ns_name; the webhook keys by ns_name when admission UID is
-//     empty per overlayKeyFor in internal/webhook/mutate.go) is not in
-//     the current restore-pod live set gets unmounted + removed.
-//  2. Subscribes to pod DELETE events cluster-wide. On delete of any pod
-//     that carries nvsnap.io/restore-from, calls overlay.Cleanup keyed by
-//     UID first then ns_name (handles both forms).
+//  1. Sweeps scratch trees missing from the live set.
+//  2. Cleans up overlays and prep jobs on each restore pod deletion.
 //  3. Re-runs Sweep every overlaySweepInterval. Catches leaks from
 //     missed DELETE events (informer outage, agent restart between
 //     CREATE and DELETE — observed 2026-06-08 when the v0.0.45 rollout
@@ -72,18 +70,33 @@ func (a *Agent) startOverlayWatcher(ctx context.Context, kubeClient kubernetes.I
 		return errors.New("startOverlayWatcher: overlay manager not initialised")
 	}
 	if kubeClient == nil {
-		a.log.Warn("startOverlayWatcher: nil kubeClient — overlay cleanup-on-pod-delete disabled (Sweep still runs)")
-		return a.overlay.Sweep(nil) // best-effort GC of anything stale
+		a.log.Warn("startOverlayWatcher: nil kubeClient, skipping cleanup without a live pod list")
+		return nil
 	}
 
-	// Initial sweep: collect every restore-from pod's UID + ns_name and
-	// prune scratch dirs that don't match either form. Failure here
-	// doesn't gate admission; we log and continue.
-	if alive, err := liveRestorePodKeys(ctx, kubeClient); err != nil {
-		a.log.WithError(err).Warn("startOverlayWatcher: list restore pods failed; initial sweep skipped")
-	} else if err := a.overlay.Sweep(alive); err != nil {
-		a.log.WithError(err).Warn("startOverlayWatcher: initial sweep failed")
+	// An inline admission can mount during LIST, before CREATE commits.
+	// Require absence on two successful sweeps at least one tick apart.
+	var previous map[string]struct{}
+	sweep := func() {
+		alive, err := liveRestorePodKeys(ctx, kubeClient, a.overlay.Root, "")
+		if err != nil {
+			a.log.WithError(err).Warn("overlay-watcher: list pods failed")
+			return
+		}
+		next := make(map[string]struct{})
+		err = a.overlay.sweep(alive, func(key string) error {
+			next[key] = struct{}{}
+			if _, missed := previous[key]; !missed {
+				return nil
+			}
+			return a.cleanupOverlay(key)
+		})
+		previous = next
+		if err != nil {
+			a.log.WithError(err).Warn("overlay-watcher: sweep failed")
+		}
 	}
+	sweep()
 
 	factory := informers.NewSharedInformerFactoryWithOptions(
 		kubeClient, 30*time.Second,
@@ -105,7 +118,7 @@ func (a *Agent) startOverlayWatcher(ctx context.Context, kubeClient kubernetes.I
 
 		// Periodic safety-net sweep: if an event was missed or the agent
 		// missed a delete during its own restart window, this catches up
-		// within overlaySweepInterval.
+		// after two consecutive misses.
 		ticker := time.NewTicker(overlaySweepInterval)
 		defer ticker.Stop()
 		for {
@@ -113,44 +126,88 @@ func (a *Agent) startOverlayWatcher(ctx context.Context, kubeClient kubernetes.I
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				alive, err := liveRestorePodKeys(ctx, kubeClient)
-				if err != nil {
-					a.log.WithError(err).Warn("overlay-watcher: periodic sweep — list restore pods failed")
-					continue
-				}
-				if err := a.overlay.Sweep(alive); err != nil {
-					a.log.WithError(err).Warn("overlay-watcher: periodic sweep failed")
-				}
+				sweep()
 			}
 		}
 	}()
 	return nil
 }
 
+func (a *Agent) cleanupOverlay(key string) error {
+	if a.prepJobs != nil {
+		return a.prepJobs.Cleanup(key)
+	}
+	return a.overlay.Cleanup(key)
+}
+
 func (a *Agent) handleOverlayPodDelete(obj any) {
 	pod, ok := podFromDeleteObj(obj)
-	if !ok || pod == nil {
+	if !ok || pod == nil || a.kubeClient == nil {
 		return
 	}
-	if _, ok := pod.Annotations[webhook.RestoreFromAnnotation]; !ok {
+	keys := overlayKeys(pod, a.overlay.Root)
+	if len(keys) == 0 {
 		return
 	}
-	// Match the webhook's keying. Pod-delete events deliver a fully-
-	// populated Pod (UID set), but the webhook may have keyed by
-	// ns/name when admission lacked the UID. Try both: clean up by UID
-	// first, then by ns/name. Cleanup is idempotent on missing keys.
-	keys := []string{}
-	if uid := string(pod.UID); uid != "" {
-		keys = append(keys, uid)
+	// A second pod may name the same hostPath. Check all current references
+	// in this namespace before processing a stale delete or tombstone.
+	live, err := liveRestorePodKeys(context.Background(), a.kubeClient, a.overlay.Root, pod.Namespace)
+	if err != nil {
+		a.log.WithError(err).Warn("overlay-watcher: delete postponed until sweep")
+		return
 	}
-	if pod.Namespace != "" && pod.Name != "" {
-		keys = append(keys, pod.Namespace+"_"+pod.Name)
-	}
-	for _, k := range keys {
-		if err := a.overlay.Cleanup(k); err != nil {
-			a.log.WithError(err).WithField("overlayKey", k).Warn("overlay-watcher: Cleanup failed")
+	for _, key := range keys {
+		if _, used := live[key]; used {
+			continue
+		}
+		if cleanupErr := a.cleanupOverlay(key); cleanupErr != nil {
+			a.log.WithError(cleanupErr).WithField("overlayKey", key).Warn("overlay-watcher: cleanup failed")
 		}
 	}
+}
+
+// CREATE admission may not have a pod UID. Recover its generated key from
+// the immutable hostPath in the admitted spec. Never derive a deletion key
+// from a reusable pod name or mutable annotation.
+func overlayKeys(pod *corev1.Pod, root string) []string {
+	var keys []string
+	seen := map[string]bool{}
+	_, restore := pod.Annotations[webhook.RestoreFromAnnotation]
+	if pod.UID != "" && restore {
+		keys = append(keys, string(pod.UID))
+		seen[string(pod.UID)] = true
+	}
+	for i := range pod.Spec.Volumes {
+		v := &pod.Spec.Volumes[i]
+		if v.HostPath == nil || pod.Namespace == "" {
+			continue
+		}
+		rel, err := filepath.Rel(root, v.HostPath.Path)
+		if err != nil {
+			continue
+		}
+		k, rest, ok := strings.Cut(rel, "/")
+		if !ok || (rest != "merged" && !strings.HasPrefix(rest, "merged/")) {
+			continue
+		}
+		if seen[k] {
+			continue
+		}
+		if k != "" && k == string(pod.UID) {
+			keys = append(keys, k)
+			seen[k] = true
+			continue
+		}
+		suffix, ok := strings.CutPrefix(k, pod.Namespace+"__")
+		if !ok || len(suffix) != 32 {
+			continue
+		}
+		if _, err := hex.DecodeString(suffix); err == nil {
+			keys = append(keys, k)
+			seen[k] = true
+		}
+	}
+	return keys
 }
 
 // podFromDeleteObj unwraps the two shapes a Delete event hands you:
@@ -168,28 +225,20 @@ func podFromDeleteObj(obj any) (*corev1.Pod, bool) {
 	return pod, ok
 }
 
-// liveRestorePodKeys returns the set of every overlay-cache key that
-// corresponds to a currently-alive restore-from pod. Both UID and the
-// ns_name fallback are included because the webhook uses ns_name when
-// admission pod.UID is empty (see overlayKeyFor in
-// internal/webhook/mutate.go). Sweep treats the set as "do NOT delete
-// these dirs"; any per-pod overlay dir whose name matches either form
-// for a live pod is kept.
-func liveRestorePodKeys(ctx context.Context, kc kubernetes.Interface) (map[string]struct{}, error) {
+// liveRestorePodKeys includes legacy namespace_name keys only for retention.
+// Sweep reclaims them when the name is no longer live.
+func liveRestorePodKeys(ctx context.Context, kc kubernetes.Interface, root, ns string) (map[string]struct{}, error) {
 	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	pods, err := kc.CoreV1().Pods("").List(listCtx, metav1.ListOptions{})
+	pods, err := kc.CoreV1().Pods(ns).List(listCtx, metav1.ListOptions{})
 	if err != nil {
 		return nil, err
 	}
 	out := make(map[string]struct{}, 2*len(pods.Items))
 	for i := range pods.Items {
 		p := &pods.Items[i]
-		if _, ok := p.Annotations[webhook.RestoreFromAnnotation]; !ok {
-			continue
-		}
-		if uid := string(p.UID); uid != "" {
-			out[uid] = struct{}{}
+		for _, key := range overlayKeys(p, root) {
+			out[key] = struct{}{}
 		}
 		if p.Namespace != "" && p.Name != "" {
 			out[p.Namespace+"_"+p.Name] = struct{}{}

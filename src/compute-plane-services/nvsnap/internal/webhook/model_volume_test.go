@@ -942,7 +942,8 @@ func TestCacheVolume_FirstPodMarkedForCapture(t *testing.T) {
 	}
 	v := viewMV(pod, patches)
 	curi := v.annotations[CacheURIAnnotation]
-	if v.labels[CacheCaptureLabel] != "true" || !strings.HasPrefix(curi, "cache://") || strings.Contains(strings.TrimPrefix(curi, "cache://"), "/") ||
+	config, _ := m.SpecCacheURI(pod)
+	if v.labels[CacheCaptureLabel] != "true" || curi != scoped(pod.Namespace, config) ||
 		v.labels[modelvolume.CacheKeyLabel] != modelvolume.Key(curi) || v.annotations[modelvolume.CacheOrdinalAnnotation] != "1" || v.annotations[modelvolume.CacheGroupSizeAnnotation] != "2" ||
 		v.annotations[CacheVolumeAnnotation] != cacheDirVolumeName || v.annotations[CacheSubpathAnnotation] != "cache" {
 		t.Errorf("rank stamps: the set identity has no ordinal, the ordinal and the StatefulSet's replica count are stamped: labels=%v ann=%v", v.labels, v.annotations)
@@ -982,6 +983,7 @@ func TestCacheVolume_SeedKeepsOwnersOfSetsThatKeptThem(t *testing.T) {
 		pod := ngcFunctionPod()
 		pod.Name = "mini-service-kimi-k3-0"
 		curi, _ := m.cacheURI(pod)
+		curi = scoped(pod.Namespace, curi)
 		cpv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv-cache",
 			Labels: map[string]string{modelvolume.CacheLabel: modelvolume.Key(curi), modelvolume.CompleteLabel: "true"}},
 			Spec: corev1.PersistentVolumeSpec{Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
@@ -1031,6 +1033,7 @@ func TestCacheVolume_CompleteSeedsCachedir(t *testing.T) {
 	pod := ngcFunctionPod()
 	pod.Name = "mini-service-kimi-k3-0"
 	curi, ok := m.cacheURI(pod)
+	curi = scoped(pod.Namespace, curi)
 	if !ok {
 		t.Fatal("cache uri")
 	}
@@ -1146,6 +1149,7 @@ func TestModelVolume_EngineNGCDownload_FirstPodCapturedAfterReady(t *testing.T) 
 	kc := fake.NewSimpleClientset()
 	m, _ := mvMutatorReader(t, modelvolume.ModeBlock, modelvolume.ReaderPVC, election.RoleLeader, kc)
 	pod := kimiEnginePod()
+	m.Kube = singleRankController(pod)
 	patches, err := m.Mutate(context.Background(), pod)
 	if err != nil {
 		t.Fatal(err)
@@ -1733,6 +1737,7 @@ func TestCacheVolume_RefreshedGenerationGetsItsOwnView(t *testing.T) {
 	probe := ngcFunctionPod()
 	probe.Name = "mini-service-kimi-k3-0"
 	curi, ok := m.cacheURI(probe)
+	curi = scoped(probe.Namespace, curi)
 	if !ok {
 		t.Fatal("cache uri")
 	}

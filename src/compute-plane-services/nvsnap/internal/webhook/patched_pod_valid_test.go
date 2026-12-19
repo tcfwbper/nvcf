@@ -332,12 +332,12 @@ func TestMutate_RefusedCachedirRestoreDoesNotFallThroughToL1(t *testing.T) {
 	b := newBackend(t)
 	hash := "c1656e2e36d50f26b5dad10f151faef45ced9cc80f9ff6cdb4f8140eb03860da"
 	manifest := checkpointstore.Manifest{CaptureMethod: "cachedir",
-		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "ns"},
+		SourcePodMeta: testSourceIdentity("ns"),
 		Volumes:       []checkpointstore.VolumeMeta{{Name: cacheDirVolumeName, MountPath: "/opt/nvsnap", Type: "emptyDir", FileCount: 1, SizeBytes: 1}}}
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcForManifest(t, manifest)}}, manifest); err != nil {
 		t.Fatal(err)
 	}
-	m := &Mutator{Backend: b, CacheDir: "/opt/nvsnap", L2Backend: &stubL2Backend{mountResult: checkpointstore.PodMount{
+	m := &Mutator{RestoreScope: testRestoreScope, Backend: b, CacheDir: "/opt/nvsnap", L2Backend: &stubL2Backend{mountResult: checkpointstore.PodMount{
 		Volume: corev1.Volume{Name: "x", VolumeSource: corev1.VolumeSource{
 			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "rox-abc"}}},
 	}}}

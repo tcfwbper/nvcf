@@ -50,7 +50,7 @@ func cfsWithLookup(fvID, image, model string, mutate func(obj map[string]any)) *
 	obj := map[string]any{
 		"apiVersion": "nvsnap.nvcf.nvidia.io/v1alpha1",
 		"kind":       "NvSnapFunctionState",
-		"metadata":   map[string]any{"name": fvID},
+		"metadata":   map[string]any{"name": fvID, "annotations": map[string]any{lookupNamespaceAnnotation: "ns1"}},
 		"spec": map[string]any{
 			"functionVersionID": fvID,
 			"workloadLookup":    map[string]any{"imageRef": image, "modelId": model},
@@ -62,10 +62,15 @@ func cfsWithLookup(fvID, image, model string, mutate func(obj map[string]any)) *
 	return &unstructured.Unstructured{Object: obj}
 }
 
+func sweepNamespace() *corev1.Namespace {
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns1", UID: "shared"}}
+}
+
 // sweepReconciler builds a Reconciler pointed at srv + dyn, with no pod
 // (the sweep never needs one).
 func sweepReconciler(srv *httptest.Server, dyn *fakedynamic.FakeDynamicClient) *Reconciler {
 	return &Reconciler{
+		KubeClient:   k8sfake.NewSimpleClientset(sweepNamespace()),
 		DynClient:    dyn,
 		NvSnapClient: nvsnap.NewClient(nvsnap.WithBaseURL(srv.URL)),
 		Log:          logrus.NewEntry(logrus.New()),
@@ -79,7 +84,7 @@ func usableCaptureServer(image, hash string) *httptest.Server {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/api/v1/checkpoints/lookup"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"matches": []map[string]any{{"hash": hash, "checkpointId": "ck", "imageRef": image}},
+				"matches": []map[string]any{{"namespace": "ns1", "hash": hash, "checkpointId": "ck", "imageRef": image}},
 			})
 		case strings.Contains(r.URL.Path, "/pvc-state"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"hash": hash, "state": "ready", "pvc_name": "rox-" + hash})
@@ -210,19 +215,19 @@ func TestWriteWorkloadLookup_PersistsAndIdempotent(t *testing.T) {
 	dyn := newFakeDynamic(coldCFS(fvID))
 	ctx := context.Background()
 
-	if err := writeWorkloadLookup(ctx, dyn, fvID, image, model); err != nil {
+	if err := writeWorkloadLookup(ctx, dyn, fvID, "ns1", image, model); err != nil {
 		t.Fatalf("writeWorkloadLookup: %v", err)
 	}
 	got, _ := dyn.Resource(CFSResource).Get(ctx, fvID, metav1.GetOptions{})
 	gotImage, gotModel := readWorkloadLookup(got)
-	if gotImage != image || gotModel != model {
+	if got.GetAnnotations()[lookupNamespaceAnnotation] != "ns1" || gotImage != image || gotModel != model {
 		t.Fatalf("persisted lookup: got (%q,%q) want (%q,%q)", gotImage, gotModel, image, model)
 	}
 	rv := got.GetResourceVersion()
 
 	// Second call with identical values must not write (resourceVersion
 	// unchanged).
-	if err := writeWorkloadLookup(ctx, dyn, fvID, image, model); err != nil {
+	if err := writeWorkloadLookup(ctx, dyn, fvID, "ns1", image, model); err != nil {
 		t.Fatalf("writeWorkloadLookup (2nd): %v", err)
 	}
 	got2, _ := dyn.Resource(CFSResource).Get(ctx, fvID, metav1.GetOptions{})
@@ -231,7 +236,7 @@ func TestWriteWorkloadLookup_PersistsAndIdempotent(t *testing.T) {
 	}
 
 	// Empty imageRef is a no-op.
-	if err := writeWorkloadLookup(ctx, dyn, fvID, "", ""); err != nil {
+	if err := writeWorkloadLookup(ctx, dyn, fvID, "ns1", "", ""); err != nil {
 		t.Errorf("empty imageRef should be a no-op, got %v", err)
 	}
 }
@@ -259,7 +264,7 @@ func TestSweep_LeavesLiveCaptureAlone(t *testing.T) {
 	defer srv.Close()
 	dyn := newFakeDynamic(capturingWithLookup(fvID, image, "ns1/podA", "uid-a", time.Now().Add(30*time.Minute)))
 	r := sweepReconciler(srv, dyn)
-	r.KubeClient = k8sfake.NewSimpleClientset(&corev1.Pod{
+	r.KubeClient = k8sfake.NewSimpleClientset(sweepNamespace(), &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "podA", Namespace: "ns1", UID: "uid-a"},
 		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 	})
@@ -278,7 +283,7 @@ func TestSweep_RecoversOverDeadOwner(t *testing.T) {
 	defer srv.Close()
 	dyn := newFakeDynamic(capturingWithLookup(fvID, image, "ns1/podA", "uid-old", time.Now().Add(30*time.Minute)))
 	r := sweepReconciler(srv, dyn)
-	r.KubeClient = k8sfake.NewSimpleClientset(&corev1.Pod{ // same name, new UID: a replacement
+	r.KubeClient = k8sfake.NewSimpleClientset(sweepNamespace(), &corev1.Pod{ // same name, new UID: a replacement
 		ObjectMeta: metav1.ObjectMeta{Name: "podA", Namespace: "ns1", UID: "uid-new"},
 		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 	})
@@ -319,10 +324,84 @@ func TestSweep_StaleObservationIsNotWritten(t *testing.T) {
 		return true, u, nil
 	})
 	r := sweepReconciler(srv, dyn)
-	r.KubeClient = k8sfake.NewSimpleClientset()
+	r.KubeClient = k8sfake.NewSimpleClientset(sweepNamespace())
 	r.SweepOnce(context.Background())
 	got, _ := dyn.Tracker().Get(CFSResource, "", fvID)
 	if s := readStatus(got.(*unstructured.Unstructured)); s.LocalCacheState != nvsnapv1alpha1.LocalCacheStateCapturing {
 		t.Errorf("an object that changed since the list must not be written: %+v", s)
+	}
+}
+
+func TestSweepFindsLiveDeploymentAfterSourceDeletion(t *testing.T) {
+	for _, mode := range []string{"old hint", "legacy", "reused name", "only terminating", "no destination"} {
+		t.Run(mode, func(t *testing.T) {
+			const fvID = "fv-redeploy"
+			const image = "ngc.io/fn:1"
+			cfs := cfsWithLookup(fvID, image, "", nil)
+			if mode == "legacy" {
+				cfs.SetAnnotations(nil)
+			}
+			dyn := newFakeDynamic(cfs)
+			kube := k8sfake.NewSimpleClientset()
+			if mode != "no destination" {
+				live := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-new", UID: "new", Labels: map[string]string{"function-version-id": fvID}}}
+				if mode == "legacy" {
+					live.Labels = map[string]string{"FUNCTION_VERSION_ID": fvID}
+				}
+				if mode == "only terminating" {
+					now := metav1.Now()
+					live.DeletionTimestamp = &now
+				}
+				if _, err := kube.CoreV1().Namespaces().Create(t.Context(), live, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "reused name" {
+				reused := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns1", UID: "new-owner", Labels: map[string]string{"function-version-id": "different"}}}
+				if _, err := kube.CoreV1().Namespaces().Create(t.Context(), reused, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := mode != "only terminating" && mode != "no destination"
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/lookup") {
+					var req nvsnap.LookupRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Namespace != "sr-new" || !want {
+						t.Errorf("wrong sweep destination %q", req.Namespace)
+					}
+					_ = json.NewEncoder(w).Encode(nvsnap.LookupResponse{Matches: []nvsnap.LookupMatch{{Namespace: "sr-new", Hash: "capture"}}})
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer srv.Close()
+			r := sweepReconciler(srv, dyn)
+			r.KubeClient = kube
+			r.SweepOnce(t.Context())
+			got := readStatus(mustGet(t, dyn, fvID))
+			if want != (got.LocalCacheState == "Warm" && got.CheckpointHash == "capture") {
+				t.Fatalf("expected recovered=%t, got %+v", want, got)
+			}
+		})
+	}
+}
+
+func TestSweepResolvesNamespacesOnce(t *testing.T) {
+	srv := usableCaptureServer("model", "hash")
+	defer srv.Close()
+	r := sweepReconciler(srv, newFakeDynamic(
+		cfsWithLookup("fv-1", "model", "", nil),
+		cfsWithLookup("fv-2", "model", "", nil),
+	))
+	kube := k8sfake.NewSimpleClientset(sweepNamespace())
+	r.KubeClient = kube
+	r.SweepOnce(t.Context())
+	if actions := kube.Actions(); len(actions) != 1 || !actions[0].Matches("list", "namespaces") {
+		t.Fatalf("want one namespace list for the sweep, got %v", actions)
+	}
+	kube.ClearActions()
+	r.SweepOnce(t.Context())
+	if len(kube.Actions()) != 0 {
+		t.Fatal("already Warm states must not trigger namespace reads")
 	}
 }

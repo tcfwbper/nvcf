@@ -412,3 +412,12 @@ func TestStrictSeedRequiresDestination(t *testing.T) {
 		t.Errorf("cleared the working directory: %v", err)
 	}
 }
+
+func TestStrictSeedRefusesLegacyCredentialManifest(t *testing.T) {
+	c := publishStrict(t, map[string]string{"cache/torchinductor/.netrc": "secret"}, nil, nil, nil)
+	dst := t.TempDir()
+	runStrict(t, strictArgs(c, dst))
+	if len(contents(t, dst)) != 0 {
+		t.Error("installed a credential from a legacy capture")
+	}
+}

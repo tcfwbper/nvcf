@@ -118,8 +118,8 @@ func TestGroupSizeWithoutCacheVolume(t *testing.T) {
 	if n := (&Mutator{Kube: kc}).groupSize(context.Background(), replica); n != 1 {
 		t.Errorf("independent replicas: group size %d, want 1", n)
 	}
-	if n := (&Mutator{}).groupSize(context.Background(), pod); n != 1 {
-		t.Errorf("no client: group size %d, want 1", n)
+	if n := (&Mutator{}).groupSize(context.Background(), pod); n != 0 {
+		t.Errorf("no client: group size %d, want unknown", n)
 	}
 }
 

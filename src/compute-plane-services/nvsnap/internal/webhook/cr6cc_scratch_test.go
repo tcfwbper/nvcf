@@ -117,10 +117,14 @@ func TestCachedirLauncherCandidateBeforeUnknownOverlay(t *testing.T) {
 		{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: cm.Name}}},
 		{Prefix: "HF_", SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "engine-secrets"}}},
 	}}
-	if got := m.CachedirConfigDenials(t.Context(), "ns", &c); len(got) != 1 || got[0].Name != "HF_TOKEN_PATH" {
+	if got := m.CachedirConfigDenials(t.Context(), "ns", &c); len(got) == 0 || got[0].Name != "HF_TOKEN_PATH" || got[0].Path != "model/custom" {
 		t.Errorf("a Secret without TOKEN_PATH leaves the launcher using the ConfigMap, got %v", got)
 	}
 	c.Env = []corev1.EnvVar{{Name: "HF_TOKEN_PATH", Value: "/outside"}}
+	if got := m.CachedirConfigDenials(t.Context(), "ns", &c); len(got) == 0 {
+		t.Error("the Secret may still bind HF_HOME and HF_STORED_TOKENS_PATH")
+	}
+	c.EnvFrom[1].Prefix = "HF_TOKEN_"
 	if got := m.CachedirConfigDenials(t.Context(), "ns", &c); len(got) != 0 {
 		t.Errorf("a later explicit binding should win, got %v", got)
 	}

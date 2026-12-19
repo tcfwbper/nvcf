@@ -73,17 +73,21 @@ func (m *Mutator) electionPatches(ctx context.Context, pod *corev1.Pod) ([]Patch
 			log.WithField("method", manifest.CaptureMethod).Info("election: existing capture is not cachedir; leaving pod to the explicit paths")
 			return nil, nil
 		}
-		patches, err := m.tryL2CacheDir(ctx, pod, hash, manifest)
-		if errors.Is(err, errCachedirNotDecorated) {
-			log.WithError(err).Info("election: the pod refuses the cachedir restore; admitting unchanged")
+		if why := m.restoreScopeMismatch(ctx, pod, manifest); why != "" {
+			log.WithField("reason", why).Warn("election: promoted capture refused; cold start")
 			return nil, nil
 		}
-		if err == nil && patches != nil {
+		patches, restoreErr := m.tryL2CacheDir(ctx, pod, hash, manifest)
+		if errors.Is(restoreErr, errCachedirNotDecorated) {
+			log.WithError(restoreErr).Info("election: the pod refuses the cachedir restore; admitting unchanged")
+			return nil, nil
+		}
+		if restoreErr == nil && patches != nil {
 			log.Info("election: promoted capture exists; restoring")
 			return append(mp.stamp(hash, election.RoleRestore, cc), patches...), nil
 		}
-		if err != nil && !errors.Is(err, checkpointstore.ErrNotFound) {
-			return nil, fmt.Errorf("restore from existing capture: %w", err)
+		if restoreErr != nil && !errors.Is(restoreErr, checkpointstore.ErrNotFound) {
+			return nil, fmt.Errorf("restore from existing capture: %w", restoreErr)
 		}
 		// A manifest without a bound claim: promote pending or failed. A
 		// leader elected now would skip the capture (hash exists) and never

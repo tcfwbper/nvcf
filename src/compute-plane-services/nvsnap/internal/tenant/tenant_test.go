@@ -106,3 +106,24 @@ func TestScopeForbiddenLogsOnce(t *testing.T) {
 		t.Errorf("%d warnings for 3 forbidden lookups, want 1", n)
 	}
 }
+
+func TestModelCacheScopeChecksCurrentLabel(t *testing.T) {
+	ctx := t.Context()
+	n := ns("team", map[string]string{"account": "a"})
+	n.UID = "uid"
+	kube := fake.NewSimpleClientset(n)
+	r := &Resolver{Kube: kube, Label: "account"}
+	if got := r.Scope(ctx, n.Name); got != "tenant:account=a" {
+		t.Fatal(got)
+	}
+	n.Labels["account"] = "b"
+	if _, err := kube.CoreV1().Namespaces().Update(ctx, n, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.ModelCacheScope(ctx, n.Name); got != "tenant:account=b" {
+		t.Fatal(got)
+	}
+	if got := (&Resolver{Kube: kube}).ModelCacheScope(ctx, n.Name); got != "namespace-uid:uid" {
+		t.Fatal(got)
+	}
+}

@@ -946,6 +946,13 @@ int plugin(char c, char *out, size_t n)
         else r = was;
         s = setrlimit(RLIMIT_NOFILE, &r);
     }
+    else if (c == 'D') {  /* grow both registry arrays with the original handles still live */
+        ucp_config_t *configs[70];
+        int made = 0;
+        while (made < 70 && !(s = ucp_config_read(NULL, NULL, &configs[made]))) made++;
+        if (put(ep2, rkey2, 0)) s = -1;
+        while (made) ucp_config_release(configs[--made]);
+    }
     else if (c == '5') { extern int stub_rkey_len; stub_rkey_len = 320; }  /* rkeys pack to 320 bytes from now */
     else if (c == '6') s = (int)progress_once(w);                  /* progress through the plugin's own wrapper */
     else if (c == 'd') s = ep2 == ep;                             /* the new endpoint got the old one's value */
@@ -1305,12 +1312,42 @@ static int ux_test_dup(int from, int to)
     }
     return dup2(from, to);
 }
+/* One failed allocation in the wrapper. Keep the provider and the
+ * application on the real allocator. */
+static int ux_test_nomem(const char *fn, const char *kind, size_t size)
+{
+    static int once, record;
+    if (__atomic_load_n(&once, __ATOMIC_RELAXED)) return 0;
+    if (!strcmp(fn, "ux_new_obj") && !strcmp(kind, "calloc")) {
+        char tag[24];
+        snprintf(tag, sizeof(tag), "record%d", __atomic_add_fetch(&record, 1, __ATOMIC_RELAXED));
+        if (!ux_test_is(tag)) return 0;
+    } else if (!((!strcmp(kind, "malloc") &&
+                  ((size == 128 * sizeof(int) && ux_test_is("table")) ||
+                   (size == 256 * sizeof(int) && ux_test_is("grow-table")))) ||
+                 (!strcmp(kind, "realloc") &&
+                  ((size == 64 * sizeof(void *) && ux_test_is("vector")) ||
+                   (size == 128 * sizeof(void *) && ux_test_is("grow-vector")))) ||
+                 (!strcmp(fn, "ux_keep_blob") && ux_test_is(kind)) ||
+                 (!strcmp(fn, "ucp_config_modify") && ux_test_is("mods")) ||
+                 (!strcmp(fn, "ucp_init_version") && ux_test_is("copy-mods")) ||
+                 (!strcmp(fn, "ux_set_am") && ux_test_is("handler")))) return 0;
+    if (__atomic_exchange_n(&once, 1, __ATOMIC_RELAXED)) return 0;
+    errno = ENOMEM;
+    return 1;
+}
+#define malloc(n) (ux_test_nomem(__func__, "malloc", (n)) ? NULL : malloc(n))
+#define calloc(n, m) (ux_test_nomem(__func__, "calloc", (m)) ? NULL : calloc(n, m))
+#define realloc(p, n) (ux_test_nomem(__func__, "realloc", (n)) ? NULL : realloc(p, n))
 #define readdir(d) ux_test_read((d), __func__)
 #define readlink ux_test_link
 #define fopen ux_test_open
 #define epoll_ctl ux_test_add
 #define dup2 ux_test_dup
 #include "nvsnap_ucx.c"
+#undef realloc
+#undef calloc
+#undef malloc
 #undef dup2
 #undef epoll_ctl
 #undef fopen
@@ -1483,6 +1520,40 @@ class UcxRelease(unittest.TestCase):
             self.assertTrue(self.ctl("remap").startswith("ok"))
         self.assertTrue(self.ctl("resume").startswith("ok"))
 
+    def test_registry_allocation_failure_leaves_no_untracked_provider_object(self):
+        for fault, live in (("record1", "0,0,0,0,0,0"), ("vector", "0,0,0,0,0,0"), ("table", "0,0,0,0,0,0"),
+                            ("record2", "0,0,0,0,0,0"), ("record3", "1,0,0,0,0,0"), ("handler", "1,1,0,0,0,0"),
+                            ("record4", "1,1,0,0,0,0"), ("record5", "1,1,0,1,0,0"), ("record6", "1,1,1,1,0,0")):
+            with self.subTest(fault=fault):
+                self.start(UCX_FD_FAULT=fault)
+                self.assertEqual(self.do("i"), "-4 live=%s uaf=0" % live)  # UCS_ERR_NO_MEMORY
+                if live.startswith("0,"):
+                    self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+                    self.cycle()
+                self.doCleanups()
+
+    def test_registry_growth_failure_preserves_the_old_handles(self):
+        for fault in ("grow-vector", "grow-table"):
+            with self.subTest(fault=fault):
+                self.start(UCX_FD_FAULT=fault)
+                self.assertTrue(self.do("i").startswith("0 "))
+                self.cycle()  # handles now require translation
+                self.assertEqual(self.do("n"), "0 live=1,1,1,1,1,0 uaf=0")
+                self.assertEqual(self.do("D"), "-4 live=1,1,1,1,1,0 uaf=0")
+                self.assertEqual(self.do("D"), "0 live=1,1,1,1,1,0 uaf=0")
+                self.cycle(rebind=False)
+                self.assertEqual(self.do("n"), "0 live=1,1,1,1,1,0 uaf=0")
+                self.doCleanups()
+
+    def test_missing_rebuild_metadata_refuses_capture_and_leaves_ucx_running(self):
+        for fault in ("mods", "copy-mods", "malloc", "realloc"):
+            with self.subTest(fault=fault):
+                self.start(UCX_FD_FAULT=fault)
+                self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+                self.assertIn("out of memory", self.ctl("quiesce"))
+                self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
+                self.doCleanups()
+
     def test_release_then_rebuild(self):
         self.start()
         self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
@@ -1605,6 +1676,16 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(self.rdma_open(), 1)  # nothing was destroyed
         self.assertTrue(self.ctl("resume").startswith("ok"))
         self.assertEqual(self.do("s"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_a_ucx_refusal_after_the_verbs_fence_never_runs_again(self):
+        # A peer may already have destroyed its queue pairs. This rank
+        # skipped verbs suspend so it cannot reconnect to their replacements.
+        self.start_rank("nccl+ucx")
+        self.assertTrue(self.do("Y").startswith("0 "))  # dup the UCX event fd
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("err ucx-efd-aliases:"))
+        for cmd in ("resume", "resume hold", "open", "hold", "step", "quiesce", "release"):
+            self.assertIn("cannot run again", self.ctl(cmd), cmd)
 
     def test_a_dup_of_the_event_fd_refuses_the_release_and_no_app_number_is_touched(self):
         self.start()

@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -345,16 +346,12 @@ func (c *criuAutoRestorer) rankRefusal(ctx context.Context, pod *corev1.Pod, id 
 // restoreRefusal returns why the restorer may not act on pod's restore
 // annotations, "" when it may, or errRestoreUnverified. A lone pod's
 // checkpoint must be a capture of its scope; a rank's group record must be
-// bound to its scope and its checkpoint a capture of that scope. A verdict
-// is kept for the pod's life, for the annotations it was reached on.
+// bound to its scope and its checkpoint a capture of that scope. A pod UID
+// is stable across namespace relabels and changes to restore annotations.
 func (c *criuAutoRestorer) restoreRefusal(ctx context.Context, pod *corev1.Pod) (string, error) {
 	id, key := pod.Annotations[webhook.CRIURestoreAnnotation], pod.Annotations[webhook.CRIUGroupAnnotation]
 	if id == "" && key == "" {
 		return "", nil
-	}
-	ck := string(pod.UID) + "\x00" + id + "\x00" + key
-	if v, ok := c.verdicts.Load(ck); ok {
-		return v.(string), nil
 	}
 	var why string
 	var err error
@@ -378,7 +375,6 @@ func (c *criuAutoRestorer) restoreRefusal(ctx context.Context, pod *corev1.Pod) 
 	if err != nil {
 		return "", err
 	}
-	c.verdicts.Store(ck, why)
 	return why, nil
 }
 
@@ -406,11 +402,94 @@ func (c *criuAutoRestorer) forgetPod(pod *corev1.Pod) {
 	if n := c.a.namespaceCapture(); n != nil {
 		n.lapsed.Delete(pod.UID)
 	}
-	prefix := string(pod.UID) + "\x00"
-	c.verdicts.Range(func(k, _ any) bool {
-		if strings.HasPrefix(k.(string), prefix) {
-			c.verdicts.Delete(k)
+}
+
+// verifyPlaceholder repeats authorization on the target node after any
+// checkpoint transfer. A prior prefetch or a leader's earlier approval
+// cannot authorize the pod that now holds this name.
+func (a *Agent) verifyPlaceholder(ctx context.Context, req RestoreRequest) error {
+	if a.kubeClient == nil || req.PlaceholderPodUID == "" {
+		return fmt.Errorf("%w: missing placeholder identity", errCheckpointUnavailable)
+	}
+	c := a.criuRestorer()
+	p, err := c.samePlaceholder(ctx, req.PlaceholderNamespace, req.PlaceholderPodName, types.UID(req.PlaceholderPodUID), req.CheckpointID)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errCheckpointUnavailable, err)
+	}
+	if p.DeletionTimestamp != nil || coldStarted(p) || p.Annotations[webhook.CRIURestoreContainerAnnotation] != req.PlaceholderContainerName {
+		return fmt.Errorf("%w: placeholder changed", errPlaceholderReplaced)
+	}
+	why, err := c.targetRefusal(ctx, p)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errCheckpointUnavailable, err)
+	}
+	if why != "" {
+		return fmt.Errorf("%w: %s", errCheckpointUnavailable, why)
+	}
+	return nil
+}
+
+// targetRefusal checks the current capture before choosing a driver.
+// restoreRefusal alone is also used to clean up earlier attempts whose
+// record may already name a different capture.
+func (c *criuAutoRestorer) targetRefusal(ctx context.Context, p *corev1.Pod) (string, error) {
+	key := p.Annotations[webhook.CRIUGroupAnnotation]
+	if key != "" && !strings.HasPrefix(key, nscapture.RecordKeyPrefix) {
+		d, err := c.a.groupRecordData(ctx, key)
+		if err != nil {
+			return "", fmt.Errorf("%w: group record: %w", errRestoreUnverified, err)
 		}
-		return true
-	})
+		ordinal, size, ok := podRank(p, webhook.CRIUGroupOrdinalAnnotation, webhook.CRIUGroupSizeAnnotation)
+		if !ok || !matchesGroupSlot(d, p, ordinal, size) {
+			return "the placeholder does not match its captured slot", nil
+		}
+	}
+	return c.restoreRefusal(ctx, p)
+}
+
+// matchesGroupSlot binds the checkpoint, role and rank to a single record.
+// Companions follow GPU ranks and have no GPU-controller ordinal.
+func matchesGroupSlot(d map[string]string, p *corev1.Pod, slot, size int) bool {
+	ordinal, n, ok := podRank(p, webhook.CRIUGroupOrdinalAnnotation, webhook.CRIUGroupSizeAnnotation)
+	if !ok || ordinal != slot || n != size || !recordUsable(d) || d["size"] != strconv.Itoa(size) || size > len(d) {
+		return false
+	}
+	suffix := "." + strconv.Itoa(slot)
+	if id := d["checkpoint"+suffix]; id == "" || id != p.Annotations[webhook.CRIURestoreAnnotation] {
+		return false
+	}
+	if name := d["container"+suffix]; name != "" && name != p.Annotations[webhook.CRIURestoreContainerAnnotation] {
+		return false
+	}
+	companion := d["companion"+suffix] == "true"
+	if companion != isCompanion(p) {
+		return false
+	}
+	return companion || size == 1 || d["companion.1"] == "true" || webhook.CRIURankMatches(p, slot)
+}
+
+// recheckRanks reads the placement again before publishing the routes.
+// A running restore can outlive an edit to a rank or its record.
+func (c *criuAutoRestorer) recheckRanks(ctx context.Context, key string, ranks []*corev1.Pod) error {
+	d, err := c.a.groupRecordData(ctx, key)
+	if err != nil {
+		return err
+	}
+	live, err := c.a.kubeClient.CoreV1().Pods(ranks[0].Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	byUID := make(map[types.UID]*corev1.Pod, len(live.Items))
+	for i := range live.Items {
+		p := &live.Items[i]
+		byUID[p.UID] = p
+	}
+	for i, r := range ranks {
+		p := byUID[r.UID]
+		if p == nil || p.DeletionTimestamp != nil || p.Name != r.Name || !groupMember(ranks[0], p) || p.Annotations[webhook.CRIUGroupAnnotation] != key ||
+			p.Annotations[webhook.CRIURestoreAnnotation] != r.Annotations[webhook.CRIURestoreAnnotation] || !matchesGroupSlot(d, p, i, len(ranks)) {
+			return fmt.Errorf("group restore: placement changed for rank %d", i)
+		}
+	}
+	return nil
 }

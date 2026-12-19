@@ -116,7 +116,8 @@ func (m *Mutator) cacheScratchFor(ctx context.Context, ns string, main *corev1.C
 
 // CachedirConfigDenials checks paths that a launcher could have used
 // before exec replaced its environment. The live process check still
-// covers image defaults, secrets and values changed since startup.
+// covers image defaults and values changed since startup. An unresolved
+// credential destination is unsafe even if no process still sets it.
 func (m *Mutator) CachedirConfigDenials(ctx context.Context, ns string, c *corev1.Container) []CachedirDenial {
 	denied, _ := m.CachedirLauncherPaths(ctx, ns, c)
 	return denied
@@ -129,14 +130,23 @@ func (m *Mutator) CachedirConfigDenials(ctx context.Context, ns string, c *corev
 func (m *Mutator) CachedirLauncherPaths(ctx context.Context, ns string, c *corev1.Container) ([]CachedirDenial, []corev1.EnvVar) {
 	eff, _ := m.cachedirBindings(ctx, ns, c, nil)
 	var env, possible []corev1.EnvVar
+	var unresolved []CachedirDenial
 	for _, n := range slices.Sorted(maps.Keys(eff)) {
 		if b := eff[n]; b.known {
 			env = append(env, corev1.EnvVar{Name: n, Value: b.value})
-		} else if b.fallback != "" {
-			possible = append(possible, corev1.EnvVar{Name: n, Value: b.fallback})
+		} else {
+			if _, login := cachedirLoginFiles[n]; login {
+				// A surviving process cannot prove what the launcher
+				// used before exec replaced its environment.
+				unresolved = append(unresolved, CachedirDenial{Name: n, Path: "(launcher credential path unresolved)"})
+			}
+			if b.fallback != "" {
+				possible = append(possible, corev1.EnvVar{Name: n, Value: b.fallback})
+			}
 		}
 	}
-	return cachedirJudge(c.VolumeMounts, env, c.WorkingDir, possible), append(env, possible...)
+	denied := cachedirJudge(c.VolumeMounts, env, c.WorkingDir, possible)
+	return append(denied, unresolved...), append(env, possible...)
 }
 
 func (m *Mutator) cachedirBindings(ctx context.Context, ns string, main *corev1.Container, envs []corev1.EnvVar) (eff map[string]envBinding, mayBind map[string]bool) {
@@ -158,6 +168,11 @@ func (m *Mutator) cachedirBindings(ctx context.Context, ns string, main *corev1.
 	// (a $(NAME) of one then expands to an unknown value). A later
 	// binding of the name resolves it again.
 	unknownFrom := func(prefix, code string) {
+		for n := range cachedirLoginFiles {
+			if _, known := eff[n]; !known && strings.HasPrefix(n, prefix) {
+				eff[n] = envBinding{}
+			}
+		}
 		for _, n := range slices.Sorted(maps.Keys(eff)) {
 			if strings.HasPrefix(n, prefix) {
 				set(n, envBinding{code: code, fallback: eff[n].pathValue()})

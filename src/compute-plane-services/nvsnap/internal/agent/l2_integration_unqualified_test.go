@@ -137,9 +137,12 @@ func TestResolveL2Promoter_CompositeKeyDistinguishesVolumeType(t *testing.T) {
 		t.Fatalf("hyperdisk-ml should resolve, got %v", err)
 	}
 	kcSSD := fake.NewSimpleClientset(scWithType("ssd", "pd.csi.storage.gke.io", "pd-ssd"))
-	pSSD, _, err := resolveL2Promoter(context.Background(), kcSSD, nil, "ssd", "nvsnap-system", quietLog())
+	pSSD, _, err := resolveL2Promoter(context.Background(), kcSSD, nil, "ssd", "claim-control", quietLog())
 	if err != nil {
 		t.Fatalf("pd-ssd should resolve, got %v", err)
+	}
+	if snapshot, ok := pSSD.(*checkpointstore.SnapshotClonePromoter); !ok || snapshot.RecordNamespace != "claim-control" {
+		t.Fatal("per-pod clone UIDs must be recorded in the L2 control namespace")
 	}
 	if pML.Caps().ReadOnlyMany == pSSD.Caps().ReadOnlyMany {
 		t.Fatalf("hyperdisk-ml and pd-ssd resolved to the same ReadOnlyMany (%v); the composite key is not discriminating",

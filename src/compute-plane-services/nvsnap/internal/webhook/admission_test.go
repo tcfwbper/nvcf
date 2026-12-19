@@ -84,14 +84,15 @@ func TestDecide_HappyPathProducesPatch(t *testing.T) {
 	hash := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	src := srcWith(t, "volumes/v")
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: src}}, checkpointstore.Manifest{
-		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
+		CapturedOnNodes: []string{"holder"},
+		SourcePodMeta:   testSourceIdentity("default"),
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "v", MountPath: "/cache", Type: "emptyDir", FileCount: 1, SizeBytes: 1},
 		},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	h := &Handler{Mutator: &Mutator{Backend: b}}
+	h := &Handler{Mutator: &Mutator{RestoreScope: testRestoreScope, Backend: b}}
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -243,5 +244,49 @@ func TestServeHTTP_BadBodyReturns400(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestOverlayPerAdmission(t *testing.T) {
+	hash := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	b := newBackend(t)
+	putHash(t, b, hash, []checkpointstore.VolumeMeta{{Name: "v", Type: "emptyDir", MountPath: "/cache"}})
+	h := &Handler{Mutator: &Mutator{RestoreScope: testRestoreScope, Backend: b, OverlayPreparer: &stubOverlay{}}}
+	pod := podWithAnnotation(hash)
+	pod.UID = ""
+	key := func(id string) string {
+		t.Helper()
+		req := bytes.Replace(admissionRequest(t, pod), []byte("admission-uid-1"), []byte(id), 1)
+		r, err := h.Decide(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ops []struct {
+			Path  string
+			Value json.RawMessage
+		}
+		if err := json.Unmarshal(r.Response.Patch, &ops); err != nil {
+			t.Fatal(err)
+		}
+		for _, op := range ops {
+			if op.Path == "/spec/volumes/-" {
+				var v corev1.Volume
+				if err := json.Unmarshal(op.Value, &v); err != nil {
+					t.Fatal(err)
+				}
+				if v.HostPath != nil {
+					return v.HostPath.Path
+				}
+			}
+		}
+		t.Fatal("missing overlay")
+		return ""
+	}
+	for _, name := range []string{"worker", ""} {
+		pod.Name = name
+		pod.GenerateName = "worker-"
+		if first := key("first"); first != key("first") || first == key("second") {
+			t.Fatalf("same-name admissions reuse overlay or retries changed it: %s", first)
+		}
 	}
 }

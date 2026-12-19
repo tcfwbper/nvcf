@@ -22,6 +22,7 @@ type flakyBackend struct {
 	putErr         error
 	deleteFailures int
 	deletes        int
+	liveDelete     bool
 	deleteErr      error // returned by every Delete once the failures are used up
 }
 
@@ -33,7 +34,9 @@ func (b *flakyBackend) Put(_ context.Context, _ string, _ []CaptureSource, m Man
 	return m, nil
 }
 
-func (b *flakyBackend) Delete(context.Context, string) error {
+func (b *flakyBackend) Delete(ctx context.Context, _ string) error {
+	_, bounded := ctx.Deadline()
+	b.liveDelete = ctx.Err() == nil && bounded
 	b.deletes++
 	if b.deletes <= b.deleteFailures {
 		return errors.New("transient")
@@ -102,5 +105,28 @@ func TestConfigMapBackendDeleteManifestFailureWithInnerNotFound(t *testing.T) {
 	ok := NewConfigMapBackend(&flakyBackend{deleteErr: ErrNotFound}, fake.NewSimpleClientset(), "nvsnap-system", logrus.New())
 	if err := ok.Delete(context.Background(), "h"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("delete with no manifest and no data = %v, want ErrNotFound", err)
+	}
+}
+
+type cancelingMember struct {
+	Backend
+	cancel context.CancelFunc
+}
+
+func (b cancelingMember) Put(ctx context.Context, _ string, _ []CaptureSource, _ Manifest) (Manifest, error) {
+	b.cancel()
+	return Manifest{}, ctx.Err()
+}
+
+func TestChainRollbackAfterCancellationSkipsExisting(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	existing, catalog := &flakyBackend{putErr: ErrExists}, &flakyBackend{}
+	chain := &Chain{Members: []Backend{existing, catalog, cancelingMember{cancel: cancel}}}
+	if _, err := chain.Put(ctx, "h", nil, Manifest{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Put: %v", err)
+	}
+	if existing.deletes != 0 || catalog.deletes != 1 || !catalog.liveDelete {
+		t.Fatalf("deleted old capture %d times; new catalog deleted %d times, with bounded live context=%t", existing.deletes, catalog.deletes, catalog.liveDelete)
 	}
 }

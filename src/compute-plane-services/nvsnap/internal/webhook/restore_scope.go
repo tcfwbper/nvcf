@@ -5,12 +5,17 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 )
+
+// ErrRestoreScope signals a refused overlay. A read-only fallback would
+// disclose the same files.
+var ErrRestoreScope = errors.New("restore scope refused")
 
 // A rootfs or cachedir capture holds the files its workload wrote: model
 // weights, caches and user data. The restore-from annotation names a capture
@@ -21,23 +26,15 @@ import (
 // man, or "" when it may. A capture that does not record the namespace it
 // was taken in is refused: what is not known to be shared is not shared.
 func (m *Mutator) restoreScopeMismatch(ctx context.Context, pod *corev1.Pod, man checkpointstore.Manifest) string {
-	captureNS := man.SourcePodMeta[checkpointstore.SourceNamespaceMetaKey]
-	switch {
-	case captureNS == "":
-		return "the capture records no source namespace"
-	case pod.Namespace == "":
-		return "the pod has no namespace"
-	case captureNS == pod.Namespace:
-		return ""
-	case m.SameTenant == nil:
-		return "the capture belongs to another namespace"
+	if m.RestoreScope == nil || pod.Namespace == "" {
+		return "cannot verify the destination namespace identity"
 	}
-	same, err := m.SameTenant(ctx, pod.Namespace, captureNS)
+	scope, err := m.RestoreScope(ctx, pod.Namespace)
 	if err != nil {
-		return fmt.Sprintf("cannot resolve the tenant of namespace %s or %s: %v", pod.Namespace, captureNS, err)
+		return fmt.Sprintf("cannot read the destination namespace identity: %v", err)
 	}
-	if !same {
-		return "the capture belongs to another tenant"
+	if scope.Namespace != pod.Namespace || !scope.Allows(man.SourcePodMeta) {
+		return "the capture is not authorized for this namespace"
 	}
 	return ""
 }

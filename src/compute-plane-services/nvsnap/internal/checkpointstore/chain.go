@@ -89,9 +89,20 @@ func (c *Chain) Put(ctx context.Context, hash string, sources []CaptureSource, m
 	}
 
 	var primary Manifest
-	completed := 0
+	var completed []int
 	for i, b := range c.Members {
-		stored, err := b.Put(ctx, hash, sources, m)
+		var stored Manifest
+		var err error
+		if registry, ok := b.(*ConfigMapBackend); ok {
+			var replay string
+			stored, replay, err = registry.put(ctx, hash, sources, m)
+			if err == nil && replay != "" {
+				m = stored
+				sources = []CaptureSource{{Kind: SourceKindRootfs, SrcPath: replay}}
+			}
+		} else {
+			stored, err = b.Put(ctx, hash, sources, m)
+		}
 		if err != nil {
 			if errors.Is(err, ErrExists) {
 				// Idempotent: an earlier capture already populated this
@@ -104,7 +115,7 @@ func (c *Chain) Put(ctx context.Context, hash string, sources []CaptureSource, m
 			c.rollback(ctx, hash, completed)
 			return Manifest{}, fmt.Errorf("chain member %d: %w", i, err)
 		}
-		completed++
+		completed = append(completed, i)
 		// First successful Put with non-zero SizeBytes is the authoritative
 		// manifest for the chain — subsequent members copy from those same
 		// sources and produce identical numbers.
@@ -127,12 +138,14 @@ const rollbackAttempts = 3
 // for each later one.
 var rollbackBackoff = 200 * time.Millisecond
 
-// rollback deletes a hash from the first n members. Used when a later Put
-// fails and the chain needs to leave the catalog clean: a manifest left
-// behind would read as a capture that exists. A failed delete is retried;
-// one that still fails is logged for orphan GC.
-func (c *Chain) rollback(ctx context.Context, hash string, n int) {
-	for i := 0; i < n; i++ {
+// rollback removes only writes from this attempt. Withdraw the newest
+// catalog entries first. A failed copy often means its caller has already
+// timed out, so give cleanup its own bounded deadline.
+func (c *Chain) rollback(ctx context.Context, hash string, completed []int) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	for j := len(completed) - 1; j >= 0; j-- {
+		i := completed[j]
 		wait := rollbackBackoff
 		for attempt := 1; ; attempt++ {
 			err := c.Members[i].Delete(ctx, hash)

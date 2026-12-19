@@ -34,7 +34,7 @@ import (
 func buildRootfsManifest(nPaths int) checkpointstore.Manifest {
 	m := checkpointstore.Manifest{
 		CaptureMethod: "rootfs",
-		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
+		SourcePodMeta: testSourceIdentity("default"),
 		EntryArgv:     []string{"/opt/nim/start_server.sh", "--port", "9000"},
 		EntryCwd:      "/opt/nim",
 		Volumes: []checkpointstore.VolumeMeta{
@@ -68,7 +68,7 @@ func newRootfsOverlayMutator(t *testing.T, manifest checkpointstore.Manifest) (*
 			},
 		},
 	}}
-	m := &Mutator{Backend: b, L2Backend: l2, MainContainer: 0}
+	m := &Mutator{RestoreScope: testRestoreScope, Backend: b, L2Backend: l2, MainContainer: 0}
 	pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{
 		Name: "inference", Image: "nvcr.io/nim/nvidia/whisper-large-v3:1.5.1",
 	}}}}

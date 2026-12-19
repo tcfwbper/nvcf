@@ -13,53 +13,54 @@ import (
 
 const scopeTestHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
-// putCaptureFrom stores a capture of one cache volume taken in namespace ns
-// ("" records none).
-func putCaptureFrom(t *testing.T, b *checkpointstore.Local, ns string) {
-	t.Helper()
-	m := checkpointstore.Manifest{
-		Volumes: []checkpointstore.VolumeMeta{
-			{Name: "nim-cache", MountPath: "/opt/nim/.cache", Type: "emptyDir", SizeBytes: 1, FileCount: 1},
-		},
-	}
-	if ns != "" {
-		m.SourcePodMeta = map[string]string{checkpointstore.SourceNamespaceMetaKey: ns}
-	}
-	if _, err := b.Put(context.Background(), scopeTestHash, []checkpointstore.CaptureSource{{SrcPath: srcForManifest(t, m)}}, m); err != nil {
-		t.Fatal(err)
-	}
+func testRestoreScope(_ context.Context, ns string) (checkpointstore.FilesystemScope, error) {
+	return checkpointstore.FilesystemScope{Namespace: ns, UID: ns + "-uid"}, nil
+}
+
+func testSourceIdentity(ns string) map[string]string {
+	scope, _ := testRestoreScope(context.Background(), ns)
+	meta := map[string]string{}
+	scope.Stamp(meta)
+	return meta
 }
 
 func TestMutate_RestoreFromScope(t *testing.T) {
-	errLookup := errors.New("namespace read failed")
 	for _, tc := range []struct {
-		name        string
-		captureNS   string
-		sameTenant  func(ctx context.Context, podNS, captureNS string) (bool, error)
-		wantRestore bool
+		name string
+		meta map[string]string
+		want bool
 	}{
-		{name: "same namespace", captureNS: "default", wantRestore: true},
-		{name: "another namespace, no tenant resolver", captureNS: "other-tenant"},
-		{name: "another namespace, another tenant", captureNS: "other-tenant",
-			sameTenant: func(context.Context, string, string) (bool, error) { return false, nil }},
-		{name: "another namespace, same tenant", captureNS: "sibling", wantRestore: true,
-			sameTenant: func(_ context.Context, podNS, captureNS string) (bool, error) {
-				return podNS == "default" && captureNS == "sibling", nil
-			}},
-		{name: "tenant lookup fails", captureNS: "sibling",
-			sameTenant: func(context.Context, string, string) (bool, error) { return false, errLookup }},
-		{name: "capture records no namespace", captureNS: ""},
+		{"same namespace", testSourceIdentity("default"), true},
+		{"another namespace", testSourceIdentity("other"), false},
+		{"legacy record", map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"}, false},
+		{"no namespace", nil, false},
+		{"recreated", map[string]string{checkpointstore.SourceNamespaceMetaKey: "default", checkpointstore.SourceNamespaceUIDMetaKey: "prior"}, false},
+		{"same tenant", map[string]string{checkpointstore.SourceNamespaceMetaKey: "sibling", checkpointstore.SourceNamespaceUIDMetaKey: "src", checkpointstore.SourceTenantMetaKey: "tenant:org=A"}, true},
+		{"no resolver", testSourceIdentity("default"), false},
+		{"lookup failure", testSourceIdentity("default"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newBackend(t)
-			putCaptureFrom(t, b, tc.captureNS)
-			mut := &Mutator{Backend: b, SameTenant: tc.sameTenant}
-			patches, err := mut.Mutate(context.Background(), podWithAnnotation(scopeTestHash))
-			if err != nil {
+			m := checkpointstore.Manifest{SourcePodMeta: tc.meta, CapturedOnNodes: []string{"holder"}, Volumes: []checkpointstore.VolumeMeta{{Name: "nim-cache", MountPath: "/opt/nim/.cache", Type: "emptyDir", SizeBytes: 1, FileCount: 1}}}
+			if _, err := b.Put(t.Context(), scopeTestHash, []checkpointstore.CaptureSource{{SrcPath: srcForManifest(t, m)}}, m); err != nil {
 				t.Fatal(err)
 			}
-			if restored := len(patches) > 0; restored != tc.wantRestore {
-				t.Fatalf("restored = %v, want %v (patches %+v)", restored, tc.wantRestore, patches)
+			mut := &Mutator{Backend: b, RestoreScope: testRestoreScope}
+			switch tc.name {
+			case "no resolver":
+				mut.RestoreScope = nil
+			case "lookup failure":
+				mut.RestoreScope = func(context.Context, string) (checkpointstore.FilesystemScope, error) {
+					return checkpointstore.FilesystemScope{}, errors.New("namespace read failed")
+				}
+			case "same tenant":
+				mut.RestoreScope = func(context.Context, string) (checkpointstore.FilesystemScope, error) {
+					return checkpointstore.FilesystemScope{Namespace: "default", UID: "current", Tenant: "tenant:org=A"}, nil
+				}
+			}
+			patches, err := mut.Mutate(t.Context(), podWithAnnotation(scopeTestHash))
+			if err != nil || (len(patches) > 0) != tc.want {
+				t.Fatalf("want restore=%v, patches=%d: %v", tc.want, len(patches), err)
 			}
 		})
 	}

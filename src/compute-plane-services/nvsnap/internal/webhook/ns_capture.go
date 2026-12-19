@@ -65,9 +65,8 @@ type nsAdmission struct {
 	// placeholder: the fingerprint stamp, and the readiness gate on an
 	// edge pod.
 	patches []PatchOp
-	// cold: a record of the pod's function version was found, and the pod
-	// is not its slot's placeholder; it starts cold, and a GPU pod gets
-	// the cachedir (FallbackNSCold).
+	// cold selects the compile cache for a GPU pod starting cold
+	// after a record lookup or an incomplete driver report.
 	cold bool
 	// driverFallback preserves a confirmed driver refusal even if
 	// another admission refreshes the driver view during this one.
@@ -131,7 +130,9 @@ func (m *Mutator) nsCaptureAdmission(ctx context.Context, pod *corev1.Pod) nsAdm
 		return nsAdmission{owned: true, patches: stamp, cold: true}
 	}
 	if n.holdGated(ctx, log) {
-		return nsAdmission{owned: true, patches: stamp}
+		// An incomplete report alone cannot justify dropping gpushare
+		// or moving an offline model into a new, empty cache.
+		return nsAdmission{owned: true, patches: stamp, cold: true}
 	}
 	holds := append(m.nsEdgeGate(ctx, pod, log), m.nsWorkerHold(pod, mp)...)
 	return nsAdmission{owned: true, patches: append(stamp, nsHeldFor(mp, rec, holds)...)}

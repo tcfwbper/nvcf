@@ -81,7 +81,12 @@ type OverlayManager struct {
 	Mounter Mounter
 
 	mu     sync.Mutex
-	mounts map[string]map[string]string // pod-uid -> extractPath -> mountpoint
+	mounts map[string]map[string]overlayMount // pod-uid -> extractPath -> mountpoint
+}
+
+type overlayMount struct {
+	target, lower, hash string
+	source              os.FileInfo
 }
 
 // NewOverlayManager constructs an OverlayManager. Root defaults to
@@ -101,7 +106,7 @@ func NewOverlayManager(root string, log *logrus.Logger, mounter Mounter) *Overla
 		Root:    root,
 		Log:     log,
 		Mounter: mounter,
-		mounts:  make(map[string]map[string]string),
+		mounts:  make(map[string]map[string]overlayMount),
 	}
 }
 
@@ -113,6 +118,10 @@ func NewOverlayManager(root string, log *logrus.Logger, mounter Mounter) *Overla
 // extractPath must be absolute (e.g., "/root/.cache/vllm") and must
 // not contain "..".
 func (m *OverlayManager) Prepare(podUID, lowerDir, extractPath string) (string, error) {
+	return m.prepare(podUID, lowerDir, extractPath, "")
+}
+
+func (m *OverlayManager) prepare(podUID, lowerDir, extractPath, hash string) (string, error) {
 	if err := validatePodUID(podUID); err != nil {
 		return "", err
 	}
@@ -122,12 +131,7 @@ func (m *OverlayManager) Prepare(podUID, lowerDir, extractPath string) (string, 
 	if !filepath.IsAbs(lowerDir) {
 		return "", fmt.Errorf("lowerDir must be absolute: %q", lowerDir)
 	}
-	if st, err := os.Stat(lowerDir); err != nil {
-		return "", fmt.Errorf("lowerDir %q: %w", lowerDir, err)
-	} else if !st.IsDir() {
-		return "", fmt.Errorf("lowerDir %q is not a directory", lowerDir)
-	}
-
+	extractPath = filepath.Clean(extractPath)
 	relExtract := strings.TrimPrefix(extractPath, "/")
 	merged := filepath.Join(m.Root, podUID, "merged", relExtract)
 	upper := filepath.Join(m.Root, podUID, "upper", relExtract)
@@ -136,16 +140,21 @@ func (m *OverlayManager) Prepare(podUID, lowerDir, extractPath string) (string, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// Idempotency: same pod-uid + extract → return the existing mount.
-	if byExtract, ok := m.mounts[podUID]; ok {
-		if existing, ok := byExtract[extractPath]; ok {
-			m.Log.WithFields(logrus.Fields{
-				"podUID":      podUID,
-				"extractPath": extractPath,
-				"mountpoint":  existing,
-			}).Debug("overlay already prepared, returning existing mountpoint")
-			return existing, nil
+	// Retirement checks the active mounts under this lock. Resolve the
+	// lower directory only after any previous retirement has finished.
+	st, err := os.Stat(lowerDir)
+	if err != nil {
+		return "", fmt.Errorf("lowerDir %q: %w", lowerDir, err)
+	} else if !st.IsDir() {
+		return "", fmt.Errorf("lowerDir %q is not a directory", lowerDir)
+	}
+
+	// A mount is reusable only for the exact same backing directory.
+	if existing, ok := m.mounts[podUID][extractPath]; ok {
+		if existing.hash != hash || existing.lower != lowerDir || !os.SameFile(existing.source, st) {
+			return "", fmt.Errorf("overlay %s already uses a different capture or lower directory", merged)
 		}
+		return existing.target, nil
 	}
 
 	for _, d := range []string{merged, upper, work} {
@@ -159,9 +168,9 @@ func (m *OverlayManager) Prepare(podUID, lowerDir, extractPath string) (string, 
 	}
 
 	if m.mounts[podUID] == nil {
-		m.mounts[podUID] = make(map[string]string)
+		m.mounts[podUID] = make(map[string]overlayMount)
 	}
-	m.mounts[podUID][extractPath] = merged
+	m.mounts[podUID][extractPath] = overlayMount{target: merged, lower: lowerDir, hash: hash, source: st}
 
 	m.Log.WithFields(logrus.Fields{
 		"podUID":      podUID,
@@ -173,10 +182,7 @@ func (m *OverlayManager) Prepare(podUID, lowerDir, extractPath string) (string, 
 	return merged, nil
 }
 
-// Cleanup unmounts every overlay for the given pod key (UID or ns_name —
-// the webhook keys by ns_name on CREATE since pod.UID is empty at
-// admission time, per the comment on overlayKeyFor in
-// internal/webhook/mutate.go) and removes its scratch tree.
+// Cleanup unmounts the overlays for one pod incarnation and removes its scratch tree.
 //
 // Filesystem-driven: parses /proc/self/mountinfo to discover what is
 // actually mounted under <Root>/<key>/, instead of relying on the
@@ -193,14 +199,11 @@ func (m *OverlayManager) Cleanup(key string) error {
 		return err
 	}
 
-	// Drop the in-memory tracking entry (best-effort; may be empty
-	// post-restart). Snapshot the entries BEFORE deleting so we can
-	// unmount them. We do the delete first so concurrent Prepare calls
-	// don't race against us.
+	// Exclude a concurrent Prepare until the old mount is actually gone.
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	byExtract := m.mounts[key]
 	delete(m.mounts, key)
-	m.mu.Unlock()
 
 	podRoot := filepath.Join(m.Root, key)
 	var firstErr error
@@ -213,7 +216,7 @@ func (m *OverlayManager) Cleanup(key string) error {
 	//      rollout but the kernel still holds the overlay mount.
 	mounts := map[string]struct{}{}
 	for _, mp := range byExtract {
-		mounts[mp] = struct{}{}
+		mounts[mp.target] = struct{}{}
 	}
 	if discovered, err := discoverLiveOverlayMounts(podRoot); err != nil {
 		m.Log.WithError(err).WithField("podRoot", podRoot).
@@ -291,14 +294,14 @@ func discoverLiveOverlayMounts(podRoot string) ([]string, error) {
 }
 
 // Sweep walks Root and Cleanups any per-pod directory whose key is not
-// in activeKeys (a set that may contain UIDs OR ns_name values — the
-// caller mixes the two because the webhook keys by ns_name on CREATE
-// admission, but the pod-delete watcher learns both forms).
-//
-// Intended for agent startup recovery from crashes that left mounts
-// behind, and for periodic GC of leaked overlays. Filesystem-driven
+// in activeKeys. The watcher identifies an admission by the immutable
+// overlay volume in the pod spec. Cleanup also discovers live mounts,
 // so it cleans up even mounts the current agent process didn't create.
 func (m *OverlayManager) Sweep(activeKeys map[string]struct{}) error {
+	return m.sweep(activeKeys, m.Cleanup)
+}
+
+func (m *OverlayManager) sweep(activeKeys map[string]struct{}, cleanup func(string) error) error {
 	entries, err := os.ReadDir(m.Root)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -316,7 +319,7 @@ func (m *OverlayManager) Sweep(activeKeys map[string]struct{}) error {
 		if _, alive := activeKeys[key]; alive {
 			continue
 		}
-		if err := m.Cleanup(key); err != nil {
+		if err := cleanup(key); err != nil {
 			m.Log.WithError(err).WithField("key", key).Warn("sweep cleanup failed")
 			if firstErr == nil {
 				firstErr = err
@@ -340,7 +343,7 @@ func (m *OverlayManager) MountpointFor(podUID, extractPath string) (string, erro
 }
 
 func validatePodUID(uid string) error {
-	if uid == "" {
+	if uid == "" || uid == "." {
 		return fmt.Errorf("podUID must not be empty")
 	}
 	if strings.ContainsAny(uid, "/\\") || strings.Contains(uid, "..") {

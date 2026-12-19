@@ -48,10 +48,6 @@ import (
 // the reason is logged and the caller keeps its record for a retry. A PV
 // that is already gone is not an error.
 func ReclaimVolume(ctx context.Context, kube kubernetes.Interface, name string, owner types.NamespacedName, mark string, log logrus.FieldLogger) error {
-	if log == nil {
-		log = logrus.StandardLogger()
-	}
-	plog := log.WithFields(logrus.Fields{"pv": name, "owner": owner.String()})
 	pv, err := kube.CoreV1().PersistentVolumes().Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
@@ -59,14 +55,24 @@ func ReclaimVolume(ctx context.Context, kube kubernetes.Interface, name string, 
 	if err != nil {
 		return fmt.Errorf("PV %s kept: read: %w", name, err)
 	}
-	if mark != "" && pv.Labels[labelReclaimPending] == "" {
-		patch := []byte(fmt.Sprintf(`{"metadata":{"labels":{%q:%q}}}`, labelReclaimPending, mark))
-		if pv, err = kube.CoreV1().PersistentVolumes().Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-			if apierrors.IsNotFound(err) {
-				return nil
-			}
-			return fmt.Errorf("PV %s kept: mark reclaim-pending: %w", name, err)
+	return ReclaimObservedVolume(ctx, kube, pv, owner, mark, log)
+}
+
+// ReclaimObservedVolume acts on the exact volume whose ownership was
+// verified. Both patches carry Kubernetes preconditions, including the
+// first patch, before the broader check for other users of its storage.
+func ReclaimObservedVolume(ctx context.Context, kube kubernetes.Interface, pv *corev1.PersistentVolume, owner types.NamespacedName, mark string, log logrus.FieldLogger) error {
+	name := pv.Name
+	var err error
+	if log == nil {
+		log = logrus.StandardLogger()
+	}
+	plog := log.WithFields(logrus.Fields{"pv": name, "owner": owner.String()})
+	if err = markObservedVolume(ctx, kube, pv, mark); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
 		}
+		return err
 	}
 	claimants, err := volumeClaimants(ctx, kube, pv, owner)
 	if err != nil {
@@ -79,10 +85,26 @@ func ReclaimVolume(ctx context.Context, kube kubernetes.Interface, name string, 
 	}
 	// The resourceVersion makes the patch fail if the PV changed (was
 	// bound to another claim) since it was judged.
-	patch := []byte(fmt.Sprintf(`{"metadata":{"resourceVersion":%q},"spec":{"persistentVolumeReclaimPolicy":"Delete"}}`, pv.ResourceVersion))
+	patch := []byte(fmt.Sprintf(`{"metadata":{"uid":%q,"resourceVersion":%q},"spec":{"persistentVolumeReclaimPolicy":"Delete"}}`, pv.UID, pv.ResourceVersion))
 	if _, err := kube.CoreV1().PersistentVolumes().Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("PV %s: set reclaim Delete: %w", name, err)
 	}
+	return nil
+}
+
+func markObservedVolume(ctx context.Context, kube kubernetes.Interface, pv *corev1.PersistentVolume, mark string) error {
+	if mark == "" || pv.Labels[labelReclaimPending] == mark {
+		return nil
+	}
+	if pv.Labels[labelReclaimPending] != "" {
+		return fmt.Errorf("PV %s marked for another capture", pv.Name)
+	}
+	patch := []byte(fmt.Sprintf(`{"metadata":{"uid":%q,"resourceVersion":%q,"labels":{%q:%q}}}`, pv.UID, pv.ResourceVersion, labelReclaimPending, mark))
+	updated, err := kube.CoreV1().PersistentVolumes().Patch(ctx, pv.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+	if err != nil {
+		return fmt.Errorf("PV %s kept: mark reclaim-pending: %w", pv.Name, err)
+	}
+	*pv = *updated
 	return nil
 }
 

@@ -2,10 +2,9 @@
 
 Status: built (`internal/webhook/nscold.go`, `internal/agent/nscold_cachedir.go`).
 
-A GPU pod that namespace capture admits cold, although its function version has a record (refused, blocked, no
-session, or left out of a restore), starts with its compile caches seeded from an earlier pod of the same rank. It
-still starts cold; it compiles less. Anything in the way, or anything unknown, leaves the pod as it would be without
-this: it starts cold, never broken.
+Namespace capture can admit a GPU pod cold when its function version already has a record or when incomplete
+driver reports prevent a first capture hold. Eligible pods can reuse compile caches from an earlier pod of the
+same rank. The model path stays unchanged. A conflicting mount or unavailable scope leaves the pod unchanged.
 
 It is separate from the v1 cachedir fallback ([CRIU-CAPTURE-FALLBACK.md](CRIU-CAPTURE-FALLBACK.md)): its own reason
 (`nvsnap.io/fallback-reason: ns-cold`), records (`nvsnap-nscold-<key>`), capture names (`cachedir-ns-…`) and code

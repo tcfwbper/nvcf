@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os/exec"
 	"strconv"
 	"sync"
@@ -123,7 +124,6 @@ type criuAutoRestorer struct {
 	leaseSeen    sync.Map
 	leaseRenewed sync.Map
 	goneSince    sync.Map // restored pod UID -> when its engine was first seen gone
-	verdicts     sync.Map // pod UID, checkpoint, group key -> why its restore is refused ("" admitted); restore_trust.go
 	seenReady    sync.Map // pod UID -> struct{}: seen Ready, so its failures are not a failed start (criu_fallback.go)
 	// pendingRefusals: group key -> a structural refusal whose commit
 	// failed, written again by the recovery sweep (retryRefusals).
@@ -247,6 +247,11 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 		return
 	}
 	if !c.admitted(ctx, pod) {
+		if !ns2 && isGroupPlaceholder(pod) {
+			c.recoverOrphanedRank(ctx, pod)
+		} else {
+			c.recoverFailedPublication(ctx, pod)
+		}
 		return
 	}
 	c.prefetch(ctx, pod)
@@ -267,16 +272,31 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 	go c.restore(ctx, pod.Namespace, pod.Name, pod.UID, id, container, pod.Annotations[webhook.CRIUGroupAnnotation], kubeDiscoveryRank(pod))
 }
 
+// A superseded capture authorizes no new restore, but a failed
+// publication for this exact UID can still need disposal after restart.
+func (c *criuAutoRestorer) recoverFailedPublication(ctx context.Context, pod *corev1.Pod) {
+	id, container, ready := criuRestoreTarget(pod)
+	if !ready {
+		return
+	}
+	rec, ok := c.restoredRecordOf(pod.UID)
+	if !ok || !rec.Failed || !rec.UnmarkedFailure || rec.Namespace != pod.Namespace ||
+		rec.Pod != pod.Name || rec.Container != container || rec.Checkpoint != id {
+		return
+	}
+	if _, done := c.attempted.LoadOrStore(pod.UID, struct{}{}); !done {
+		go c.retryLoneMark(ctx, pod.UID, &pendingLoneMark{record: rec, group: pod.Annotations[webhook.CRIUGroupAnnotation]})
+	}
+}
+
 // admitted reports whether the restorer may act on pod's restore
-// annotations (restore_trust.go). A pod refused is left as it is: nothing
-// is fetched or restored for it, no checkpoint is blocked and the pod is
-// not deleted, which a controller recreating it with the same annotations
-// would only repeat.
+// annotations (restore_trust.go). A refusal permits no prefetch or
+// restore, including retries. Cleanup has separate identity checks.
 func (c *criuAutoRestorer) admitted(ctx context.Context, pod *corev1.Pod) bool {
 	if pod.DeletionTimestamp != nil || pod.Annotations[webhook.CRIURestoredAnnotation] != "" || coldStarted(pod) {
 		return true // nothing to fetch or restore; considerRestored has its own check
 	}
-	why, err := c.restoreRefusal(ctx, pod)
+	why, err := c.targetRefusal(ctx, pod)
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name,
 		"checkpoint": pod.Annotations[webhook.CRIURestoreAnnotation], "criuGroup": pod.Annotations[webhook.CRIUGroupAnnotation]})
 	if err != nil {
@@ -285,7 +305,7 @@ func (c *criuAutoRestorer) admitted(ctx context.Context, pod *corev1.Pod) bool {
 	}
 	if why != "" {
 		if _, logged := c.attempted.LoadOrStore("refused/"+string(pod.UID), struct{}{}); !logged {
-			log.WithField("reason", why).Warn("CRIU restore refused: the pod names a restore it may not have; leaving it as it is")
+			log.WithField("reason", why).Warn("CRIU restore refused: the pod names a restore it may not have")
 		}
 		return false
 	}
@@ -489,6 +509,8 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			CheckpointID:             id,
 			PlaceholderNamespace:     ns,
 			PlaceholderPodName:       pod,
+			PlaceholderPodUID:        string(uid),
+			VerifyPlaceholder:        true,
 			PlaceholderContainerName: container,
 			ReservePIDs:              true,
 		}
@@ -501,7 +523,6 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 				refusedPod = target
 				return serr
 			}
-			req.PlaceholderPodUID = string(uid)
 		}
 		_, err := restoreForRequest(a, rctx, req)
 		finished = time.Now()
@@ -774,12 +795,17 @@ func (c *criuAutoRestorer) Blocked(ctx context.Context, id string) bool {
 // recordCRIUCapture makes a CRIU checkpoint findable by its hash: the
 // webhook reads capture records to decide how a pod with
 // nvsnap.io/restore-from restores. The checkpoint stays where it is; only
-// the record is written.
-func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string, req CheckpointRequest, image string, gpushare bool, log *logrus.Entry) {
+// the record is written. Return the same scope for the L2 manifest.
+func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string, req CheckpointRequest, image string, gpushare bool, log *logrus.Entry) map[string]string {
+	scope, pod, err := a.criuCaptureScope(ctx, req)
+	if err != nil {
+		log.WithError(err).Warn("CRIU capture not recorded: cannot verify the source pod and namespace")
+		return nil
+	}
 	r, ok := a.captureBackend.(checkpointstore.ManifestRecorder)
 	if !ok || hash == "" {
 		log.Debug("CRIU capture not recorded: no capture record store")
-		return
+		return scope
 	}
 	// The catalog is content-addressed: a later capture of the same hash
 	// keeps the first checkpoint's id. Keep the record on that checkpoint
@@ -789,15 +815,8 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 		if id := prev.SourcePodMeta["checkpoint_id"]; id != "" && id != checkpointID && prev.CaptureMethod == "criu" {
 			log.WithFields(logrus.Fields{"hash": checkpointstore.ShortHash(hash), "recorded": id, "new": checkpointID}).
 				Info("CRIU capture of an already recorded hash; restores keep using the recorded checkpoint")
-			return
+			return scope
 		}
-	}
-	// The restore admits only pods of the capture's tenant scope; without
-	// it recorded, no pod could restore this checkpoint.
-	scope, err := a.criuGroupScope(ctx, req.Namespace)
-	if err != nil {
-		log.WithError(err).Warn("CRIU capture not recorded: cannot read the namespace's tenant scope; pods restoring from it will start fresh")
-		return
 	}
 	m := checkpointstore.Manifest{
 		Hash:          hash,
@@ -806,10 +825,10 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 		SourcePodMeta: map[string]string{
 			"engine": "criu", "checkpoint_id": checkpointID,
 			"namespace": req.Namespace, "pod": req.PodName, "image": image, "node": a.config.NodeName,
-			checkpointstore.CRIUScopeMetaKey: scope,
 		},
 	}
-	if gpushare || a.podGPUShareMounted(ctx, req.Namespace, req.PodName, req.ContainerName) {
+	maps.Copy(m.SourcePodMeta, scope)
+	if gpushare || webhook.GPUShareMounted(pod, req.ContainerName) {
 		// The restore mounts the checkpoint's chunk store and the library.
 		// It must also when the pod had them mounted but its processes
 		// never loaded the library (their GPU state went through the CUDA
@@ -818,22 +837,18 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 		// mountpoint .../nvsnap").
 		m.SourcePodMeta["gpushare"] = "true"
 	}
-	if id := a.podBundle(ctx, req.Namespace, req.PodName); id != "" {
+	if id := webhook.PodBundleID(pod); id != "" {
 		// ... the library of the bundle version the pod ran with.
 		m.SourcePodMeta[webhook.BundleMeta] = id
 	}
-	if entry := a.containerColdEntrypoint(ctx, req.Namespace, req.PodName, req.ContainerName); len(entry) > 0 {
+	if entry := a.podColdEntrypoint(ctx, pod, req.ContainerName); len(entry) > 0 {
 		// A placeholder whose restore fails, in a pod nothing would
 		// recreate, starts the workload in place with it.
 		if b, err := json.Marshal(entry); err == nil {
 			m.SourcePodMeta[webhook.ColdEntrypointMeta] = string(b)
 		}
 	}
-	pc, err := a.podProcessConfig(ctx, req.Namespace, req.PodName)
-	if err != nil {
-		log.WithError(err).Warn("CRIU capture not recorded: cannot read the pod's process configuration; pods restoring from it will start fresh")
-		return
-	}
+	pc := pod.Annotations[webhook.ProcessConfigAnnotation]
 	if pc != "" {
 		// A pod restores from it only with the same process configuration
 		// of the checkpointed container (of every container when the
@@ -853,9 +868,10 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 	}
 	if err := r.RecordManifest(ctx, hash, m); err != nil {
 		log.WithError(err).Warn("CRIU capture not recorded; pods restoring from it will start fresh")
-		return
+		return scope
 	}
 	log.WithFields(logrus.Fields{"hash": checkpointstore.ShortHash(hash), "checkpoint": checkpointID}).Info("CRIU capture recorded for restore")
+	return scope
 }
 
 // writeLoneRestoreRecord and dropLoneRestoreRecord write and drop the

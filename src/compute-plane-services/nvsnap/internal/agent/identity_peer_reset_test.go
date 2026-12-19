@@ -397,6 +397,7 @@ func TestRunNetUnlock_KeepsTheNamespaceHandle(t *testing.T) {
 	if _, err := exec.LookPath("nsenter"); err != nil {
 		t.Skip("no nsenter")
 	}
+	ctx, _ := toolLogCtx(t, "net-unlock")
 	h, err := netns.Get()
 	if err != nil {
 		t.Skip(err)
@@ -408,7 +409,7 @@ func TestRunNetUnlock_KeepsTheNamespaceHandle(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 3; i++ {
-		if err := runNetUnlock(context.Background(), h, criu, dir); err != nil {
+		if err := runNetUnlock(ctx, h, criu, dir); err != nil {
 			t.Fatalf("run %d: %v", i, err)
 		}
 		runtime.GC()

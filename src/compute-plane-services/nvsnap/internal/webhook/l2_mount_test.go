@@ -34,6 +34,11 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 )
@@ -143,5 +148,68 @@ func TestL2_CRIUCapture_NotInjected(t *testing.T) {
 	}
 	if patches != nil {
 		t.Errorf("expected nil patches (L1 cold start); got %+v", patches)
+	}
+}
+
+func TestCacheDirPerAdmissionClone(t *testing.T) {
+	hash := strings.Repeat("a", 64)
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn", UID: "live"}}
+	owner := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "nvsnap-system", Name: "nvsnap-owner-" + checkpointstore.ShortHash(hash)}, Data: map[string]string{"hash": hash}}
+	checkpointstore.NewFilesystemScope(ns, "").Stamp(owner.Data)
+	k := fake.NewSimpleClientset(ns, owner)
+	snap := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "snapshot.storage.k8s.io/v1", "kind": "VolumeSnapshot",
+		"metadata": map[string]any{"name": "snap-" + checkpointstore.ShortHash(hash), "namespace": "fn",
+			"annotations": map[string]any{"nvsnap.io/capture-hash": hash},
+			"labels":      map[string]any{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/per-capture": "true"}},
+		"spec":   map[string]any{"source": map[string]any{"persistentVolumeClaimName": "rwx-" + checkpointstore.ShortHash(hash)}},
+		"status": map[string]any{"restoreSize": "1Gi", "readyToUse": true},
+	}}
+	d := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), snap)
+	b := &checkpointstore.PerCapturePVCBackend{Namespace: "nvsnap-system", KubeClient: k, Promoter: &checkpointstore.SnapshotClonePromoter{KubeClient: k, DynClient: d, ReadOnlyMany: false, StorageClass: "ebs"}}
+	m := &Mutator{L2Backend: b, CacheDir: "/opt/nvsnap"}
+	pod := podWithAnnotation(hash)
+	pod.Namespace = "fn"
+	claim := func(id string) string {
+		t.Helper()
+		ctx := context.WithValue(t.Context(), admissionKey{}, id)
+		ops, err := m.tryL2CacheDir(ctx, pod, hash, checkpointstore.Manifest{Hash: hash, CaptureMethod: "cachedir"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := applyPatchOps(pod, mergePatchPlan(ops))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range p.Spec.Volumes {
+			if v.Name == cacheDirVolumeName {
+				return v.PersistentVolumeClaim.ClaimName
+			}
+		}
+		t.Fatal("missing cachedir volume")
+		return ""
+	}
+	pod.Name = ""
+	pod.GenerateName = "engine-"
+	pod.UID = ""
+	first := claim("1")
+	if first != claim("1") || first == claim("2") {
+		t.Fatal("generated pods share a clone or a retry changed claims")
+	}
+	pod.Name = "engine-1"
+	pod.UID = "uid-1"
+	second := claim("3")
+	pod.UID = "uid-2"
+	if second == claim("4") {
+		t.Fatal("replacement reuses deleted pod's clone")
+	}
+	cs, err := k.CoreV1().PersistentVolumeClaims("fn").List(t.Context(), metav1.ListOptions{})
+	if err != nil || len(cs.Items) != 4 {
+		t.Fatalf("want four RWO clones: %d, %v", len(cs.Items), err)
+	}
+	for _, c := range cs.Items {
+		if c.Spec.AccessModes[0] != corev1.ReadWriteOnce || c.Spec.Resources.Requests.Storage().IsZero() || len(c.Name) > 63 {
+			t.Fatalf("bad claim %s", c.Name)
+		}
 	}
 }

@@ -198,6 +198,7 @@ func (a *Agent) startRootfsCapture(ctx context.Context, cfg RootfsCaptureConfig)
 // cachedir (CacheDir) and the watcher judges the pod first (Precheck).
 func (a *Agent) rootfsWatcher(backend checkpointstore.Backend, kubeClient kubernetes.Interface, cfg RootfsCaptureConfig) *rootfsonly.Watcher {
 	capturer := &rootfsonly.Capturer{
+		SourceScope: a.captureSourceScope,
 		Backend:     backend,
 		PIDResolver: rootfsonly.NewPIDResolver(),
 		NodeName:    a.config.NodeName,
@@ -253,6 +254,7 @@ func buildAgentBackend(cfg RootfsCaptureConfig, kubeClient kubernetes.Interface,
 	if err != nil {
 		return nil, err
 	}
+	a.localCaptures = inner
 	cm := checkpointstore.NewConfigMapBackend(
 		inner,
 		kubeClient,

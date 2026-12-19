@@ -44,6 +44,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/db"
@@ -64,14 +65,14 @@ func newCascadeTestServer(
 	short := checkpointstore.ShortHash(hash) // canonical — never assume length
 
 	// Pre-seed K8s with PVCs, snapshot, lease the cascade should kill.
-	rox := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "rox-" + short, Namespace: namespace},
-	}
-	rwx := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "rwx-" + short, Namespace: namespace},
-	}
+	rox := boundClaim(hash, namespace, "rox-"+short, "", nil)
+	rwx := boundClaim(hash, namespace, "rwx-"+short, "", nil)
+	duration := int32(30)
+	holder := "crashed"
 	lease := &coordv1.Lease{
-		ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-promote-" + short, Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-promote-" + short, Namespace: namespace, UID: "lease", ResourceVersion: "1",
+			Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/lease-kind": "pvc-promote"}},
+		Spec: coordv1.LeaseSpec{HolderIdentity: &holder, RenewTime: &metav1.MicroTime{Time: time.Now().Add(-time.Hour)}, LeaseDurationSeconds: &duration},
 	}
 	// Capture manifest CM — ALWAYS in captureManifestNamespace (nvsnap-system),
 	// NOT the source pod's namespace. This is the Reconciler's source of
@@ -95,7 +96,10 @@ func newCascadeTestServer(
 	snap := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "snapshot.storage.k8s.io/v1",
 		"kind":       "VolumeSnapshot",
-		"metadata":   map[string]any{"name": "snap-" + short, "namespace": namespace},
+		"metadata": map[string]any{"name": "snap-" + short, "namespace": namespace, "uid": "snapshot", "resourceVersion": "2",
+			"annotations": map[string]any{"nvsnap.io/capture-hash": hash},
+			"labels":      map[string]any{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/per-capture": "true"}},
+		"spec": map[string]any{"source": map[string]any{"persistentVolumeClaimName": "rwx-" + short}},
 	}}
 	objs := []runtime.Object{snap}
 	for _, id := range rowIDs {
@@ -132,6 +136,13 @@ func newCascadeTestServer(
 
 	s := newTestServer()
 	s.kubeClient = kubeClient
+	origin := httptest.NewServer(newFakeAgent(http.StatusNotFound).handler())
+	t.Cleanup(origin.Close)
+	host, port, _ := splitHostPort(origin.Listener.Addr().String())
+	s.config.AgentPort = mustAtoi(port)
+	if _, err := kubeClient.CoreV1().Nodes().Create(t.Context(), &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}, Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: host}}}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	s.dynClient = dynClient
 	s.catalog = d
 	s.setupRoutes()
@@ -303,4 +314,123 @@ func mustGetRow(t *testing.T, s *Server, id string) *db.Checkpoint {
 		t.Fatalf("row %s not in catalog", id)
 	}
 	return row
+}
+
+func TestRetireKeepsUnrelatedSnapshotsAndLeases(t *testing.T) {
+	const ns, hash = "fn", "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+	short := checkpointstore.ShortHash(hash)
+	for _, mode := range []string{"foreign snapshot", "other hash", "other writer", "foreign lease", "live lease", "preconditions"} {
+		t.Run(mode, func(t *testing.T) {
+			s := newCascadeTestServer(t, hash, ns, []string{"row"})
+			ctx := t.Context()
+			leases := s.kubeClient.CoordinationV1().Leases(ns)
+			snaps := s.dynClient.Resource(volumeSnapshotGVR).Namespace(ns)
+			lease, err := leases.Get(ctx, "nvsnap-promote-"+short, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			snap, err := snaps.Get(ctx, "snap-"+short, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "foreign snapshot":
+				snap.SetLabels(nil)
+			case "other hash":
+				snap.SetAnnotations(map[string]string{"nvsnap.io/capture-hash": hash[:63] + "0"})
+			case "other writer":
+				if setErr := unstructured.SetNestedField(snap.Object, "unrelated", "spec", "source", "persistentVolumeClaimName"); setErr != nil {
+					t.Fatal(setErr)
+				}
+			case "foreign lease":
+				lease.Labels = nil
+			case "live lease":
+				lease.Spec.RenewTime = &metav1.MicroTime{Time: time.Now()}
+			case "preconditions":
+				verify := func(a k8stesting.Action) (bool, runtime.Object, error) {
+					pre := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+					uid, rv := lease.UID, lease.ResourceVersion
+					if a.GetResource().Resource == "volumesnapshots" {
+						uid, rv = snap.GetUID(), snap.GetResourceVersion()
+					}
+					if pre == nil || pre.UID == nil || *pre.UID != uid || pre.ResourceVersion == nil || *pre.ResourceVersion != rv {
+						t.Errorf("unfenced %s delete", a.GetResource().Resource)
+					}
+					return false, nil, nil
+				}
+				s.kubeClient.(*kubefake.Clientset).PrependReactor("delete", "leases", verify)
+				s.dynClient.(*fake.FakeDynamicClient).PrependReactor("delete", "volumesnapshots", verify)
+			}
+			if _, err = leases.Update(ctx, lease, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = snaps.Update(ctx, snap, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			var res cascadeDeleteResult
+			s.deleteL2Artifacts(ctx, ns, hash, &res)
+			switch mode {
+			case "preconditions":
+				if len(res.Errors) > 0 || res.L2Leases != 1 || res.L2Snapshots != 1 {
+					t.Fatalf("valid cleanup %+v", res)
+				}
+			case "foreign lease", "live lease":
+				if _, err = leases.Get(ctx, lease.Name, metav1.GetOptions{}); err != nil {
+					t.Errorf("lease removed: %v", err)
+				}
+			default:
+				if _, err = snaps.Get(ctx, snap.GetName(), metav1.GetOptions{}); err != nil {
+					t.Errorf("snapshot removed: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestRetirementRequiresConfirmedNodeRemoval(t *testing.T) {
+	s := newTestServerWithCatalog(t)
+	k := s.kubeClient.(*kubefake.Clientset)
+	ctx := t.Context()
+	check := func(want bool) {
+		t.Helper()
+		if ok := s.deleteOnAgentNode(ctx, http.DefaultClient, "old", "checkpoint"); ok != want {
+			t.Fatalf("retired = %t, want %t", ok, want)
+		}
+	}
+	check(true)
+	// A replacement or temporarily unavailable node has no agent route yet.
+	if _, err := k.CoreV1().Nodes().Create(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "old", UID: "new"}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	s.config.AgentNamespace = "agents"
+	check(false) // The DaemonSet is absent, but the Node is still present.
+	k.PrependReactor("get", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewServiceUnavailable("retry")
+	})
+	check(false)
+}
+
+func TestRetireLeaseInBackendNamespace(t *testing.T) {
+	const hash = "deadbeefcafe0123deadbeefcafe0123deadbeefcafe0123deadbeefcafe0123"
+	ctx := t.Context()
+	s := newCascadeTestServer(t, hash, "workload", []string{"row"})
+	s.config.L2Namespace = "backend"
+	leases := s.kubeClient.CoordinationV1()
+	lease, err := leases.Leases("workload").Get(ctx, "nvsnap-promote-"+short(hash), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Namespace, lease.UID = "backend", "backend-uid"
+	if _, err = leases.Leases("backend").Create(ctx, lease, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(ctx, "workload", hash, &res)
+	if res.L2Leases != 2 || len(res.Errors) != 0 {
+		t.Fatalf("cleanup %+v", res)
+	}
+	if _, err := leases.Leases("backend").Get(ctx, lease.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("backend lease: %v", err)
+	}
 }

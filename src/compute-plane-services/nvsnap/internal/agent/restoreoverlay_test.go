@@ -25,6 +25,11 @@ import (
 	"testing"
 
 	"github.com/sirupsen/logrus"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // recordingMounter records every mount/unmount call so tests can assert
@@ -307,4 +312,98 @@ func pathHasMountedExtracts(t *testing.T, m *OverlayManager, podUID string) bool
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.mounts[podUID]) > 0
+}
+
+func TestOverlayRejectsChangedLower(t *testing.T) {
+	m, rec, _ := newTestManager(t)
+	if _, err := m.Prepare("default_worker", t.TempDir(), "/cache"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Prepare("default_worker", t.TempDir(), "/cache"); err == nil || len(rec.mounts) != 1 {
+		t.Fatal("accepted different lower with same mountpoint")
+	}
+}
+
+func TestOverlayLateDeleteKeepsReplacement(t *testing.T) {
+	m, _, _ := newTestManager(t)
+	a := &Agent{overlay: m, log: logrus.New()}
+	a.prepJobs = NewPrepJobManager(a, a.log)
+	pod := func(key string) *corev1.Pod {
+		mp, err := m.Prepare(key, t.TempDir(), "/cache")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.prepJobs.Start(t.Context(), PrepRequest{PodUID: key, CaptureHash: "hash"})
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "default", Annotations: map[string]string{webhook.RestoreFromAnnotation: "hash"}}, Spec: corev1.PodSpec{Volumes: []corev1.Volume{{VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: mp}}}}}}
+	}
+	old, newKey := "default__11111111111111111111111111111111", "default__22222222222222222222222222222222"
+	first, second := pod(old), pod(newKey)
+	a.kubeClient = fake.NewSimpleClientset(second)
+	a.handleOverlayPodDelete(first)
+	if _, ok := a.prepJobs.Status(old); ok {
+		t.Error("old job retained")
+	}
+	if _, ok := a.prepJobs.Status(newKey); !ok {
+		t.Error("new job gone")
+	}
+	if _, err := os.Stat(filepath.Join(m.Root, old)); !os.IsNotExist(err) {
+		t.Error("old overlay retained")
+	}
+	live, err := liveRestorePodKeys(t.Context(), a.kubeClient, m.Root, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Sweep(live); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(m.Root, newKey)); err != nil {
+		t.Fatal("replacement overlay lost")
+	}
+}
+
+// A pod can lose its annotations or list another overlay mount first.
+// Neither case makes a still-mounted directory safe to delete.
+func TestOverlayLivesUntilLastPodReference(t *testing.T) {
+	m, _, _ := newTestManager(t)
+	vol := func(key string) corev1.Volume {
+		path, err := m.Prepare(key, t.TempDir(), "/cache")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return corev1.Volume{VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: path}}}
+	}
+	key1, key2 := "default__11111111111111111111111111111111", "default__22222222222222222222222222222222"
+	live := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "live", Namespace: "default"}, Spec: corev1.PodSpec{Volumes: []corev1.Volume{vol(key1), vol(key2)}}}
+	a := &Agent{log: logrus.New(), overlay: m, kubeClient: fake.NewSimpleClientset(live)}
+	old := live.DeepCopy()
+	old.Name = "gone"
+	old.Annotations = map[string]string{webhook.RestoreFromAnnotation: "hash"}
+	a.handleOverlayPodDelete(old)
+	keys, err := liveRestorePodKeys(t.Context(), a.kubeClient, m.Root, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{key1, key2} {
+		if _, ok := keys[k]; !ok {
+			t.Errorf("live mount %s absent from sweep", k)
+		}
+		if _, err := os.Stat(filepath.Join(m.Root, k)); err != nil {
+			t.Errorf("live mount %s lost", k)
+		}
+	}
+}
+
+func TestOverlayInitialSweepKeepsAdmissionInFlight(t *testing.T) {
+	m, _, _ := newTestManager(t)
+	a := &Agent{log: logrus.New(), overlay: m, kubeClient: fake.NewSimpleClientset()}
+	mp, err := m.Prepare("default__11111111111111111111111111111111", t.TempDir(), "/cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.startOverlayWatcher(t.Context(), a.kubeClient); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(mp); err != nil {
+		t.Fatal("sweep removed an admission before its pod could be listed")
+	}
 }

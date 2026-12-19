@@ -873,3 +873,112 @@ func TestCachedirExpiryCoalescesConcurrentEvents(t *testing.T) {
 		}
 	})
 }
+
+// conflictBackend exposes one hash owned by another function until
+// retirement clears it. A transient read failure carries no ownership.
+type conflictBackend struct {
+	*countingBackend
+	occupied   string
+	foreignPVC bool
+	empty      bool
+	race       bool
+	failure    error
+}
+
+func (b *conflictBackend) Put(ctx context.Context, hash string, src []checkpointstore.CaptureSource, m checkpointstore.Manifest) (checkpointstore.Manifest, error) {
+	if b.foreignPVC && hash == b.occupied {
+		return checkpointstore.Manifest{}, fmt.Errorf("promote: %w", checkpointstore.ErrScopeConflict)
+	}
+	if b.race {
+		b.race = false // A foreign publication won between Stat and Put.
+		return checkpointstore.Manifest{}, checkpointstore.ErrExists
+	}
+	return b.countingBackend.Put(ctx, hash, src, m)
+}
+
+func (b *conflictBackend) Stat(ctx context.Context, hash string) (checkpointstore.Manifest, error) {
+	if b.failure != nil {
+		return checkpointstore.Manifest{}, b.failure
+	}
+	if hash != b.occupied || b.race || b.foreignPVC {
+		return b.Backend.Stat(ctx, hash)
+	}
+	m := checkpointstore.Manifest{Hash: hash, SourcePodMeta: map[string]string{}}
+	checkpointstore.FilesystemScope{Namespace: "other", UID: "old", Function: "other"}.Stamp(m.SourcePodMeta)
+	if !b.empty {
+		m.FileCount, m.TotalSizeBytes = 1, 8
+	}
+	return m, nil
+}
+
+func TestWatcherOccupiedHash(t *testing.T) {
+	for _, mode := range []string{"retired", "empty foreign", "foreign PVC", "race", "new salt", "new stamp", "temporary"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				env := newWatcherEnv(t)
+				env.addProc(t, env.upperdirMountinfo())
+				env.addUpperdirContent(t)
+				w := env.watcher()
+				w.sem = make(chan struct{}, w.concurrency())
+				p := fakePod(types.UID(env.podUID), "p", map[string]string{DefaultCaptureLabel: "true"}, true)
+				b := &conflictBackend{
+					countingBackend: &countingBackend{Backend: env.backend},
+					occupied:        checkpointstore.ComputeHash(w.Composer.Compose(p, 0)),
+					empty:           mode == "empty foreign",
+				}
+				b.race = mode == "race"
+				b.foreignPVC = mode == "foreign PVC"
+				if mode == "temporary" {
+					b.failure = apierrors.NewServiceUnavailable("unavailable")
+				}
+				w.Capturer.Backend = b
+				w.Capturer.SourceScope = func(context.Context, CaptureRequest) (checkpointstore.FilesystemScope, error) {
+					return checkpointstore.FilesystemScope{Namespace: p.Namespace, UID: "current", Function: "here"}, nil
+				}
+				attempts, commits := 0, 0
+				w.captureDone = func(_ types.UID, committed bool) {
+					attempts++
+					if committed {
+						commits++
+					}
+				}
+				event := func() { w.HandlePodEvent(t.Context(), p); synctest.Wait() }
+				event()
+				if mode != "temporary" {
+					for range 4 {
+						time.Sleep(30 * time.Second)
+						event()
+					}
+				}
+				if attempts != 1 || commits != 0 || b.put != 0 {
+					t.Fatalf("occupied or unreadable hash: attempts=%d commits=%d puts=%d", attempts, commits, b.put)
+				}
+				switch mode {
+				case "temporary":
+					b.failure, b.occupied = nil, ""
+				case "new stamp":
+					w.Stamps = &stampVerifier{}
+					p.Annotations = map[string]string{stampedHashAnnotation: testStamp}
+				case "new salt":
+					p.Annotations = map[string]string{CacheSaltAnnotation: "new"}
+				default:
+					b.occupied = ""
+					time.Sleep(5 * time.Minute)
+					synctest.Wait()
+					if _, retained := w.captured.Load(p.UID); retained {
+						t.Fatal("expired conflict retained without any further pod updates")
+					}
+				}
+				event()
+				if attempts != 2 || commits != 1 || b.put != 1 {
+					t.Fatalf("eligible retry: attempts=%d commits=%d puts=%d", attempts, commits, b.put)
+				}
+				time.Sleep(6 * time.Minute)
+				synctest.Wait()
+				if _, marked := w.captured.Load(p.UID); !marked {
+					t.Fatal("an expired conflict cleared a later commit")
+				}
+			})
+		})
+	}
+}

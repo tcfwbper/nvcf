@@ -63,7 +63,7 @@ type CatalogInfo struct {
 	// Workload identity (best-effort).
 	Engine      string   `json:"engine,omitempty"`
 	ModelID     string   `json:"modelID,omitempty"`
-	EngineFlags []string `json:"engineFlags,omitempty"`
+	EngineFlags []string `json:"-"` // Internal lookup input. May contain credentials.
 
 	// Hardware identity (restore-compatibility).
 	GPUType              string `json:"gpuType,omitempty"`

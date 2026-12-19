@@ -174,6 +174,11 @@ func optedOut(cfs *unstructured.Unstructured) bool {
 	return v
 }
 
+// Store the namespace with the lookup inputs using the same resource
+// version. An annotation survives older CRD schemas that prune unknown
+// fields in spec.workloadLookup.
+const lookupNamespaceAnnotation = "nvsnap.io/lookup-namespace"
+
 // readWorkloadLookup extracts spec.workloadLookup. Empty imageRef means
 // it was never persisted (the CFS predates this writer, or Hook B died
 // before reaching the persist step) — the sweep skips such CFS.
@@ -193,8 +198,8 @@ func readWorkloadLookup(cfs *unstructured.Unstructured) (imageRef, modelID strin
 // the spec subtree via Update (not UpdateStatus); only the
 // workloadLookup keys are touched, so a concurrent optOut toggle on a
 // different key survives the read-modify-write.
-func writeWorkloadLookup(ctx context.Context, dc dynamic.Interface, fvID, imageRef, modelID string) error {
-	if imageRef == "" {
+func writeWorkloadLookup(ctx context.Context, dc dynamic.Interface, fvID, namespace, imageRef, modelID string) error {
+	if namespace == "" || imageRef == "" {
 		return nil
 	}
 	cur, err := dc.Resource(CFSResource).Get(ctx, fvID, metav1.GetOptions{})
@@ -203,9 +208,15 @@ func writeWorkloadLookup(ctx context.Context, dc dynamic.Interface, fvID, imageR
 	}
 	curImage, _, _ := unstructured.NestedString(cur.Object, "spec", "workloadLookup", "imageRef")
 	curModel, _, _ := unstructured.NestedString(cur.Object, "spec", "workloadLookup", "modelId")
-	if curImage == imageRef && curModel == modelID {
+	annotations := cur.GetAnnotations()
+	if curImage == imageRef && curModel == modelID && annotations[lookupNamespaceAnnotation] == namespace {
 		return nil // already current
 	}
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[lookupNamespaceAnnotation] = namespace
+	cur.SetAnnotations(annotations)
 	lookup := map[string]any{"imageRef": imageRef}
 	if modelID != "" {
 		lookup["modelId"] = modelID

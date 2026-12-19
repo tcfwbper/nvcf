@@ -79,7 +79,9 @@ platform's per-instance variables (the `GROVE_*`, `NVCF_*` and other names the k
 function's download init reads its labels and annotations through them, and they do not steer what it writes.
 
 Admission and the agent both compute the key from the pod spec and the namespace (`ResolveModelCacheDownload`). The
-agent never takes it from the label admission sets: a pod that labels itself with another key is ignored.
+agent ignores a pod that labels itself with another key. Each decision reads the live namespace. The configured
+tenant label defines the sharing scope when present. Otherwise the namespace UID isolates a recreated namespace
+from its predecessor. If the namespace cannot be verified, the original download runs without cache access.
 
 **Complete trees only.** Replicas of one key can download different trees. A Dynamo worker in ModelExpress mode
 downloads the whole checkpoint only when its identity makes it a seed (StatefulSet ordinal 0 by `POD_NAME`; DGD index
@@ -92,8 +94,12 @@ without its weights while its init reports success. The rule (`modelcache.Judge`
 |---|---|---|
 | Every shard named in each `*.safetensors.index.json` `weight_map`, and in any other `*.index.json` that has a `weight_map` (`pytorch_model.bin.index.json`), is present with a nonzero size (file symlinks inside the tree followed; a shard behind a directory symlink counts as missing); with no index, every `*.safetensors` file is nonzero | complete | yes, but for a download that varies by pod only when at least one index proves it and every model file lies in the key's model directory (below) |
 | An index names a shard that is missing or empty, an index cannot be read, or a `*.safetensors` file is empty | incomplete | never |
-| No index and no `*.safetensors` file, a `config.json`, and no nonzero weight file (`modelcache.WeightSuffixes`: the suffixes the NGC download init drops in metadata-only mode, plus `.engine` and `.plan`): a metadata-only copy of an unsharded model | incomplete | never |
+| A component has a `config.json` without an index or a nonzero weight file (`modelcache.WeightSuffixes`) | incomplete | never |
 | No `*.safetensors` file and no index with a `weight_map`, and a weight file or no `config.json` (a TensorRT engine tree, a single unindexed `.bin`) | unjudged | only if the download does not vary by pod |
+
+Each directory with a model config or index starts a component. A nested weights directory belongs to that
+component until another config or index starts a new one. A complete draft model cannot supply evidence for
+a missing primary model. Downloads that vary by pod require an index alongside every model config.
 
 The verdict is recorded in the generation's `MANIFEST` (`complete` or `unjudged`) when a harvest or a peer fetch builds
 it, from the files just written (an index's bytes are checked against their sha256). A fetch judges the fetched tree

@@ -473,9 +473,11 @@ a cluster each configuration would spend up to three captures, each with a faile
     hold for each cached view also checks the node list (`missingDriverReport`). Every GPU node matching the
     agent's node selector and required affinity needs a numeric report. A taint can lift before a pending pod
     schedules, so it cannot exempt a node. A node without GPUs reports `none` (`DriverNoGPU`). A missing
-    report or a failed read lets the pod start cold without a hold. Restores still check their own node's
-    driver (`driverMismatch`). Each agent checks its driver every minute (`startDriverReport`) because a
-    drained node keeps its agent pod.
+    report or a failed read lets the pod start without a hold. A usable restore still takes precedence.
+    With no usable record or other fallback reason, eligible GPU pods get the
+    [compile cache](V2-CACHEDIR-FALLBACK.md) (`ns-cold`). This keeps the model path and gpushare intact.
+    Restores check their own node's driver (`driverMismatch`). Each agent checks its driver every minute
+    (`startDriverReport`) because a drained node keeps its agent pod.
   - the checkpoint reaper keeps the cachedir records these pods are seeded from, which have no group record.
 - **The key names the driver.** With one major reported, the group record key is made with it
   (`criuGroupKeyDriver`; the tenant scope is unchanged) and the record keeps it (`driver`). A capture is never

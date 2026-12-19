@@ -178,7 +178,11 @@ resume. That is a change to the tool's protocol, not made here.
 - **`nvsnap-gpu-suspend resume --clock-at <ns>`.** Before it thaws the GPU processes, the tool waits until
   the restored CLOCK_MONOTONIC reaches `<ns>`. It reads the restored clock as its own CLOCK_MONOTONIC,
   minus its own time namespace's monotonic offset, plus the one in `/proc/<pid>/timens_offsets` of a
-  restored pid, as CRIU's `timens_wait_dumped_clocks` does. It does not enter the time namespace.
+  restored pid, as CRIU's `timens_wait_dumped_clocks` does. On restore the agent enters the restored
+  root's time namespace by descriptor, so the two offsets cancel. This also applies without `--clock-at`.
+  Linux reports thread start times relative to the reader's boottime clock. Both the resume tool and
+  the control thread need the same clock to verify thread identity. Source rollback keeps the clock
+  that was used to write the suspend markers.
 - **`<ns>` comes from the agent.** It decodes the checkpoint's `timens` image (`crit decode`, as it
   already does for `pstree.img`). The image holds the dumped namespace's CLOCK_MONOTONIC and
   CLOCK_BOOTTIME at the moment the tasks were seized (`timens_note_seized`), not at the end of the dump.

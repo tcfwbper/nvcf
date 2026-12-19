@@ -323,6 +323,10 @@ type EntryRuntimeDir struct {
 // is the special-case rootfs upperdir; any other name is a user-data volume
 // (hostPath or emptyDir) addressed by its Kubernetes volume name.
 type VolumeMeta struct {
+	// CloneID is the consuming pod incarnation. It belongs only to this
+	// mount request, never to the captured manifest or logical volume name.
+	CloneID string `json:"-"`
+
 	Name      string `json:"name"`
 	MountPath string `json:"mount_path"`
 	Type      string `json:"type"` // "rootfs" | "hostPath" | "emptyDir"

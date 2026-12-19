@@ -262,11 +262,10 @@ func refusalBundle(v string) string {
 	return b
 }
 
-// namespaceUID is the UID of namespace ns, read from the API server and
-// never cached: a namespace recreated under the same name is another
-// namespace, with its own preflight.
+// namespaceUID uses the admission's namespace identity or a fresh read
+// outside admission. A recreated namespace needs its own preflight.
 func (a *Agent) namespaceUID(ctx context.Context, ns string) (string, error) {
-	n, err := a.kubeClient.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	n, err := a.namespaceView(ctx, ns)
 	if err != nil {
 		return "", err
 	}
@@ -289,7 +288,7 @@ func (a *Agent) namespaceUID(ctx context.Context, ns string) (string, error) {
 // changed only the workers, does not fall back either: a fallback leader
 // would keep its instance from ever capturing again.
 func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int, processConfig string) (webhook.CRIUFallback, bool) {
-	scope, err := a.criuGroupScopeFresh(ctx, ns)
+	scope, err := a.criuGroupScope(ctx, ns)
 	if err != nil {
 		// No scope means no trusted key for a seed or a refusal.
 		// Falling back unseeded also keeps this pod out of CRIU.
@@ -309,7 +308,6 @@ func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int
 			}
 			return webhook.CRIUFallback{}, false
 		}
-		a.nameRecordLater(key, ns)
 		nsUID := ""
 		if isRefusal(data) {
 			// Unread, the namespace is not taken for another: it falls
@@ -319,6 +317,15 @@ func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int
 			}
 		}
 		reason = criuFallbackReason(data, time.Now(), a.currentBundle(), nsUID)
+		// Never name or reconfigure a previous owner's record. Preserve a
+		// refusal that keeps gpushare off, even when no seed can be used.
+		if !a.admissionOwnerCurrent(ctx, ns) {
+			if reason == "" {
+				reason = webhook.FallbackScope
+			}
+			return webhook.CRIUFallback{Reason: reason}, true
+		}
+		a.nameRecordLater(key, ns)
 		if reason != "" && otherConfiguration(data, ordinal, processConfig, time.Now()) {
 			a.log.WithFields(logrus.Fields{"criuGroup": key, "state": data["state"]}).
 				Info("CRIU fallback: the record is of another process configuration; the pod's instance captures again")
@@ -341,6 +348,9 @@ func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int
 	// generation, or a read that fails starts the pod cold.
 	rec, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
 	if n := strconv.Itoa(ordinal); err == nil && rec.Data["rank."+n] == cachedirComplete && rec.Data["format."+n] == cachedirFormat && rec.Data["gen."+n] != "" {
+		if !a.admissionOwnerCurrent(ctx, ns) {
+			return fb, true
+		}
 		fb.Capture, fb.Generation = webhook.FallbackCaptureID(key, ordinal), rec.Data["gen."+n]
 	} else if err != nil && !apierrors.IsNotFound(err) {
 		a.log.WithError(err).WithField("criuGroup", key).Warn("CRIU fallback: cannot read the rank record; the pod starts without a capture")
@@ -452,7 +462,7 @@ func (a *Agent) podFallbackKey(ctx context.Context, pod *corev1.Pod) (key string
 	if err != nil || ordinal < 0 {
 		return "", 0, fmt.Errorf("the pod carries no rank: %q", pod.Annotations[modelvolume.CacheOrdinalAnnotation])
 	}
-	scope, err := a.criuGroupScopeFresh(ctx, pod.Namespace)
+	scope, err := a.criuGroupScope(ctx, pod.Namespace)
 	if err != nil {
 		return "", 0, err
 	}
@@ -1760,6 +1770,63 @@ func procRootForCachedir() string {
 	return "/proc"
 }
 
+type cachedirLauncher struct {
+	cwd string
+	env []corev1.EnvVar
+}
+
+func hasLaunchReferences(c *corev1.Container) bool {
+	return len(c.EnvFrom) > 0 || slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.ValueFrom != nil })
+}
+
+// The runtime retains the environment used at creation, including envFrom
+// keys, even after exec. Never infer their absence from surviving processes
+// or from today's contents of the Secret. The values stay local to the
+// path checks. A restarted container cannot vouch for its predecessor.
+func (a *Agent) cachedirLauncherPaths(ctx context.Context, pod *corev1.Pod, c *corev1.Container) ([]webhook.CachedirDenial, cachedirLauncher) {
+	if a.runtime != nil && hasLaunchReferences(c) {
+		statuses := slices.Concat(pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses)
+		for i := range statuses {
+			st := &statuses[i]
+			if st.Name != c.Name || st.RestartCount != 0 || st.LastTerminationState.Terminated != nil {
+				continue
+			}
+			_, id, ok := strings.Cut(st.ContainerID, "://")
+			if !ok || id == "" {
+				break
+			}
+			spec, err := a.runtime.ContainerSpec(ctx, id)
+			if err != nil || spec == nil || spec.Process == nil || !filepath.IsAbs(spec.Process.Cwd) {
+				break
+			}
+			if env, valid := cachedirLaunchEnv(spec.Process.Env); valid {
+				cwd := spec.Process.Cwd
+				return webhook.CachedirJudge(c.VolumeMounts, env, cwd), cachedirLauncher{cwd: cwd, env: env}
+			}
+			break
+		}
+	}
+	// The spec-only check refuses unresolved login paths, including
+	// unprefixed Secret imports when the runtime cannot attest the keys.
+	m := webhook.Mutator{Kube: a.kubeClient}
+	denied, env := m.CachedirLauncherPaths(ctx, pod.Namespace, c)
+	return denied, cachedirLauncher{cwd: c.WorkingDir, env: env}
+}
+
+func cachedirLaunchEnv(entries []string) ([]corev1.EnvVar, bool) {
+	env := make([]corev1.EnvVar, 0, len(entries))
+	seen := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok || key == "" || seen[key] {
+			return nil, false
+		}
+		seen[key] = true
+		env = append(env, corev1.EnvVar{Name: key, Value: value})
+	}
+	return env, len(env) != 0
+}
+
 // cachedirDenials judges the pod's cachedir env (webhook.CachedirJudge):
 // as the spec sets it, and as each process of the pod that has the
 // cachedir mounted runs with it, already expanded (Secret, ConfigMap and
@@ -1777,40 +1844,45 @@ func procRootForCachedir() string {
 // seen, an init container that has run included. A pod the API cannot be
 // asked about now is errCachedirRetry: neither judged nor denied.
 func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) ([]webhook.CachedirDenial, error) {
+	return a.volumeDenials(ctx, pod, webhook.CacheDirVolumeName)
+}
+
+// The webhook judges paths relative to CacheDirVolumeName. The real
+// emptyDir name must still match mountinfo when checking a process root.
+func (a *Agent) volumeDenials(ctx context.Context, pod *corev1.Pod, volume string) ([]webhook.CachedirDenial, error) {
 	out := webhook.CachedirEnvDenied(pod)
-	type launcher struct {
-		cwd string
-		env []corev1.EnvVar
-	}
-	launchers := map[string]launcher{}
-	m := webhook.Mutator{Kube: a.kubeClient}
+	launchers := map[string]cachedirLauncher{}
+	mounted := map[string]*corev1.Container{}
 	unseen := map[string]bool{}
 	for _, cs := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
 		for i := range cs {
 			c := &cs[i]
 			if len(webhook.CachedirMounts(c)) > 0 {
-				unseen[c.Name] = len(c.EnvFrom) > 0 || slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.ValueFrom != nil })
-				denied, paths := m.CachedirLauncherPaths(ctx, pod.Namespace, c)
-				launchers[c.Name] = launcher{cwd: c.WorkingDir, env: paths}
-				if unseen[c.Name] {
-					out = append(out, denied...)
-				}
+				unseen[c.Name] = hasLaunchReferences(c)
+				mounted[c.Name] = c
 			}
 		}
 	}
 	if len(unseen) == 0 {
 		return out, nil
 	}
-	vol := slices.IndexFunc(pod.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == webhook.CacheDirVolumeName })
+	vol := slices.IndexFunc(pod.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == volume })
 	if vol < 0 || pod.Spec.Volumes[vol].EmptyDir == nil || pod.Spec.Volumes[vol].EmptyDir.Medium != corev1.StorageMediumDefault {
 		return append(out, webhook.CachedirDenial{Name: "(the cachedir's mounts cannot be told apart)", Path: "."}), nil
 	}
 	live, err := a.kubeClient.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	switch {
-	case apierrors.IsNotFound(err) || err == nil && live.UID != pod.UID:
+	case apierrors.IsNotFound(err) || err == nil && (live.UID != pod.UID || live.DeletionTimestamp != nil):
 		return append(out, webhook.CachedirDenial{Name: "(the pod is gone or replaced)", Path: "."}), nil
 	case err != nil:
 		return nil, fmt.Errorf("%w: read the pod's containers: %w", errCachedirRetry, err)
+	}
+	for name, c := range mounted {
+		denied, start := a.cachedirLauncherPaths(ctx, live, c)
+		launchers[name] = start
+		if unseen[name] {
+			out = append(out, denied...)
+		}
 	}
 	ids := map[string]string{} // container id: name
 	sts := slices.Concat(live.Status.InitContainerStatuses, live.Status.ContainerStatuses)
@@ -1841,7 +1913,7 @@ func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) ([]webhook
 				name = n
 			}
 		}
-		mounts, cacheIDs, err := processMounts(dir, uid)
+		mounts, cacheIDs, err := processMounts(dir, uid, volume)
 		switch {
 		case ended(err):
 			continue
@@ -1928,13 +2000,14 @@ func ended(err error) bool {
 // of the pod with uid (its source the volume's directory or one under it)
 // as the cachedir volume at its subtree, and every other mount as another
 // volume, so the deepest mount holding a path decides where it lands.
-// cacheIDs holds the mount IDs of those cachedir mounts, including subpaths.
-func processMounts(dir, uid string) (mounts []corev1.VolumeMount, cacheIDs map[string]bool, err error) {
+// cacheIDs contains every cachedir mount, including subpaths. A true
+// value identifies the whole NSCold volume mounted at its expected root.
+func processMounts(dir, uid, volume string) (mounts []corev1.VolumeMount, cacheIDs map[string]bool, err error) {
 	b, err := os.ReadFile(filepath.Join(dir, "mountinfo")) //nolint:gosec // a /proc entry of the node
 	if err != nil {
 		return nil, nil, err
 	}
-	want := "/" + uid + "/volumes/kubernetes.io~empty-dir/" + webhook.CacheDirVolumeName
+	want := "/" + uid + "/volumes/kubernetes.io~empty-dir/" + volume
 	for _, e := range parseMountinfo(string(b)) {
 		vm := corev1.VolumeMount{Name: "(other)", MountPath: e.MountPoint}
 		if _, sub, ok := strings.Cut(e.Root+"/", want+"/"); ok {
@@ -1942,7 +2015,7 @@ func processMounts(dir, uid string) (mounts []corev1.VolumeMount, cacheIDs map[s
 			if cacheIDs == nil {
 				cacheIDs = make(map[string]bool)
 			}
-			cacheIDs[e.ID] = true
+			cacheIDs[e.ID] = volume == webhook.NSColdVolumeName && vm.MountPath == webhook.NSColdRoot && vm.SubPath == ""
 		}
 		mounts = append(mounts, vm)
 	}
@@ -1985,9 +2058,17 @@ func cachedirCredentialAlias(dir, cwd string, mounts []corev1.VolumeMount, cache
 				// Join would collapse link/.. before the kernel follows link.
 				p = cwd + "/" + p
 			}
+			// A direct, excluded login file can coexist with the NSCold
+			// compile cache. No component may redirect to a captured file.
+			rel, under := strings.CutPrefix(p, webhook.NSColdRoot+"/")
+			excluded := under && filepath.Clean(p) == p && cachedirlayout.CredentialFile(rel)
+			resolve := uint64(unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS)
+			if excluded {
+				resolve |= unix.RESOLVE_NO_SYMLINKS
+			}
 			fd, err := unix.Openat2(root, p, &unix.OpenHow{
 				Flags:   unix.O_PATH | unix.O_CLOEXEC,
-				Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
+				Resolve: resolve,
 			})
 			if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
 				continue // no credential file exists here
@@ -1998,7 +2079,10 @@ func cachedirCredentialAlias(dir, cwd string, mounts []corev1.VolumeMount, cache
 			var st unix.Statx_t
 			err = unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID, &st)
 			_ = unix.Close(fd)
-			if err != nil || st.Mask&unix.STATX_MNT_ID == 0 || cacheIDs[strconv.FormatUint(st.Mnt_id, 10)] {
+			if err != nil || st.Mask&unix.STATX_MNT_ID == 0 {
+				return key
+			}
+			if fullCold, inCache := cacheIDs[strconv.FormatUint(st.Mnt_id, 10)]; inCache && (!fullCold || !excluded) {
 				return key
 			}
 		}

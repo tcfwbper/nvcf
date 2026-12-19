@@ -159,7 +159,7 @@ func TestModelCacheJudgesAtStartByTheKeysRecordedRule(t *testing.T) {
 	key := keyOf(pod)
 	gen := legacyGeneration(t, a.c.store, key, variesRefused()["another artifact's directory"])
 	ruleZero(t, gen)
-	d, ok := webhook.ResolveModelCacheDownload(context.Background(), nil, pod, 0)
+	d, ok := webhook.ResolveModelCacheDownload(context.Background(), testCacheTenants{}, pod, 0)
 	if !ok || !d.VariesByPod || d.ModelDir == "" {
 		t.Fatalf("fixture: resolved %v, varies %v, model dir %q", ok, d.VariesByPod, d.ModelDir)
 	}
@@ -201,7 +201,7 @@ func TestModelCacheRetriesAStartJudgingAfterAnIOError(t *testing.T) {
 	key := keyOf(pod)
 	gen := legacyGeneration(t, a.c.store, key, under("model_v1", fullTree()))
 	ruleZero(t, gen)
-	d, ok := webhook.ResolveModelCacheDownload(context.Background(), nil, pod, 0)
+	d, ok := webhook.ResolveModelCacheDownload(context.Background(), testCacheTenants{}, pod, 0)
 	if !ok {
 		t.Fatal("fixture is not a cache download")
 	}

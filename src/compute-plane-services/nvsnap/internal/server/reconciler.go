@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -43,6 +44,7 @@ import (
 // The CRIU path doesn't need this because CRIU checkpoints are created
 // via the server's own /checkpoint API, which writes the DB row directly.
 type Reconciler struct {
+	manifestMu *sync.RWMutex
 	KubeClient kubernetes.Interface
 	Catalog    *db.DB
 	Namespace  string        // nvsnap-system; where capture CMs live
@@ -85,6 +87,12 @@ func (r *Reconciler) Run(ctx context.Context) {
 // an error for duplicates; we treat it as no-op).
 func (r *Reconciler) reconcileOnce(ctx context.Context) {
 	r.Elections.reconcile(ctx)
+	// Finish ingesting this snapshot before a delete can remove both
+	// the source manifest and its row. Ignore terminating manifests.
+	if r.manifestMu != nil {
+		r.manifestMu.RLock()
+		defer r.manifestMu.RUnlock()
+	}
 	selector := fmt.Sprintf("%s=%s", checkpointstore.CMLabelKind, checkpointstore.CMLabelKindCapture)
 	cms, err := r.KubeClient.CoreV1().ConfigMaps(r.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
 	if err != nil {
@@ -93,7 +101,7 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) {
 	}
 	ingested := 0
 	for i := range cms.Items {
-		if r.ingestCM(&cms.Items[i]) {
+		if cms.Items[i].DeletionTimestamp == nil && r.ingestCM(&cms.Items[i]) {
 			ingested++
 		}
 	}

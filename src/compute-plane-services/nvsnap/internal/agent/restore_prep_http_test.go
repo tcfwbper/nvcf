@@ -74,10 +74,11 @@ func httpHarness(t *testing.T, fp preparer) (url string, agent *Agent, stop func
 	a.prepJobs = NewPrepJobManager(fp, nil)
 	// The pods the tests name run in the namespace their captures came from.
 	a.kubeClient = fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns", UID: "ns-uid"}},
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p1", UID: "pod-http-1"}},
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p2", UID: "pod-clean-http"}},
 	)
-	a.captureBackend = scopedBackend{ns: "ns"}
+	a.captureBackend = scopedBackend{ns: "ns", uid: "ns-uid"}
 	router := mux.NewRouter()
 	router.HandleFunc("/v1/restore/prep", a.startRestorePrepHandler).Methods("POST")
 	router.HandleFunc("/v1/restore/prep/{pod-uid}", a.statusRestorePrepHandler).Methods("GET")

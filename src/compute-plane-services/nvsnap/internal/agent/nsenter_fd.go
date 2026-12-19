@@ -19,7 +19,7 @@ import (
 )
 
 // nsKinds are the namespaces nsenter can enter by file, by its flag.
-var nsKinds = map[string]string{"mnt": "--mount", "pid": "--pid", "net": "--net", "ipc": "--ipc", "uts": "--uts"}
+var nsKinds = map[string]string{"mnt": "--mount", "pid": "--pid", "net": "--net", "ipc": "--ipc", "uts": "--uts", "time": "--time"}
 
 // nsenterByFD opens host pid's namespaces of the given kinds (and, with
 // rootAndWD, its root and working directory), checks the process, and

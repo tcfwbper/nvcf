@@ -19,20 +19,26 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	"github.com/gorilla/mux"
 	"go.opentelemetry.io/otel/attribute"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/objectstore"
@@ -64,13 +70,18 @@ func (a *Agent) replicateHandler(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotImplemented, codeUnavailable, report.Msg("replication not enabled on this agent"))
 		return
 	}
+	namespace := r.URL.Query().Get("namespace")
+	if namespace != "" && len(validation.IsDNS1123Label(namespace)) != 0 {
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("invalid destination namespace"))
+		return
+	}
 	// NOTE: no synchronous "already committed → 409" short-circuit here.
 	// The chain Stat used to gate this on L1 (local hostPath cache),
 	// which made a replicate that failed at L2 (the rox PVC restore
 	// actually mounts) report "already committed" forever and never
 	// self-heal. The authoritative L2 idempotency check now lives in
 	// ReplicateFromObjectStore (StatInNamespace against rox-<hash> in the
-	// source namespace), which returns nil fast when L2 is truly
+	// destination namespace), which returns nil fast when L2 is truly
 	// present and otherwise re-promotes. The handler just kicks it off.
 	// Fast reachability check so we can 404 synchronously instead of
 	// accepting a pull that will never find bytes.
@@ -83,16 +94,13 @@ func (a *Agent) replicateHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	go func() {
-		if err := a.ReplicateFromObjectStore(context.Background(), hash); err != nil {
+		if err := a.pullReplica(context.Background(), hash, namespace, false); err != nil {
 			a.log.WithError(err).WithField("hash", hash).Warn("background replicate from object store failed")
 		}
 	}()
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = w.Write([]byte("replication started; poll pvc_promote_state for readiness\n"))
 }
-
-// objectStoreDownloadConcurrency is the number of parallel object GETs during a pull.
-const objectStoreDownloadConcurrency = 8
 
 // ReplicateFromObjectStore is the cross-cluster pull-through: given a content hash,
 // it probes the home + peer buckets for that capture, downloads its tree +
@@ -106,6 +114,77 @@ const objectStoreDownloadConcurrency = 8
 // Returns checkpointstore.ErrNotFound if no configured bucket holds the hash.
 // Idempotent: if the hash is already committed locally, returns nil fast.
 func (a *Agent) ReplicateFromObjectStore(ctx context.Context, hash string) error {
+	return a.pullReplica(ctx, hash, "", false)
+}
+
+// A remote UID belongs to a different cluster. Authority comes from the
+// recorded tenant or, when neither side has a tenant, the function version.
+// The local copy is bound to a particular live namespace UID before use.
+func (a *Agent) replicaDestination(ctx context.Context, m checkpointstore.Manifest, requested string) (checkpointstore.FilesystemScope, error) {
+	var none checkpointstore.FilesystemScope
+	meta := m.SourcePodMeta
+	source := meta[checkpointstore.SourceNamespaceMetaKey]
+	if (m.CaptureMethod != "cachedir" && m.CaptureMethod != "rootfs") || meta[checkpointstore.SourceNamespaceUIDMetaKey] == "" || len(validation.IsDNS1123Label(source)) != 0 {
+		return none, errors.New("replica has no filesystem source identity")
+	}
+	tenant, fn := meta[checkpointstore.SourceTenantMetaKey], meta[checkpointstore.SourceFunctionMetaKey]
+	authorized := func(d checkpointstore.FilesystemScope) bool {
+		return d.UID != "" && tenant == d.Tenant && (tenant != "" || fn != "" && fn == d.Function)
+	}
+	// Keep the existing same-name fast path. Never redirect an explicit
+	// request to a different namespace, even if another would qualify.
+	name := requested
+	if name == "" {
+		name = source
+	}
+	dest, err := a.filesystemScope(ctx, name)
+	if err != nil && (requested != "" || !apierrors.IsNotFound(err)) {
+		return none, fmt.Errorf("read replica destination: %w", err)
+	}
+	if authorized(dest) {
+		return dest, nil
+	}
+	if requested != "" {
+		return none, errors.New("replica destination is not authorized")
+	}
+	// Deployments generate new names. Restrict discovery to the captured
+	// function (both label spellings), or the tenant for tenant-only records.
+	var selectors []labels.Set
+	if fn != "" {
+		selectors = []labels.Set{{"function-version-id": fn}, {"FUNCTION_VERSION_ID": fn}}
+	} else if key := a.config.TenantLabel; key != "" {
+		if value, ok := strings.CutPrefix(tenant, "tenant:"+key+"="); ok && value != "" {
+			selectors = []labels.Set{{key: value}}
+		}
+	}
+	var match checkpointstore.FilesystemScope
+	for _, set := range selectors {
+		sel, err := labels.ValidatedSelectorFromSet(set)
+		if err != nil {
+			return none, errors.New("invalid replica identity label")
+		}
+		namespaces, err := a.kubeClient.CoreV1().Namespaces().List(ctx, metav1.ListOptions{LabelSelector: sel.String()})
+		if err != nil {
+			return none, fmt.Errorf("discover replica destination: %w", err)
+		}
+		for i := range namespaces.Items {
+			d := checkpointstore.NewFilesystemScope(&namespaces.Items[i], a.config.TenantLabel)
+			if !authorized(d) || fn != "" && d.Function != fn {
+				continue
+			}
+			if match.UID != "" && match != d {
+				return none, errors.New("multiple replica destinations, specify a namespace")
+			}
+			match = d
+		}
+	}
+	if match.UID == "" {
+		return none, errors.New("no authorized replica destination")
+	}
+	return match, nil
+}
+
+func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, automatic bool) error {
 	if a.objectStoreHome == nil {
 		return errors.New("ReplicateFromObjectStore: replication not enabled")
 	}
@@ -121,7 +200,7 @@ func (a *Agent) ReplicateFromObjectStore(ctx context.Context, hash string) error
 
 	log := a.log.WithField("hash", hash)
 
-	// Probe home first, then peers, for "<hash>/manifest.json".
+	// Probe home first, then peers, for the replica commit.
 	src, err := a.probeBucketsForHash(ctx, hash)
 	if err != nil {
 		return err
@@ -135,17 +214,26 @@ func (a *Agent) ReplicateFromObjectStore(ctx context.Context, hash string) error
 	// rox PVC, so a replicate that committed L1 but failed at L2 (e.g. a
 	// transient mount-holder ImagePullBackOff) must NOT report "already
 	// committed" — that's the permanent stuck state this guards against.
-	// The rox PVC lives in the source pod's namespace (targetNamespace,
-	// nvsnap#82), which we learn from the pulled manifest, so fetch just
-	// the manifest first before committing to the full tree download.
-	mfManifest, err := a.fetchManifest(ctx, src, hash)
+	// Resolve the authorized destination before checking its rox PVC
+	// or committing to the full tree download.
+	commit, err := fetchReplica(ctx, src, hash)
 	if err != nil {
 		return fmt.Errorf("fetch manifest: %w", err)
 	}
-	roxNS := mfManifest.SourcePodMeta["namespace"]
+	manifest := commit.Manifest
+	// Gate exactly the generation we will consume, even if a concurrent
+	// re-upload replaces the commit during a poll.
+	if automatic && !a.captureIsCompatible(manifest.SourcePodMeta, log) {
+		return nil
+	}
+	dest, err := a.replicaDestination(ctx, manifest, namespace)
+	if err != nil {
+		return err
+	}
+	roxNS := dest.Namespace
 	if l2, ok := a.l2Backend.(interface {
 		StatInNamespace(context.Context, string, string) (checkpointstore.Manifest, error)
-	}); ok && roxNS != "" {
+	}); ok {
 		if _, serr := l2.StatInNamespace(ctx, hash, roxNS); serr == nil {
 			log.WithField("namespace", roxNS).Info("ReplicateFromObjectStore: L2 rox PVC already present; nothing to do")
 			return nil
@@ -156,24 +244,31 @@ func (a *Agent) ReplicateFromObjectStore(ctx context.Context, hash string) error
 	log.Info("ReplicateFromObjectStore: capture found, pulling")
 	start := time.Now()
 
-	// Download the whole "<hash>/" prefix into a staging dir.
+	// Concurrent pulls must never clean up one another's staging directories.
 	cacheRoot := a.config.RootfsCapture.CacheDir
 	if cacheRoot == "" {
 		return errors.New("ReplicateFromObjectStore: RootfsCapture.CacheDir empty")
 	}
-	staging := filepath.Join(cacheRoot, ".pull", hash)
-	if rmErr := os.RemoveAll(staging); rmErr != nil {
-		return fmt.Errorf("clean staging: %w", rmErr)
-	}
-	if mkErr := os.MkdirAll(staging, 0o755); mkErr != nil {
+	parent := filepath.Join(cacheRoot, ".pull")
+	if mkErr := os.MkdirAll(parent, 0o755); mkErr != nil {
 		return fmt.Errorf("mkdir staging: %w", mkErr)
 	}
-	defer func() { _ = os.RemoveAll(staging) }()
-
-	bytes, manifest, err := a.downloadCapture(ctx, src, hash, staging)
+	staging, err := os.MkdirTemp(parent, hash+"-")
 	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(staging) }()
+	root, err := os.OpenRoot(staging)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	if err = commit.transfer(ctx, func(ctx context.Context, key string, f *replicaFile) error {
+		return downloadOneObject(ctx, src, key, root, *f)
+	}); err != nil {
 		return fmt.Errorf("download capture: %w", err)
 	}
+	bytes := manifest.TotalSizeBytes
 
 	// Replay the commit. The downloaded tree lives at <staging>/tree;
 	// hand it to the backend as a single rootfs source rooted at the
@@ -184,9 +279,22 @@ func (a *Agent) ReplicateFromObjectStore(ctx context.Context, hash string) error
 	if fi, statErr := os.Stat(treeDir); statErr != nil || !fi.IsDir() {
 		return fmt.Errorf("pulled capture missing tree/ dir at %s", treeDir)
 	}
-	// CapturedOnNodes from the source cluster are meaningless here — the
-	// L2 rox PVC is RWX (any node). Empty = "any node" to the webhook.
-	manifest.CapturedOnNodes = nil
+	// The download may have outlived the destination namespace.
+	current, err := a.filesystemScope(ctx, roxNS)
+	if err != nil {
+		return fmt.Errorf("recheck replica destination: %w", err)
+	}
+	if current != dest || a.config.NodeName == "" {
+		return errors.New("replica destination changed or importing node unknown")
+	}
+	manifest.SourcePodMeta = maps.Clone(manifest.SourcePodMeta)
+	for _, k := range replicaScopeKeys {
+		manifest.SourcePodMeta["replica_origin_"+k] = manifest.SourcePodMeta[k]
+	}
+	dest.Stamp(manifest.SourcePodMeta)
+	// Register only this node for L1 fallback and retirement. L2 mounts
+	// do not use L1 node affinity.
+	manifest.CapturedOnNodes = []string{a.config.NodeName}
 	sources := []checkpointstore.CaptureSource{{
 		Kind:       checkpointstore.SourceKindRootfs,
 		SrcPath:    treeDir,
@@ -209,17 +317,17 @@ func (a *Agent) ReplicateFromObjectStore(ctx context.Context, hash string) error
 	// Pull-through cache: if pulled from a peer, also land in home so the
 	// next local restore reads home, not cross-cluster. Best-effort.
 	if src.Name() != a.objectStoreHome.Name() {
-		if err := a.UploadCaptureToObjectStore(ctx, hash); err != nil {
+		if err := a.publishReplica(ctx, hash, root, commit); err != nil {
 			log.WithError(err).Warn("ReplicateFromObjectStore: cache-to-home failed (non-fatal)")
 		}
 	}
 	return nil
 }
 
-// probeBucketsForHash HEADs "<hash>/manifest.json" across home then peers and
+// probeBucketsForHash HEADs the replica commit across home then peers and
 // returns the first bucket that has it, or checkpointstore.ErrNotFound.
 func (a *Agent) probeBucketsForHash(ctx context.Context, hash string) (objectstore.Bucket, error) {
-	key := hash + "/manifest.json"
+	key := hash + replicaKey
 	buckets := append([]objectstore.Bucket{a.objectStoreHome}, a.objectStorePeers...)
 	for _, b := range buckets {
 		_, err := b.Head(ctx, key)
@@ -234,108 +342,35 @@ func (a *Agent) probeBucketsForHash(ctx context.Context, hash string) (objectsto
 	return nil, checkpointstore.ErrNotFound
 }
 
-// fetchManifest GETs just "<hash>/manifest.json" from src and parses it.
-// Used by the L2 idempotency check to learn the source pod's namespace
-// (where the rox PVC lives) before committing to the full tree download.
-func (a *Agent) fetchManifest(ctx context.Context, src objectstore.Bucket, hash string) (checkpointstore.Manifest, error) {
-	r, err := src.Get(ctx, hash+"/manifest.json")
+// Pin one immutable generation for the whole pull. Never infer a complete
+// file inventory by listing a bucket while other writers are uploading.
+func fetchReplica(ctx context.Context, src objectstore.Bucket, hash string) (replicaCommit, error) {
+	var c replicaCommit
+	r, err := src.Get(ctx, hash+replicaKey)
 	if err != nil {
-		return checkpointstore.Manifest{}, err
+		return c, err
 	}
 	defer func() { _ = r.Close() }()
-	var m checkpointstore.Manifest
-	if err := json.NewDecoder(r).Decode(&m); err != nil {
-		return checkpointstore.Manifest{}, fmt.Errorf("decode manifest: %w", err)
-	}
-	return m, nil
-}
-
-// downloadCapture lists "<hash>/" in src and downloads every object into
-// staging (stripping the "<hash>/" key prefix so files land at their tree
-// paths). Returns total bytes and the parsed manifest.
-func (a *Agent) downloadCapture(ctx context.Context, src objectstore.Bucket, hash, staging string) (int64, checkpointstore.Manifest, error) {
-	prefix := hash + "/"
-	objs, err := src.List(ctx, prefix)
+	data, err := io.ReadAll(io.LimitReader(r, maxReplicaRecord+1))
 	if err != nil {
-		return 0, checkpointstore.Manifest{}, err
+		return c, err
 	}
-	if len(objs) == 0 {
-		return 0, checkpointstore.Manifest{}, checkpointstore.ErrNotFound
+	if len(data) > maxReplicaRecord {
+		return c, errors.New("replica commit too large")
 	}
-
-	// Every key must name a file inside the staging tree: the bucket is
-	// written by other clusters, and this agent writes as root.
-	var total int64
-	jobs := make(chan objectstore.ObjectInfo, len(objs))
-	for _, o := range objs {
-		rel := strings.TrimPrefix(o.Key, prefix)
-		if rel != "" && !checkpointstore.SafeSubpath(filepath.FromSlash(rel)) {
-			return 0, checkpointstore.Manifest{}, fmt.Errorf("object key %q escapes the capture", o.Key)
-		}
-		jobs <- o
-		total += o.Size
+	if decodeErr := json.Unmarshal(data, &c); decodeErr != nil {
+		return c, decodeErr
 	}
-	close(jobs)
-
-	// Every file is created beneath the staging root, exclusively and
-	// without following a symlink.
-	root, err := os.OpenRoot(staging)
-	if err != nil {
-		return 0, checkpointstore.Manifest{}, fmt.Errorf("open staging: %w", err)
-	}
-	defer func() { _ = root.Close() }()
-
-	dctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	errs := make(chan error, objectStoreDownloadConcurrency)
-	var wg sync.WaitGroup
-	for i := 0; i < objectStoreDownloadConcurrency; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for o := range jobs {
-				if dctx.Err() != nil {
-					return
-				}
-				rel := strings.TrimPrefix(o.Key, prefix)
-				if rel == "" {
-					continue
-				}
-				if dErr := a.downloadOneObject(dctx, src, o.Key, root, filepath.FromSlash(rel)); dErr != nil {
-					select {
-					case errs <- dErr:
-						cancel()
-					default:
-					}
-					return
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	if dlErr := <-errs; dlErr != nil {
-		return 0, checkpointstore.Manifest{}, dlErr
-	}
-
-	// Parse the manifest we just downloaded.
-	mf, err := os.Open(filepath.Join(staging, "manifest.json"))
-	if err != nil {
-		return 0, checkpointstore.Manifest{}, fmt.Errorf("open pulled manifest: %w", err)
-	}
-	defer func() { _ = mf.Close() }()
-	var m checkpointstore.Manifest
-	if err := json.NewDecoder(mf).Decode(&m); err != nil {
-		return 0, checkpointstore.Manifest{}, fmt.Errorf("decode pulled manifest: %w", err)
-	}
-	return total, m, nil
+	err = c.validate(hash)
+	return c, err
 }
 
 // downloadOneObject GETs key from src and writes it to rel beneath root
 // (creating parent dirs). The file is created exclusively and without
 // following a symlink. The write is direct (no temp+rename) — the whole
 // staging dir is removed on any error by the caller.
-func (a *Agent) downloadOneObject(ctx context.Context, src objectstore.Bucket, key string, root *os.Root, rel string) error {
+func downloadOneObject(ctx context.Context, src objectstore.Bucket, key string, root *os.Root, file replicaFile) error {
+	rel := filepath.FromSlash(file.Path)
 	if err := root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
 		return fmt.Errorf("mkdir for %s: %w", rel, err)
 	}
@@ -348,9 +383,17 @@ func (a *Agent) downloadOneObject(ctx context.Context, src objectstore.Bucket, k
 	if err != nil {
 		return fmt.Errorf("create %s: %w", rel, err)
 	}
-	if _, err := io.Copy(f, r); err != nil {
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(r, file.Size+1))
+	if err != nil {
 		_ = f.Close()
 		return fmt.Errorf("write %s: %w", rel, err)
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if n != file.Size || hex.EncodeToString(h.Sum(nil)) != file.SHA256 {
+		return fmt.Errorf("replica integrity failure: %s", key)
+	}
+	return nil
 }

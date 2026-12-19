@@ -49,8 +49,8 @@ func warmFixtureGen(t *testing.T, c *ModelVolumeController, node string, ordinal
 	t.Helper()
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("omni-worker-%d", ordinal), Namespace: "sr-warm", UID: types.UID(fmt.Sprintf("warm-%s-%d", node, ordinal)),
-			Labels: map[string]string{modelvolume.IdentityLabel: modelvolume.Key(mvURI), modelvolume.RoleLabel: "reader", modelvolume.CacheKeyLabel: modelvolume.Key("cache://abc123")},
-			Annotations: map[string]string{modelvolume.IdentityAnnotation: mvURI, cacheURIAnnotation: "cache://abc123", cacheVolumeAnnotation: "nvsnap-cachedir", cacheSubpathAnnotation: "cache",
+			Labels: map[string]string{modelvolume.IdentityLabel: modelvolume.Key(mvURI), modelvolume.RoleLabel: "reader", modelvolume.CacheKeyLabel: modelvolume.Key(testCacheURI)},
+			Annotations: map[string]string{modelvolume.IdentityAnnotation: mvURI, cacheURIAnnotation: testCacheURI, cacheVolumeAnnotation: "nvsnap-cachedir", cacheSubpathAnnotation: "cache",
 				modelvolume.CacheOrdinalAnnotation: strconv.Itoa(ordinal), modelvolume.CacheGroupSizeAnnotation: strconv.Itoa(group), modelvolume.CacheSeedGenerationAnnotation: seedGen}},
 		Spec:   corev1.PodSpec{NodeName: node, Volumes: cacheDirVolumes},
 		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
@@ -67,8 +67,8 @@ func completeSet(t *testing.T, c *ModelVolumeController, age time.Duration) *cor
 	t.Helper()
 	pv := &corev1.PersistentVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: "pv-set-g1", CreationTimestamp: metav1.NewTime(time.Now().Add(-age)),
-			Labels:      map[string]string{modelvolume.CacheLabel: modelvolume.Key("cache://abc123"), modelvolume.CompleteLabel: "true", "app.kubernetes.io/managed-by": "nvsnap"},
-			Annotations: map[string]string{modelvolume.IdentityAnnotation: "cache://abc123"}},
+			Labels:      map[string]string{modelvolume.CacheLabel: modelvolume.Key(testCacheURI), modelvolume.CompleteLabel: "true", "app.kubernetes.io/managed-by": "nvsnap"},
+			Annotations: map[string]string{modelvolume.IdentityAnnotation: testCacheURI}},
 		Spec: corev1.PersistentVolumeSpec{Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("2Gi")},
 			PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
 			PersistentVolumeSource:        corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: "nvmesh-csi.excelero.com", VolumeHandle: "c:g1:v"}}},
@@ -142,7 +142,7 @@ func TestModelVolumeController_WarmDeltaRefreshesSet(t *testing.T) {
 	// re-delivers the pods every 30 s until that holds. Re-deliver them
 	// here the same way instead of depending on goroutine ordering.
 	waitUntil(t, "generation 2 complete", func() bool {
-		st, _ := cache.Lookup(ctx, "cache://abc123")
+		st, _ := cache.Lookup(ctx, testCacheURI)
 		if st.Complete && st.Generation == 2 {
 			return true
 		}
@@ -160,8 +160,8 @@ func TestModelVolumeController_WarmDeltaRefreshesSet(t *testing.T) {
 	if a1[modelvolume.CacheRankDeltaAnnotation] != "" || a1[modelvolume.CacheRankReadyAnnotation] != "true" {
 		t.Errorf("rank 1 has no delta but is ready: %v", a1)
 	}
-	st, _ := cache.Lookup(ctx, "cache://abc123")
-	claim := cache.Cfg.GenerationClaimName("cache://abc123", 2)
+	st, _ := cache.Lookup(ctx, testCacheURI)
+	claim := cache.Cfg.GenerationClaimName(testCacheURI, 2)
 	if st.PrimaryPV != "pv-"+claim {
 		t.Errorf("Lookup serves generation 2 at pv-%s, got %s", claim, st.PrimaryPV)
 	}
@@ -192,7 +192,7 @@ func TestModelVolumeController_RefreshRespectsCooldown(t *testing.T) {
 	c.Handle(ctx, r0)
 	waitUntil(t, "delta stamped", func() bool { return podAnn(t, kc, r0)[modelvolume.CacheRankDeltaAnnotation] == "true" })
 	time.Sleep(50 * time.Millisecond)
-	if st, _ := cache.Lookup(ctx, "cache://abc123"); st.Generation != 1 {
+	if st, _ := cache.Lookup(ctx, testCacheURI); st.Generation != 1 {
 		t.Errorf("no new generation inside the cooldown, got %d", st.Generation)
 	}
 	if claims, _ := kc.CoreV1().PersistentVolumeClaims("nvsnap-system").List(ctx, metav1.ListOptions{}); len(claims.Items) != 0 {
@@ -215,8 +215,8 @@ func TestModelVolumeController_RefreshLoopGuard(t *testing.T) {
 	c.deltaScan = func(string, time.Time) (int, int64, string, bool, error) { return 2, 2, "fp-same", true, nil }
 	r0 := warmFixtureGen(t, c, "node-a", 0, 1, "2")
 	c.Handle(ctx, r0)
-	waitUntil(t, "set marked stable", func() bool { st, _ := cache.Lookup(ctx, "cache://abc123"); return st.RefreshStable })
-	if st, _ := cache.Lookup(ctx, "cache://abc123"); st.Generation != 2 {
+	waitUntil(t, "set marked stable", func() bool { st, _ := cache.Lookup(ctx, testCacheURI); return st.RefreshStable })
+	if st, _ := cache.Lookup(ctx, testCacheURI); st.Generation != 2 {
 		t.Errorf("no generation 3 for a repeated delta, got %d", st.Generation)
 	}
 	// A later delta on a stable set changes nothing.
@@ -343,7 +343,7 @@ func TestModelVolumeController_RefreshOnlyFromServingGeneration(t *testing.T) {
 	c.Handle(ctx, old)
 	waitUntil(t, "old rank delta stamped", func() bool { return podAnn(t, kc, old)[modelvolume.CacheRankDeltaAnnotation] == "true" })
 	time.Sleep(50 * time.Millisecond)
-	if st, _ := cache.Lookup(ctx, "cache://abc123"); st.Generation != 2 {
+	if st, _ := cache.Lookup(ctx, testCacheURI); st.Generation != 2 {
 		t.Fatalf("a generation-1 rank must not refresh a generation-2 set, got %d", st.Generation)
 	}
 	if err := kc.CoreV1().Pods("sr-warm").Delete(ctx, old.Name, metav1.DeleteOptions{}); err != nil {
@@ -352,5 +352,5 @@ func TestModelVolumeController_RefreshOnlyFromServingGeneration(t *testing.T) {
 	c.deltaScan = func(string, time.Time) (int, int64, string, bool, error) { return 2, 2, "fp-new", true, nil }
 	cur := warmFixtureGen(t, c, "node-a", 0, 1, "2")
 	c.Handle(ctx, cur)
-	waitUntil(t, "generation 3 complete", func() bool { st, _ := cache.Lookup(ctx, "cache://abc123"); return st.Generation == 3 })
+	waitUntil(t, "generation 3 complete", func() bool { st, _ := cache.Lookup(ctx, testCacheURI); return st.Generation == 3 })
 }

@@ -37,12 +37,12 @@ limitations under the License.
 //
 // Reading config:
 //
-//	NVSNAP_POD_UID         (required) downward API: metadata.uid
+//	NVSNAP_POD_UID         (required) admission overlay key
 //	NVSNAP_RESTORE_HASH    (required) full sha256 of the capture
 //	NVSNAP_AGENT_URL       (required) e.g. http://$(HOST_IP):8081
-//	NVSNAP_AGENT_TOKEN     (optional) bearer token for the agent API (GH #486);
-//	                       empty sends no header, which is correct while the
-//	                       agent still runs with auth disabled
+//	NVSNAP_PREP_TOKEN      (optional) admission credential for this prep job
+//	NVSNAP_PREP_NAME       pod name from the downward API
+//	NVSNAP_PREP_UID        pod UID from the downward API
 //	NVSNAP_CAPTURE_NODE    (optional) where capture data lives; empty=this node
 //	NVSNAP_PREP_MOUNTS     (required) JSON-encoded []VolumeMeta from the manifest
 //	NVSNAP_PREP_DEADLINE   (optional) duration; default 15m
@@ -55,6 +55,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -81,6 +82,11 @@ type prepStatus struct {
 	} `json:"failures,omitempty"`
 }
 
+var prepClient = &http.Client{
+	Timeout:       30 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "nvsnap-mount-prep: %v\n", err)
@@ -92,10 +98,22 @@ func main() {
 	}
 }
 
+// The downward API expands status.hostIP without IPv6 brackets.
+// A configured Service URL already has an authority and needs no rewrite.
+func agentAddress(raw string) string {
+	raw = strings.TrimRight(raw, "/")
+	if addr, ok := strings.CutPrefix(raw, "http://"); ok {
+		if i := strings.LastIndexByte(addr, ':'); i > 0 && strings.Contains(addr[:i], ":") && net.ParseIP(addr[:i]) != nil {
+			return "http://" + net.JoinHostPort(addr[:i], addr[i+1:])
+		}
+	}
+	return raw
+}
+
 func run() error {
 	podUID := mustEnv("NVSNAP_POD_UID")
 	hash := mustEnv("NVSNAP_RESTORE_HASH")
-	agentURL := strings.TrimRight(mustEnv("NVSNAP_AGENT_URL"), "/")
+	agentURL := agentAddress(mustEnv("NVSNAP_AGENT_URL"))
 	captureNode := os.Getenv("NVSNAP_CAPTURE_NODE")
 	mountsJSON := mustEnv("NVSNAP_PREP_MOUNTS")
 
@@ -200,7 +218,7 @@ func startWithRetry(agentURL string, req prepRequest) error {
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		setAgentAuth(httpReq)
-		resp, err := http.DefaultClient.Do(httpReq)
+		resp, err := prepClient.Do(httpReq)
 		if err != nil {
 			lastErr = err
 			time.Sleep(500 * time.Millisecond)
@@ -228,7 +246,7 @@ func getStatus(agentURL, podUID string) (*prepStatus, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(httpReq)
+	resp, err := prepClient.Do(httpReq)
 	if err != nil {
 		return nil, err
 	}
@@ -250,14 +268,16 @@ func getStatus(agentURL, podUID string) (*prepStatus, error) {
 	return &s, nil
 }
 
-// setAgentAuth attaches the agent API bearer token when one is configured.
+// setAgentAuth attaches the signed credential for this admission.
 // Empty is the normal state until the operator turns auth on, and sending no
 // header is exactly what a disabled or permissive agent expects. See GH #486.
 func setAgentAuth(r *http.Request) {
 	if r == nil {
 		return
 	}
-	if tok := os.Getenv("NVSNAP_AGENT_TOKEN"); tok != "" {
+	if tok := os.Getenv("NVSNAP_PREP_TOKEN"); tok != "" {
 		r.Header.Set("Authorization", "Bearer "+tok)
+		r.Header.Set("X-NVSnap-Pod-Name", os.Getenv("NVSNAP_PREP_NAME"))
+		r.Header.Set("X-NVSnap-Pod-UID", os.Getenv("NVSNAP_PREP_UID"))
 	}
 }

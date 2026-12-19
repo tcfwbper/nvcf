@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -381,4 +382,39 @@ func TestHasCompanion(t *testing.T) {
 	if !hasCompanion(CRIUGroup{Companion: []bool{false, true}}) {
 		t.Error("a record with a companion slot has none")
 	}
+}
+
+func TestCRIUGroupRestoreUnknownStatefulSetSize(t *testing.T) {
+	for _, ids := range [][]string{{"r0__1"}, {"r0__1", "r1__1"}} {
+		for _, missing := range []bool{true, false} {
+			m, _ := groupMutator(t, CRIUGroup{Checkpoints: ids, Nodes: []string{"n0", "n1"}, GPUShare: true}, "")
+			owner := metav1.OwnerReference{Kind: "StatefulSet", Name: "engine", Controller: ptrTrue()}
+			pod := engineRank("engine-0", owner)
+			m.Kube = fake.NewSimpleClientset()
+			if !missing {
+				_, err := m.Kube.AppsV1().StatefulSets(pod.Namespace).Create(context.Background(), &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: owner.Name, Namespace: pod.Namespace}}, metav1.CreateOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			patches, err := m.Mutate(context.Background(), pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := applyPatches(t, pod, patches).Annotations[CRIURestoreAnnotation]; got != "" {
+				t.Errorf("missing=%v ids=%v: restored %s with unknown size", missing, ids, got)
+			}
+		}
+	}
+}
+
+// singleRankController gives cache fixtures a known singleton controller.
+func singleRankController(pod *corev1.Pod) *fake.Clientset {
+	one := int32(1)
+	for _, o := range pod.OwnerReferences {
+		if o.Kind == "StatefulSet" {
+			return fake.NewSimpleClientset(&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: o.Name, Namespace: pod.Namespace, UID: o.UID}, Spec: appsv1.StatefulSetSpec{Replicas: &one}})
+		}
+	}
+	return fake.NewSimpleClientset()
 }

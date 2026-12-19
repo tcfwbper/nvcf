@@ -219,6 +219,16 @@ func DefaultColdStartPioneerLeaseTTL() time.Duration {
 	return defaultWarmupBuffer + 30*time.Minute + 15*time.Minute + 5*time.Minute
 }
 
+// WantsCheckpointOnWarm checks the Hook A request on the admitted pod.
+// The namespace capture webhook can take ownership *after* Hook A marks
+// a cold start. It stamps nscapture.FingerprintAnnotation on every
+// member, including restore placeholders. Never capture a member alone.
+func WantsCheckpointOnWarm(pod *corev1.Pod) bool {
+	return pod != nil && pod.Annotations[CheckpointOnWarmAnnotation] == "true" &&
+		pod.Annotations[FunctionVersionIDAnnotation] != "" &&
+		pod.Annotations["nvsnap.io/ns-fingerprint"] == ""
+}
+
 // Reconcile drives the checkpoint state machine for one pod, end to
 // end. Blocks until the checkpoint reaches a terminal state, the
 // context is canceled, or a timeout fires.
@@ -263,15 +273,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, pod *corev1.Pod) error {
 		"component": "nvsnap-reconciler",
 	})
 
-	if pod.Annotations[CheckpointOnWarmAnnotation] != "true" {
-		log.Debug("skip: pod is not marked for checkpoint-on-warm")
+	if !WantsCheckpointOnWarm(pod) {
+		log.Debug("skip: pod is not eligible for checkpoint-on-warm")
 		return nil
 	}
 	fvID := pod.Annotations[FunctionVersionIDAnnotation]
-	if fvID == "" {
-		log.Warn("skip: pod has checkpoint-on-warm but no function-version annotation")
-		return nil
-	}
 	log = log.WithField("functionVersionID", fvID)
 
 	cfs, err := getOrCreateCFS(ctx, r.DynClient, fvID)
@@ -291,7 +297,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, pod *corev1.Pod) error {
 	// unaffected. Done before the long poll so an interruption mid-poll
 	// still leaves the inputs persisted.
 	if c := findInferenceContainer(pod, r.InferenceContainerName); c != nil && c.Image != "" {
-		if err := writeWorkloadLookup(ctx, r.DynClient, fvID, c.Image, extractModelID(c)); err != nil {
+		if err := writeWorkloadLookup(ctx, r.DynClient, fvID, pod.Namespace, c.Image, extractModelID(c)); err != nil {
 			log.WithError(err).Debug("could not persist spec.workloadLookup; recovery sweep won't cover this fvID until next reconcile")
 		}
 	}

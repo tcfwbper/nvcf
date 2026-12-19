@@ -372,8 +372,15 @@ func (p *SharedVolumePromoter) releaseStaleBinding(ctx context.Context, pv *core
 }
 
 func (p *SharedVolumePromoter) ensureSharedROXPVC(ctx context.Context, ns, hash, roxName, secName string, primary *corev1.PersistentVolume) error {
-	if _, err := p.KubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, roxName, metav1.GetOptions{}); err == nil {
-		return nil // idempotent
+	validate := func(c *corev1.PersistentVolumeClaim) error {
+		if c.Spec.VolumeName != secName {
+			return fmt.Errorf("PVC %s/%s does not name expected view %s", ns, roxName, secName)
+		}
+		return validateReader(c, hash, p.StorageClass, p.Caps())
+	}
+	claims := p.KubeClient.CoreV1().PersistentVolumeClaims(ns)
+	if c, err := claims.Get(ctx, roxName, metav1.GetOptions{}); err == nil {
+		return validate(c)
 	} else if !apierrors.IsNotFound(err) {
 		return fmt.Errorf("get rox PVC %s: %w", roxName, err)
 	}
@@ -381,8 +388,9 @@ func (p *SharedVolumePromoter) ensureSharedROXPVC(ctx context.Context, ns, hash,
 	scName := p.StorageClass
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      roxName,
-			Namespace: ns,
+			Name:        roxName,
+			Annotations: map[string]string{captureHashAnnotation: hash},
+			Namespace:   ns,
 			Labels: map[string]string{
 				"app.kubernetes.io/managed-by": "nvsnap",
 				"nvsnap.io/per-capture":        "true",
@@ -400,10 +408,14 @@ func (p *SharedVolumePromoter) ensureSharedROXPVC(ctx context.Context, ns, hash,
 			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: sizeQty}},
 		},
 	}
-	if _, err := p.KubeClient.CoreV1().PersistentVolumeClaims(ns).Create(ctx, pvc, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+	c, err := claims.Create(ctx, pvc, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		c, err = claims.Get(ctx, roxName, metav1.GetOptions{})
+	}
+	if err != nil {
 		return fmt.Errorf("create shared rox PVC %s: %w", roxName, err)
 	}
-	return nil
+	return validate(c)
 }
 
 // MountSpec returns the shared ro-<hash> ROX claim. N restore pods mount
@@ -412,10 +424,17 @@ func (p *SharedVolumePromoter) MountSpec(ctx context.Context, hash string, vol V
 	p.applyDefaults()
 	ns := vol.Namespace
 	roxName := sharedROXName(hash)
-	if _, err := p.KubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, roxName, metav1.GetOptions{}); err != nil {
+	c, err := p.KubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, roxName, metav1.GetOptions{})
+	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return PodMount{}, ErrNotFound
 		}
+		return PodMount{}, err
+	}
+	if err := validateReader(c, hash, p.StorageClass, p.Caps()); err != nil {
+		return PodMount{}, err
+	}
+	if err := p.claimServesLivePrimary(ctx, c); err != nil {
 		return PodMount{}, err
 	}
 	volName := "nvsnap-checkpoint"
@@ -494,9 +513,27 @@ func isSharedView(pv *corev1.PersistentVolume) bool {
 // Called by the agent's checkpoint reaper and by nvsnap-server's
 // checkpoint delete.
 func (p *SharedVolumePromoter) Delete(ctx context.Context, hash, ns string) error {
+	c, err := p.KubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, sharedROXName(hash), metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if err == nil {
+		if !IsCaptureClaim(c, hash) {
+			return fmt.Errorf("refuse unverified reader %s/%s", ns, c.Name)
+		}
+		if deleteErr := deleteObservedClaim(ctx, p.KubeClient, c); deleteErr != nil {
+			return deleteErr
+		}
+	}
+	return p.DeleteAfterReader(ctx, hash, ns)
+}
+
+// DeleteAfterReader removes shared views after the caller has already
+// retired the source claim. A second delete by name could remove a new
+// claim created while the old volume was being reclaimed.
+func (p *SharedVolumePromoter) DeleteAfterReader(ctx context.Context, hash, ns string) error {
 	p.applyDefaults()
 	short := ShortHash(hash)
-	roxName := sharedROXName(hash)
 	log := p.Log.WithFields(logrus.Fields{"hash": short, "namespace": ns})
 
 	sc, err := p.scopeOf(ctx, hash, ns)
@@ -508,21 +545,18 @@ func (p *SharedVolumePromoter) Delete(ctx context.Context, hash, ns string) erro
 	}
 
 	// The primaries before any view goes: the views name them.
-	primaries, err := p.primariesOf(ctx, hash, ns, sc, log)
+	observed, err := p.primariesOf(ctx, hash, ns, sc, log)
 	if err != nil {
 		return fmt.Errorf("shared-volume delete: %w", err)
 	}
-	for _, name := range primaries {
-		if err := p.markReclaimPending(ctx, name, short); err != nil {
-			return fmt.Errorf("shared-volume delete: mark primary PV %s: %w", name, err)
+	primaries := make([]string, 0, len(observed))
+	for _, pv := range observed {
+		if markErr := markObservedVolume(ctx, p.KubeClient, pv, short); markErr != nil {
+			return fmt.Errorf("shared-volume delete: mark primary PV %s: %w", pv.Name, markErr)
 		}
+		primaries = append(primaries, pv.Name)
 	}
-
-	var errs []string
-	if err := p.deletePVC(ctx, ns, roxName); err != nil {
-		errs = append(errs, fmt.Sprintf("rox %s: %v", roxName, err))
-	}
-	errs = append(errs, p.deleteScoped(ctx, sc)...)
+	errs := p.deleteScoped(ctx, hash, sc)
 	if len(errs) > 0 {
 		// A view or claim it could not reach may still mount the primary.
 		return fmt.Errorf("shared-volume delete (primary kept): %s", strings.Join(errs, "; "))
@@ -565,9 +599,9 @@ func (p *SharedVolumePromoter) Delete(ctx context.Context, hash, ns string) erro
 	// release, under another profile's transform).
 	owner := types.NamespacedName{Namespace: ns, Name: "rwx-" + short}
 	var reclaimErrs []error
-	for _, name := range primaries {
-		if err := ReclaimVolume(ctx, p.KubeClient, name, owner, short, log); err != nil {
-			reclaimErrs = append(reclaimErrs, fmt.Errorf("primary PV %s: %w", name, err))
+	for _, pv := range observed {
+		if err := ReclaimObservedVolume(ctx, p.KubeClient, pv, owner, short, log); err != nil {
+			reclaimErrs = append(reclaimErrs, fmt.Errorf("primary PV %s: %w", pv.Name, err))
 		}
 	}
 	if len(reclaimErrs) > 0 {
@@ -589,7 +623,7 @@ type deleteScope struct {
 	// namespace's primary.
 	views []corev1.PersistentVolume
 	// claims are rox claims in other namespaces minted over those views.
-	claims []types.NamespacedName
+	claims []*corev1.PersistentVolumeClaim
 	// clones are rox claims SnapshotClonePromoter.EnsureClaim cloned in
 	// other namespaces. Each holds its own provisioned volume, so this
 	// delete never removes one: nvsnap-server hands the volume back and
@@ -720,13 +754,13 @@ func (p *SharedVolumePromoter) scopeOf(ctx context.Context, hash, ns string) (de
 		id := types.NamespacedName{Namespace: c.Namespace, Name: c.Name}
 		switch {
 		case own[c.Spec.VolumeName]:
-			sc.claims = append(sc.claims, id)
+			sc.claims = append(sc.claims, c)
 		case c.Labels[labelNamespace] == c.Namespace:
 			sc.clones = append(sc.clones, id)
 		case strings.HasPrefix(c.Spec.VolumeName, secName+"-"):
 			if !exists[c.Spec.VolumeName] {
 				// its view is already gone: nothing but the claim is left
-				sc.claims = append(sc.claims, id)
+				sc.claims = append(sc.claims, c)
 			}
 			// else a reader view minted over another namespace's primary
 		default:
@@ -749,20 +783,51 @@ func (p *SharedVolumePromoter) PromotedElsewhere(ctx context.Context, hash, ns s
 	return sc.foreign, err
 }
 
+func deleteObservedClaim(ctx context.Context, kube kubernetes.Interface, c *corev1.PersistentVolumeClaim) error {
+	pre := metav1.Preconditions{UID: &c.UID, ResourceVersion: &c.ResourceVersion}
+	err := kube.CoreV1().PersistentVolumeClaims(c.Namespace).Delete(ctx, c.Name, metav1.DeleteOptions{Preconditions: &pre})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
 // deleteScoped removes the scope's claims, then its views.
-func (p *SharedVolumePromoter) deleteScoped(ctx context.Context, sc deleteScope) []string {
+func (p *SharedVolumePromoter) deleteScoped(ctx context.Context, hash string, sc deleteScope) []string {
 	var errs []string
 	for _, c := range sc.claims {
-		if err := p.deletePVC(ctx, c.Namespace, c.Name); err != nil {
+		if !IsCaptureClaim(c, hash) {
+			errs = append(errs, fmt.Sprintf("unverified reader %s/%s", c.Namespace, c.Name))
+			continue
+		}
+		if err := deleteObservedClaim(ctx, p.KubeClient, c); err != nil {
 			errs = append(errs, fmt.Sprintf("rox %s/%s: %v", c.Namespace, c.Name, err))
 		}
 	}
+	if len(errs) > 0 {
+		return errs
+	}
 	for i := range sc.views {
-		if err := p.deletePV(ctx, sc.views[i].Name); err != nil {
+		pv := &sc.views[i]
+		pre := metav1.Preconditions{UID: &pv.UID, ResourceVersion: &pv.ResourceVersion}
+		if err := p.KubeClient.CoreV1().PersistentVolumes().Delete(ctx, pv.Name, metav1.DeleteOptions{Preconditions: &pre}); err != nil && !apierrors.IsNotFound(err) {
 			errs = append(errs, fmt.Sprintf("view PV %s: %v", sc.views[i].Name, err))
 		}
 	}
 	return errs
+}
+
+// The original promote predates the short-hash label. Require its
+// exact name as well as the metadata of a static capture reader.
+func ownedCaptureView(v *corev1.PersistentVolume, hash string) bool {
+	if v.Labels["app.kubernetes.io/managed-by"] != "nvsnap" || v.Labels["nvsnap.io/role"] != "reader-shared" ||
+		(v.Spec.ClaimRef != nil && v.Spec.ClaimRef.Name != sharedROXName(hash)) {
+		return false
+	}
+	short := v.Labels[labelHashShort]
+	name := secondaryPVName(hash)
+	return (v.Name == name && (short == "" || short == ShortHash(hash))) ||
+		(short == ShortHash(hash) && strings.HasPrefix(v.Name, name+"-"))
 }
 
 // viewsOf returns the hash's view PVs: the promote's own and every view
@@ -773,6 +838,9 @@ func (p *SharedVolumePromoter) viewsOf(ctx context.Context, hash string) ([]core
 	sec, err := p.KubeClient.CoreV1().PersistentVolumes().Get(ctx, secondaryPVName(hash), metav1.GetOptions{})
 	switch {
 	case err == nil:
+		if !ownedCaptureView(sec, hash) {
+			return nil, fmt.Errorf("unverified secondary PV %s", sec.Name)
+		}
 		out = append(out, *sec)
 		seen[sec.Name] = true
 	case !apierrors.IsNotFound(err):
@@ -784,6 +852,9 @@ func (p *SharedVolumePromoter) viewsOf(ctx context.Context, hash string) ([]core
 	}
 	for i := range pvs.Items {
 		if v := pvs.Items[i]; isSharedView(&v) && !seen[v.Name] {
+			if !ownedCaptureView(&v, hash) {
+				return nil, fmt.Errorf("unverified view PV %s", v.Name)
+			}
 			out = append(out, v)
 			seen[v.Name] = true
 		}
@@ -795,8 +866,8 @@ func (p *SharedVolumePromoter) viewsOf(ctx context.Context, hash string) ([]core
 // earlier, unfinished delete of the hash labelled reclaim-pending. Only a
 // primary provisioned for a claim in ns is the record's: another
 // namespace's (or one whose claim is unknown) is left Retain.
-func (p *SharedVolumePromoter) primariesOf(ctx context.Context, hash, ns string, sc deleteScope, log logrus.FieldLogger) ([]string, error) {
-	var out []string
+func (p *SharedVolumePromoter) primariesOf(ctx context.Context, hash, ns string, sc deleteScope, log logrus.FieldLogger) ([]*corev1.PersistentVolume, error) {
+	var out []*corev1.PersistentVolume
 	seen := map[string]bool{}
 	add := func(pv *corev1.PersistentVolume) {
 		if pv == nil || seen[pv.Name] {
@@ -807,23 +878,13 @@ func (p *SharedVolumePromoter) primariesOf(ctx context.Context, hash, ns string,
 			log.WithField("primary", pv.Name).Warnf("%s; leaving it Retain", why)
 			return
 		}
-		out = append(out, pv.Name)
+		out = append(out, pv)
 	}
 	var all []corev1.PersistentVolume // listed once, for views without labelSourcePV
 	for i := range sc.views {
-		name, err := p.primaryOfView(ctx, &sc.views[i], &all, log)
+		pv, err := p.primaryOfView(ctx, &sc.views[i], &all, log)
 		if err != nil {
 			return nil, err
-		}
-		if name == "" || seen[name] {
-			continue
-		}
-		pv, err := p.KubeClient.CoreV1().PersistentVolumes().Get(ctx, name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			continue
-		}
-		if err != nil {
-			return nil, fmt.Errorf("get primary PV %s: %w", name, err)
 		}
 		add(pv)
 	}
@@ -839,44 +900,41 @@ func (p *SharedVolumePromoter) primariesOf(ctx context.Context, hash, ns string,
 	return out, nil
 }
 
-// primaryOfView returns the name of the primary PV view attaches, or ""
+// primaryOfView returns the observed primary PV the view attaches, or nil
 // when it is gone or not determined exactly (logged). all caches the PV
 // list for views minted before labelSourcePV.
-func (p *SharedVolumePromoter) primaryOfView(ctx context.Context, view *corev1.PersistentVolume, all *[]corev1.PersistentVolume, log logrus.FieldLogger) (string, error) {
+func (p *SharedVolumePromoter) primaryOfView(ctx context.Context, view *corev1.PersistentVolume, all *[]corev1.PersistentVolume, log logrus.FieldLogger) (*corev1.PersistentVolume, error) {
 	if view.Spec.CSI == nil || view.Spec.CSI.VolumeHandle == "" {
-		return "", nil
+		return nil, nil
 	}
 	vlog := log.WithField("view", view.Name)
 	if src := view.Labels[labelSourcePV]; src != "" {
 		pv, err := p.KubeClient.CoreV1().PersistentVolumes().Get(ctx, src, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
-			return "", nil
+			return nil, nil
 		}
 		if err != nil {
-			return "", fmt.Errorf("get primary PV %s of view %s: %w", src, view.Name, err)
+			return nil, fmt.Errorf("get primary PV %s of view %s: %w", src, view.Name, err)
 		}
 		if !p.attaches(view, pv) {
 			vlog.WithField("primary", src).Warn("view's recorded primary does not hold the volume the view attaches; leaving it Retain")
-			return "", nil
+			return nil, nil
 		}
-		return src, nil
+		return pv, nil
 	}
 	if *all == nil {
 		pvs, err := p.KubeClient.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
 		if err != nil {
-			return "", fmt.Errorf("list PVs: %w", err)
+			return nil, fmt.Errorf("list PVs: %w", err)
 		}
 		*all = append([]corev1.PersistentVolume{}, pvs.Items...)
 	}
-	var match []string
-	for _, pv := range p.legacyMatches(view, *all) {
-		match = append(match, pv.Name)
-	}
+	match := p.legacyMatches(view, *all)
 	if len(match) != 1 {
 		if len(match) > 1 {
-			vlog.WithField("candidates", strings.Join(match, ",")).Warn("primary of view not determined exactly; leaving them Retain")
+			vlog.WithField("candidates", len(match)).Warn("primary of view not determined exactly; leaving them Retain")
 		}
-		return "", nil
+		return nil, nil
 	}
 	return match[0], nil
 }
@@ -958,17 +1016,6 @@ func (p *SharedVolumePromoter) transformFor(driver string) VolumeHandleTransform
 		}
 	}
 	return p.Transform
-}
-
-// markReclaimPending labels primary with the hash whose delete is handing
-// it back (see labelReclaimPending).
-func (p *SharedVolumePromoter) markReclaimPending(ctx context.Context, name, short string) error {
-	patch := []byte(fmt.Sprintf(`{"metadata":{"labels":{%q:%q}}}`, labelReclaimPending, short))
-	_, err := p.KubeClient.CoreV1().PersistentVolumes().Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	return nil
 }
 
 // remnantsOf lists what still shares the primaries' volume: the hash's
@@ -1060,6 +1107,9 @@ func (p *SharedVolumePromoter) EnsureClaim(ctx context.Context, hash, ns string)
 	p.applyDefaults()
 	roxName := sharedROXName(hash)
 	if c, err := p.KubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, roxName, metav1.GetOptions{}); err == nil {
+		if readerErr := validateReader(c, hash, p.StorageClass, p.Caps()); readerErr != nil {
+			return readerErr
+		}
 		return p.claimServesLivePrimary(ctx, c)
 	} else if !apierrors.IsNotFound(err) {
 		return fmt.Errorf("get rox PVC %s/%s: %w", ns, roxName, err)
@@ -1077,17 +1127,14 @@ func (p *SharedVolumePromoter) EnsureClaim(ctx context.Context, hash, ns string)
 		return fmt.Errorf("promoted PV %s has no CSI volumeHandle", promoted.Name)
 	}
 	var all []corev1.PersistentVolume
-	primaryName, err := p.primaryOfView(ctx, promoted, &all, p.Log.WithField("hash", ShortHash(hash)))
+	primary, err := p.primaryOfView(ctx, promoted, &all, p.Log.WithField("hash", ShortHash(hash)))
 	if err != nil {
 		return err
 	}
-	if primaryName == "" {
+	if primary == nil {
 		return fmt.Errorf("no primary PV determined for promoted PV %s (handle %q)", promoted.Name, promoted.Spec.CSI.VolumeHandle)
 	}
-	primary, err := p.KubeClient.CoreV1().PersistentVolumes().Get(ctx, primaryName, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("get primary PV %s: %w", primaryName, err)
-	}
+	primaryName := primary.Name
 	if v := primary.Labels[labelReclaimPending]; v != "" {
 		return fmt.Errorf("primary PV %s is being reclaimed (checkpoint %s deleted): %w", primaryName, v, ErrNotFound)
 	}

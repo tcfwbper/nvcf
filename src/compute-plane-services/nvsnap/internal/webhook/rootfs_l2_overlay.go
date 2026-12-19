@@ -167,6 +167,7 @@ func (m *Mutator) tryL2RootfsOverlay(ctx context.Context, pod *corev1.Pod, hash 
 	// Bound → caller falls back to L1). We only use the returned Volume's
 	// PVC reference; we mount it whole at /nvsnap-rox (RO) ourselves.
 	pm, err := m.L2Backend.Mount(ctx, hash, checkpointstore.VolumeMeta{
+		CloneID:   restorePodKey(ctx, pod),
 		Name:      "nvsnap-rox",
 		MountPath: "/nvsnap-rox",
 		Type:      "rootfs",

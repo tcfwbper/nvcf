@@ -35,7 +35,7 @@ func TestHoldGateKeepsRestores(t *testing.T) {
 	}
 	fresh.m.NamespaceCapture.HoldGate = func(context.Context) string { return why }
 	nsa := fresh.m.nsCaptureAdmission(context.Background(), q)
-	if nsa.placeholder != nil || nsa.cold {
+	if nsa.placeholder != nil || !nsa.cold {
 		t.Fatalf("no capture: placeholder %v cold %v", nsa.placeholder != nil, nsa.cold)
 	}
 	if hasReadinessGate(nsa.patches) {

@@ -1489,18 +1489,13 @@ func (c *criuAutoRestorer) identityBeforeRestore(ctx, keep context.Context, key 
 	if !recordUsable(d) {
 		return nil, refuseIdentity(identityRefusedError, fmt.Errorf("the group record is %q, not a capture to restore", d["state"]))
 	}
-	named := false
-	for _, s := range slots {
-		if s == nil {
-			continue
-		}
-		if !recordOf(d, s.Annotations[webhook.CRIURestoreAnnotation]) {
-			return nil, refuseIdentity(identityRefusedError, errors.New("the group record no longer names the placeholder's checkpoint"))
-		}
-		named = true
+	if len(slots) == 0 || d["size"] != strconv.Itoa(len(slots)) {
+		return nil, refuseIdentity(identityRefusedError, errors.New("the placeholder count differs from the capture"))
 	}
-	if !named {
-		return nil, refuseIdentity(identityRefusedError, errors.New("no placeholder names the checkpoint restored"))
+	for i, p := range slots {
+		if p == nil || p.Annotations[webhook.CRIURestoreAnnotation] == "" || d["checkpoint."+strconv.Itoa(i)] != p.Annotations[webhook.CRIURestoreAnnotation] {
+			return nil, refuseIdentity(identityRefusedError, errors.New("the group record no longer names the placeholder's checkpoint at its slot"))
+		}
 	}
 	if !hasIdentity(d) {
 		return nil, nil

@@ -54,7 +54,7 @@ import (
 const Mark = "[REDACTED]"
 
 // headerNames are the headers whose value is a credential.
-const headerNames = `(?:(?:proxy-)?authorization|set-cookie|cookie)`
+const headerNames = `(?:(?:proxy-)?authorization|set-cookie|cookie|x-api-key)`
 
 // secretWords end a key that names a secret (HF_TOKEN, api-key,
 // password). Not "tokens": max_tokens names no secret. The one list, in
@@ -79,7 +79,12 @@ const credentialStart = `(?i:[\w.-]*` + secretWords + `(?:\\*["'])?` + quotedSpa
 const singleQuoted = `'(?:[^'\\]|\\.|'')*'?`
 
 var (
-	pemRE = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?s:.*?)(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)`)
+	// Untyped serialized environment entries can put the value before
+	// the name or embed it in escaped JSON. Suppress the enclosing field
+	// rather than guessing the boundaries of a potentially truncated value.
+	namedSecretRE = regexp.MustCompile(`(?i)["'](?:name|key)\\*["']` + quotedSpace + `:` + quotedSpace + `\\*["'][\w.-]*` + secretWords + `\\*["']`)
+	namedValueRE  = regexp.MustCompile(`(?i)["']value\\*["']` + quotedSpace + `:`)
+	pemRE         = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?s:.*?)(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)`)
 	// qheaderRE is a header named by a quoted key (JSON, a dict): its
 	// quoted value whole, or the rest of the line.
 	qheaderRE = regexp.MustCompile(`(?i)(["']` + headerNames + `["']\s*[:=]\s*)("(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\r\n]*)`)
@@ -134,6 +139,9 @@ var (
 func String(s string) string {
 	if s == "" || identity.Load() {
 		return s
+	}
+	if namedValueRE.MatchString(s) && namedSecretRE.MatchString(s) {
+		return Mark
 	}
 	s = pemRE.ReplaceAllString(s, Mark)
 	if strings.Contains(s, "'") && strings.Contains(s, `"`) {

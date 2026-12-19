@@ -392,6 +392,13 @@ kubectl -n <namespace> delete pod -l nvsnap.io/mount-holder=<name> --wait
 kubectl -n <namespace> delete pvc <name>
 ```
 
+L2 readers and snapshots now carry the same full capture hash. Before
+upgrading, inventory existing `rox-*` claims and `snap-*` snapshots.
+A reader without this annotation is ineligible for restore. Drain its users
+and use the checkpoint deletion and capture workflow to regenerate it from
+a trusted source. Keep an independent source copy until the new restore is
+verified. Adding the annotation by hand bypasses the identity check.
+
 ## Uninstall
 
 ```bash
@@ -445,6 +452,28 @@ Without it these routes answer 401, including to the UI's file browser and resto
 form. In `permissive` mode they stay open, as the agents are. The other
 routes do not check the caller yet: creating and deleting checkpoints
 (NVCA calls these without a token), and listing the agents' checkpoints.
+
+Keep the release namespace limited to trusted operators. The chart places
+`nvsnap-agent-token` only there. **Upgrading from a chart that copied it**
+requires removing the old Secret copies in all former restore namespaces
+and rotating the shared token. The old chart marked those copies
+`helm.sh/resource-policy: keep`. Schedule a maintenance window, finish any
+pending prep jobs, check ownership before deleting old copies, set a fresh
+`agent.auth.token` through a protected values file, and restart the agents
+and server together. They read the key at startup. Update external callers
+that use the same key before enabling restores again.
+
+With `webhook.restorePrepStrategy: init-container`, use the matching agent
+image for `webhook.mountPrepInitImage` or leave the image override empty.
+The new init container presents a per-job credential to the local agent.
+Recreate a pod whose credential expired during scheduling or image pull
+(one hour after admission). See `internal/agent/prep_auth.go` `mountPrepToken`.
+
+For a manual deployment with shared authentication, use the chart's
+`nvsnap-agent` DaemonSet name, `app=nvsnap-agent` label and pod namespace.
+Give the server and agents permission to get that DaemonSet and list its
+pods. Address discovery verifies ownership and readiness before sending
+the credential (`internal/agentendpoint/resolve.go` `Resolver.URLs`).
 
 ### Restored pods start cold
 

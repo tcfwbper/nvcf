@@ -58,7 +58,7 @@ func flightPodWith(t *testing.T, name, node string, uid types.UID, mutate func(*
 	limit := resource.MustParse("1Mi")
 	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: webhook.ModelCacheSignalVolume,
 		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory, SizeLimit: &limit}}})
-	d, ok := webhook.ResolveModelCacheDownload(context.Background(), nil, pod, 0)
+	d, ok := webhook.ResolveModelCacheDownload(context.Background(), testCacheTenants{}, pod, 0)
 	if !ok || d.Key != pod.Labels[webhook.ModelCacheKeyLabel] {
 		t.Fatalf("single-flight fixture resolves to key %q ok=%v; labelled %q", d.Key, ok, pod.Labels[webhook.ModelCacheKeyLabel])
 	}

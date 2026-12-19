@@ -32,6 +32,8 @@ package checkpointstore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -67,8 +69,10 @@ var volumeSnapshotContentGVR = schema.GroupVersionResource{
 
 // SnapshotClonePromoter implements Promoter via CSI VolumeSnapshot+clone.
 type SnapshotClonePromoter struct {
-	KubeClient kubernetes.Interface
-	DynClient  dynamic.Interface
+	// RecordNamespace retains claim UIDs outside the workload namespaces.
+	RecordNamespace string
+	KubeClient      kubernetes.Interface
+	DynClient       dynamic.Interface
 
 	// StorageClass is the L2 SC the rox clone is provisioned on (same SC
 	// the writer PVC used).
@@ -161,8 +165,9 @@ func (p *SnapshotClonePromoter) snapshotReady(ctx context.Context, ns, hash, rwx
 		"apiVersion": "snapshot.storage.k8s.io/v1",
 		"kind":       "VolumeSnapshot",
 		"metadata": map[string]any{
-			"name":      snapName,
-			"namespace": ns,
+			"name":        snapName,
+			"namespace":   ns,
+			"annotations": map[string]any{captureHashAnnotation: hash},
 			"labels": map[string]any{
 				"app.kubernetes.io/managed-by": "nvsnap",
 				"nvsnap.io/per-capture":        "true",
@@ -185,6 +190,9 @@ func (p *SnapshotClonePromoter) snapshotReady(ctx context.Context, ns, hash, rwx
 		if err != nil {
 			return false, err
 		}
+		if !managedSnapshot(got, hash, "persistentVolumeClaimName", rwxName) {
+			return false, fmt.Errorf("unexpected source of snapshot %s", snapName)
+		}
 		ready, _, _ := unstructured.NestedBool(got.Object, "status", "readyToUse")
 		return ready, nil
 	}); err != nil {
@@ -203,42 +211,20 @@ func (p *SnapshotClonePromoter) cloneROX(ctx context.Context, ns, hash, rwxName,
 	if err != nil {
 		return err
 	}
-	apiGroup := "snapshot.storage.k8s.io"
-	roxPVC := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      roxName,
-			Namespace: ns,
-			Labels: map[string]string{
-				"app.kubernetes.io/managed-by": "nvsnap",
-				"nvsnap.io/per-capture":        "true",
-				"nvsnap.io/role":               "reader",
-				"nvsnap.io/hash-short":         ShortHash(hash),
-			},
-		},
-		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany},
-			StorageClassName: &p.StorageClass,
-			Resources: corev1.VolumeResourceRequirements{
-				Requests: corev1.ResourceList{corev1.ResourceStorage: sizeQty},
-			},
-			DataSource: &corev1.TypedLocalObjectReference{
-				APIGroup: &apiGroup,
-				Kind:     "VolumeSnapshot",
-				Name:     snapName,
-			},
-		},
-	}
-	if _, err := p.KubeClient.CoreV1().PersistentVolumeClaims(ns).Create(ctx, roxPVC, metav1.CreateOptions{}); err != nil {
-		if !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("create rox PVC: %w", err)
-		}
-	}
-	// Do NOT block on rox Bound — under WaitForFirstConsumer the rox stays
-	// Pending until the first restore pod mounts it. Gating on Bound here
-	// deadlocks (Hook A won't deploy the consumer until the
-	// NvSnapFunctionState reaches Warm, which waits on
-	// pvc_promote_state=ready, set after this returns).
-	return nil
+	return p.createROXFromSnapshot(ctx, ns, hash, roxName, snapName, sizeQty, ns)
+}
+
+// IsCaptureSnapshot identifies the original snapshot of a capture
+// writer. Pre-provisioned snapshots in other namespaces have a separate
+// lifecycle and never own the writer's snapshot.
+func IsCaptureSnapshot(snap *unstructured.Unstructured, hash string) bool {
+	return snap.GetName() == "snap-"+ShortHash(hash) && managedSnapshot(snap, hash, "persistentVolumeClaimName", "rwx-"+ShortHash(hash))
+}
+
+func managedSnapshot(snap *unstructured.Unstructured, hash, source, value string) bool {
+	v, _, _ := unstructured.NestedString(snap.Object, "spec", "source", source)
+	return snap.GetDeletionTimestamp() == nil && snap.GetAnnotations()[captureHashAnnotation] == hash &&
+		snap.GetLabels()["app.kubernetes.io/managed-by"] == "nvsnap" && snap.GetLabels()["nvsnap.io/per-capture"] == "true" && v == value
 }
 
 // cloneSize returns the rox PVC size: max(writer request, writer PV
@@ -280,10 +266,14 @@ func (p *SnapshotClonePromoter) MountSpec(ctx context.Context, hash string, vol 
 		}
 	} else {
 		// Shared ROX: the claim must already exist (Promote created it).
-		if _, err := p.KubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, claimName, metav1.GetOptions{}); err != nil {
+		c, err := p.KubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, claimName, metav1.GetOptions{})
+		if err != nil {
 			if apierrors.IsNotFound(err) {
 				return PodMount{}, ErrNotFound
 			}
+			return PodMount{}, err
+		}
+		if err := validateReader(c, hash, p.StorageClass, p.Caps()); err != nil {
 			return PodMount{}, err
 		}
 	}
@@ -310,44 +300,67 @@ func (p *SnapshotClonePromoter) MountSpec(ctx context.Context, hash string, vol 
 	}, nil
 }
 
-// ensurePerPodClone creates (idempotently) a per-pod RWO PVC cloned from
-// the hash's snapshot. Used only on RWO-only storage (EBS). Each restore
-// pod gets its own copy; the PodUID keys the claim name. Requires
-// vol.PodUID-style identity — derived from vol.Name suffix the webhook
-// stamps; falls back to the shared snapshot name if unset (single reader).
+// IsPerPodClone identifies only clones made for this complete capture.
+// A short-hash label alone is insufficient to authorize reclamation.
+func IsPerPodClone(c *corev1.PersistentVolumeClaim, hash string) bool {
+	suffix, ok := strings.CutPrefix(c.Name, sharedROXName(hash)+"-")
+	if !ok || len(suffix) != 24 {
+		return false
+	}
+	_, err := hex.DecodeString(suffix)
+	return err == nil && c.Labels[labelNamespace] == c.Namespace &&
+		readerIdentity(c, hash, "reader-perpod", corev1.ReadWriteOnce) && snapshotSource(c, hash)
+}
+
+// ensurePerPodClone uses the admission identity, independent of the volume
+// name, so retries share a claim but two nodes never contend for one RWO disk.
 func (p *SnapshotClonePromoter) ensurePerPodClone(ctx context.Context, ns, hash string, vol VolumeMeta) (string, error) {
+	if vol.CloneID == "" {
+		return "", fmt.Errorf("per-pod clone requires a pod identity")
+	}
+	id := sha256.Sum256([]byte(vol.CloneID))
+	claimName := fmt.Sprintf("%s-%x", sharedROXName(hash), id[:12])
 	snapName := "snap-" + ShortHash(hash)
-	// The webhook stamps a per-pod-unique suffix on vol.Name; if absent,
-	// fall back to the hash (degrades to one shared clone, RWO single-reader).
-	suffix := vol.Name
-	if suffix == "" {
-		suffix = ShortHash(hash)
-	}
-	claimName := "rox-" + ShortHash(hash) + "-" + suffix
-	if _, err := p.KubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, claimName, metav1.GetOptions{}); err == nil {
-		return claimName, nil // already cloned for this pod
-	}
-	sizeQty, err := p.cloneSize(ctx, ns, "", snapName)
-	if err != nil {
-		// rwxName is gone on the per-pod path; fall back to snapshot restoreSize only.
-		sizeQty = resource.Quantity{}
-		if snapGot, gerr := p.DynClient.Resource(volumeSnapshotGVR).Namespace(ns).Get(ctx, snapName, metav1.GetOptions{}); gerr == nil {
-			if rs, found, _ := unstructured.NestedString(snapGot.Object, "status", "restoreSize"); found && rs != "" {
-				if rsq, perr := resource.ParseQuantity(rs); perr == nil {
-					sizeQty = rsq
-				}
-			}
+	claims := p.KubeClient.CoreV1().PersistentVolumeClaims(ns)
+	check := func(c *corev1.PersistentVolumeClaim, err error) (string, error) {
+		if err != nil {
+			return "", err
 		}
+		if !IsPerPodClone(c, hash) || *c.Spec.StorageClassName != p.StorageClass || c.DeletionTimestamp != nil || c.Status.Phase == corev1.ClaimLost {
+			return "", fmt.Errorf("PVC %s/%s is not this capture's pod clone", ns, claimName)
+		}
+		return claimName, nil
+	}
+	if c, err := claims.Get(ctx, claimName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		return check(c, err)
+	}
+	snap, err := p.DynClient.Resource(volumeSnapshotGVR).Namespace(ns).Get(ctx, snapName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	ready, _, _ := unstructured.NestedBool(snap.Object, "status", "readyToUse")
+	if !ready || !managedSnapshot(snap, hash, "persistentVolumeClaimName", "rwx-"+ShortHash(hash)) {
+		return "", fmt.Errorf("snapshot %s/%s is not a ready capture", ns, snapName)
+	}
+	rs, _, _ := unstructured.NestedString(snap.Object, "status", "restoreSize")
+	sizeQty, err := resource.ParseQuantity(rs)
+	if err != nil || sizeQty.Sign() <= 0 {
+		return "", fmt.Errorf("snapshot %s/%s has no usable restore size", ns, snapName)
 	}
 	apiGroup := "snapshot.storage.k8s.io"
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      claimName,
-			Namespace: ns,
+			Name:        claimName,
+			Annotations: map[string]string{captureHashAnnotation: hash},
+			Namespace:   ns,
 			Labels: map[string]string{
 				"app.kubernetes.io/managed-by": "nvsnap",
 				"nvsnap.io/per-capture":        "true",
 				"nvsnap.io/role":               "reader-perpod",
+				labelNamespace:                 ns,
 				"nvsnap.io/hash-short":         ShortHash(hash),
 			},
 		},
@@ -362,10 +375,15 @@ func (p *SnapshotClonePromoter) ensurePerPodClone(ctx context.Context, ns, hash 
 			},
 		},
 	}
-	if _, err := p.KubeClient.CoreV1().PersistentVolumeClaims(ns).Create(ctx, pvc, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
-		return "", fmt.Errorf("create per-pod rox clone %s: %w", claimName, err)
+	c, err := claims.Create(ctx, pvc, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		return check(claims.Get(ctx, claimName, metav1.GetOptions{}))
 	}
-	return claimName, nil
+	name, err := check(c, err)
+	if err == nil && p.RecordNamespace != "" {
+		err = recordCreatedClaim(ctx, p.KubeClient, p.RecordNamespace, hash, ns, c)
+	}
+	return name, err
 }
 
 // Delete removes the rox PVC + the snapshot (its dataSource) + any
@@ -384,7 +402,7 @@ func (p *SnapshotClonePromoter) Delete(ctx context.Context, hash, ns string) err
 	if err := p.deleteSnapshot(ctx, ns, snapName); err != nil {
 		errs = append(errs, fmt.Sprintf("snap %s: %v", snapName, err))
 	}
-	errs = append(errs, p.deleteNamespacedClaims(ctx, hash)...)
+	errs = append(errs, p.deleteNamespacedClaims(ctx, hash, ns)...)
 	if len(errs) > 0 {
 		return fmt.Errorf("snapshot-clone delete: %s", strings.Join(errs, "; "))
 	}
@@ -419,13 +437,13 @@ func (p *SnapshotClonePromoter) EnsureClaim(ctx context.Context, hash, ns string
 		return ErrUnsupported
 	}
 	roxName := "rox-" + ShortHash(hash)
-	if _, err := p.KubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, roxName, metav1.GetOptions{}); err == nil {
-		return nil
+	if c, err := p.KubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, roxName, metav1.GetOptions{}); err == nil {
+		return validateReader(c, hash, p.StorageClass, p.Caps())
 	} else if !apierrors.IsNotFound(err) {
 		return fmt.Errorf("get rox PVC %s/%s: %w", ns, roxName, err)
 	}
 	snapName := "snap-" + ShortHash(hash)
-	src, err := p.findPromotedSnapshot(ctx, snapName)
+	src, err := p.findPromotedSnapshot(ctx, hash)
 	if err != nil {
 		return err
 	}
@@ -476,8 +494,9 @@ func (p *SnapshotClonePromoter) EnsureClaim(ctx context.Context, hash, ns string
 		"apiVersion": "snapshot.storage.k8s.io/v1",
 		"kind":       "VolumeSnapshot",
 		"metadata": map[string]any{
-			"name":      snapName,
-			"namespace": ns,
+			"name":        snapName,
+			"namespace":   ns,
+			"annotations": map[string]any{captureHashAnnotation: hash},
 			"labels": map[string]any{
 				"app.kubernetes.io/managed-by": "nvsnap",
 				"nvsnap.io/per-capture":        "true",
@@ -497,6 +516,9 @@ func (p *SnapshotClonePromoter) EnsureClaim(ctx context.Context, hash, ns string
 		if err != nil {
 			return false, err
 		}
+		if !managedSnapshot(got, hash, "volumeSnapshotContentName", nsContent) {
+			return false, fmt.Errorf("unexpected source of namespace snapshot %s", snapName)
+		}
 		ready, _, _ := unstructured.NestedBool(got.Object, "status", "readyToUse")
 		return ready, nil
 	}); err != nil {
@@ -508,19 +530,19 @@ func (p *SnapshotClonePromoter) EnsureClaim(ctx context.Context, hash, ns string
 			sizeQty = q
 		}
 	}
-	return p.createROXFromSnapshot(ctx, ns, hash, roxName, snapName, sizeQty)
+	return p.createROXFromSnapshot(ctx, ns, hash, roxName, snapName, sizeQty, srcNS)
 }
 
 // findPromotedSnapshot locates snap-<hash> in whichever namespace the
 // capture ran in.
-func (p *SnapshotClonePromoter) findPromotedSnapshot(ctx context.Context, snapName string) (*unstructured.Unstructured, error) {
+func (p *SnapshotClonePromoter) findPromotedSnapshot(ctx context.Context, hash string) (*unstructured.Unstructured, error) {
 	list, err := p.DynClient.Resource(volumeSnapshotGVR).Namespace("").List(ctx, metav1.ListOptions{LabelSelector: "nvsnap.io/per-capture=true"})
 	if err != nil {
 		return nil, fmt.Errorf("list VolumeSnapshots: %w", err)
 	}
 	for i := range list.Items {
 		it := &list.Items[i]
-		if it.GetName() != snapName {
+		if it.GetName() != "snap-"+ShortHash(hash) || !managedSnapshot(it, hash, "persistentVolumeClaimName", "rwx-"+ShortHash(hash)) {
 			continue
 		}
 		if _, isNS := it.GetLabels()[labelNamespace]; isNS {
@@ -533,18 +555,18 @@ func (p *SnapshotClonePromoter) findPromotedSnapshot(ctx context.Context, snapNa
 
 // createROXFromSnapshot is cloneROX with an explicit size, for namespaces
 // that have no writer PVC to size from.
-func (p *SnapshotClonePromoter) createROXFromSnapshot(ctx context.Context, ns, hash, roxName, snapName string, sizeQty resource.Quantity) error {
+func (p *SnapshotClonePromoter) createROXFromSnapshot(ctx context.Context, ns, hash, roxName, snapName string, sizeQty resource.Quantity, sourceNS string) error {
 	apiGroup := "snapshot.storage.k8s.io"
 	roxPVC := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      roxName,
-			Namespace: ns,
+			Name:        roxName,
+			Annotations: map[string]string{captureHashAnnotation: hash},
+			Namespace:   ns,
 			Labels: map[string]string{
 				"app.kubernetes.io/managed-by": "nvsnap",
 				"nvsnap.io/per-capture":        "true",
 				"nvsnap.io/role":               "reader",
 				labelHashShort:                 ShortHash(hash),
-				labelNamespace:                 ns,
 			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
@@ -554,21 +576,43 @@ func (p *SnapshotClonePromoter) createROXFromSnapshot(ctx context.Context, ns, h
 			DataSource:       &corev1.TypedLocalObjectReference{APIGroup: &apiGroup, Kind: "VolumeSnapshot", Name: snapName},
 		},
 	}
-	if _, err := p.KubeClient.CoreV1().PersistentVolumeClaims(ns).Create(ctx, roxPVC, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
-		return fmt.Errorf("create rox PVC %s/%s: %w", ns, roxName, err)
+	if sourceNS != ns {
+		roxPVC.Labels[labelNamespace] = ns
+	}
+	claims := p.KubeClient.CoreV1().PersistentVolumeClaims(ns)
+	c, err := claims.Create(ctx, roxPVC, metav1.CreateOptions{})
+	created := err == nil
+	if apierrors.IsAlreadyExists(err) {
+		c, err = claims.Get(ctx, roxName, metav1.GetOptions{})
+	}
+	if err != nil {
+		return fmt.Errorf("create reader PVC %s/%s: %w", ns, roxName, err)
+	}
+	if err := validateReader(c, hash, p.StorageClass, p.Caps()); err != nil {
+		return err
+	}
+	if created && p.RecordNamespace != "" {
+		return recordCreatedClaim(ctx, p.KubeClient, p.RecordNamespace, hash, sourceNS, c)
 	}
 	return nil
 }
 
 // deleteNamespacedClaims removes the claims, snapshots and contents that
 // EnsureClaim minted for hash in other namespaces.
-func (p *SnapshotClonePromoter) deleteNamespacedClaims(ctx context.Context, hash string) []string {
+func (p *SnapshotClonePromoter) deleteNamespacedClaims(ctx context.Context, hash, ns string) []string {
 	var errs []string
 	sel := labelHashShort + "=" + ShortHash(hash) + "," + labelNamespace
 	if pvcs, err := p.KubeClient.CoreV1().PersistentVolumeClaims("").List(ctx, metav1.ListOptions{LabelSelector: sel}); err == nil {
 		for i := range pvcs.Items {
 			c := &pvcs.Items[i]
-			if derr := p.KubeClient.CoreV1().PersistentVolumeClaims(c.Namespace).Delete(ctx, c.Name, metav1.DeleteOptions{}); derr != nil && !apierrors.IsNotFound(derr) {
+			if c.Name != sharedROXName(hash) && (c.Namespace != ns || !IsPerPodClone(c, hash)) {
+				continue
+			}
+			if h := c.Annotations[captureHashAnnotation]; h != "" && h != hash {
+				continue
+			}
+			pre := metav1.Preconditions{UID: &c.UID, ResourceVersion: &c.ResourceVersion}
+			if derr := p.KubeClient.CoreV1().PersistentVolumeClaims(c.Namespace).Delete(ctx, c.Name, metav1.DeleteOptions{Preconditions: &pre}); derr != nil && !apierrors.IsNotFound(derr) {
 				errs = append(errs, fmt.Sprintf("rox %s/%s: %v", c.Namespace, c.Name, derr))
 			}
 		}

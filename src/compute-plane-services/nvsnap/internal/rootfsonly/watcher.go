@@ -19,6 +19,7 @@ package rootfsonly
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
@@ -119,7 +120,7 @@ type Watcher struct {
 
 	// internal state
 	sem      chan struct{}
-	captured sync.Map // UID → struct{} while scheduled or final, refusedExpiry if only expiry remains
+	captured sync.Map // UID → struct{} while scheduled or final, refusedExpiry or scopeRetry for deferred work
 
 	// captureDone, when set, runs after each runCapture exits with the
 	// scheduled UID and whether the capture committed. Test hook only.
@@ -204,7 +205,10 @@ func (w *Watcher) handlePodEvent(ctx context.Context, obj any) {
 			default: // Busy. Leave expiry pending for the next event.
 			}
 		}
-		return
+		retry, occupied := state.(*scopeRetry)
+		if !occupied || *retry == retryFor(pod) || !w.captured.CompareAndDelete(pod.UID, retry) {
+			return
+		}
 	}
 	plog := w.logger().WithField("pod", pod.Namespace+"/"+pod.Name)
 	if !w.isLabeledForCapture(pod) {
@@ -296,6 +300,32 @@ func (w *Watcher) refreshPodForCapture(ctx context.Context, pod *corev1.Pod, log
 	return fresh, true
 }
 
+// A foreign owner can outlive a pod's warmup by hours. Skip repeated
+// prechecks on Ready updates, but re-evaluate after retirement or a scope
+// change even when the pod has not changed. A new stamp or cache salt can
+// select a different hash immediately. No pod environment is retained.
+const scopeBackoff = 5 * time.Minute
+
+type scopeRetry struct {
+	hash, id, salt [sha256.Size]byte
+}
+
+func retryFor(pod *corev1.Pod) scopeRetry {
+	stamp := expiryFor(pod)
+	return scopeRetry{
+		hash: sha256.Sum256([]byte(stamp.hash)),
+		id:   sha256.Sum256([]byte(stamp.id)),
+		salt: sha256.Sum256([]byte(pod.Annotations[CacheSaltAnnotation])),
+	}
+}
+
+// Discard the marker even for a deleted pod that will never resync.
+// Pointer identity protects a newer attempt with the same inputs.
+func (w *Watcher) deferConflict(uid types.UID, retry *scopeRetry) {
+	w.captured.Store(uid, retry)
+	time.AfterFunc(scopeBackoff, func() { w.captured.CompareAndDelete(uid, retry) })
+}
+
 // Retain only the refused stamp, never a pod's environment.
 type refusedExpiry struct{ hash, id string }
 
@@ -319,9 +349,8 @@ func (w *Watcher) expireRefused(ctx context.Context, pod *corev1.Pod) {
 }
 
 // runCapture sleeps WarmupDelay, acquires a concurrency slot, and runs Capture.
-// Failures are logged but don't tear down the watcher; transient errors are
-// retried by re-firing on subsequent Pod Update events (we clear captured
-// on persistent error so the next event re-tries).
+// Transient failures re-arm on the next update. A scope conflict waits for
+// a later resync because a different owner must retire its capture first.
 func (w *Watcher) runCapture(ctx context.Context, pod *corev1.Pod) {
 	// A committed capture or a permanent refusal keeps the UID marked.
 	// Every other exit must allow a later event to retry capture.
@@ -330,8 +359,11 @@ func (w *Watcher) runCapture(ctx context.Context, pod *corev1.Pod) {
 	// defer must not read pod.UID.
 	scheduledUID := pod.UID
 	committed, refused := false, false
+	var retry *scopeRetry
 	defer func() {
-		if !committed && !refused {
+		if retry != nil {
+			w.deferConflict(scheduledUID, retry)
+		} else if !committed && !refused {
 			w.captured.Delete(scheduledUID)
 		}
 		if w.captureDone != nil {
@@ -436,6 +468,12 @@ func (w *Watcher) runCapture(ctx context.Context, pod *corev1.Pod) {
 		if refused || errors.Is(err, cachedirlayout.ErrCredentialAlias) {
 			refused = true
 			log.WithError(err).Warn("watcher: the pod is not captured")
+			return
+		}
+		if errors.Is(err, checkpointstore.ErrScopeConflict) {
+			key := retryFor(pod)
+			retry = &key
+			log.WithField("retry_after", scopeBackoff).WithError(err).Info("watcher: deferring capture of an occupied hash")
 			return
 		}
 		log.WithError(err).Warn("capture failed; will retry on next Update event")

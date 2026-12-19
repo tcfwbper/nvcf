@@ -152,14 +152,19 @@ func TestHarvestRefusesAnUnindexedTreeThatVariesByPod(t *testing.T) {
 	}
 }
 
-// A generation judged by an earlier rule (no rule version in its
-// manifest) is not served until judged again: a helper never seeds an
-// unindexed subset an earlier rule passed. Judged again for a key that
+// A generation judged by an earlier rule is not served until judged
+// again. A draft index used to let a helper seed an
+// unindexed primary subset. Judged again for a key that
 // varies by pod, it is refused; for one that does not, it is servable.
 func TestAGenerationJudgedByAnEarlierRuleIsJudgedAgain(t *testing.T) {
 	s := &Store{Root: t.TempDir()}
 	src := t.TempDir()
-	for p, b := range map[string]string{"model_v1/config.json": "{}", "model_v1/rank0.safetensors": "rank zero"} {
+	for p, b := range map[string]string{
+		"model_v1/config.json":                        "{}",
+		"model_v1/rank0.safetensors":                  "rank zero",
+		"model_v1/draft/model.safetensors.index.json": `{"weight_map":{"draft":"draft.safetensors"}}`,
+		"model_v1/draft/draft.safetensors":            "draft weights",
+	} {
 		full := filepath.Join(src, filepath.FromSlash(p))
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			t.Fatal(err)
@@ -177,7 +182,7 @@ func TestAGenerationJudgedByAnEarlierRuleIsJudgedAgain(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// As an earlier build stamped it: complete, no rule version.
+		// As version 2 stamped it, relying on the draft index.
 		p := filepath.Join(gen, ManifestFile)
 		b, err := os.ReadFile(p)
 		if err != nil {
@@ -187,7 +192,7 @@ func TestAGenerationJudgedByAnEarlierRuleIsJudgedAgain(t *testing.T) {
 		if err := json.Unmarshal(b, &raw); err != nil {
 			t.Fatal(err)
 		}
-		delete(raw, "rule")
+		raw["rule"] = 2
 		raw["complete"] = true
 		if b, err = json.Marshal(raw); err != nil {
 			t.Fatal(err)
@@ -217,7 +222,12 @@ func TestAGenerationJudgedByAnEarlierRuleIsJudgedAgain(t *testing.T) {
 func TestFetchAndLinkRefuseAnUnindexedTreeThatVariesByPod(t *testing.T) {
 	s := &Store{Root: t.TempDir()}
 	src := t.TempDir()
-	for p, b := range map[string]string{"model_v1/config.json": "{}", "model_v1/rank0.safetensors": "rank zero"} {
+	for p, b := range map[string]string{
+		"model_v1/config.json":                        "{}",
+		"model_v1/rank0.safetensors":                  "rank zero",
+		"model_v1/draft/model.safetensors.index.json": `{"weight_map":{"draft":"draft.safetensors"}}`,
+		"model_v1/draft/draft.safetensors":            "draft weights",
+	} {
 		full := filepath.Join(src, filepath.FromSlash(p))
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			t.Fatal(err)
@@ -246,5 +256,31 @@ func TestFetchAndLinkRefuseAnUnindexedTreeThatVariesByPod(t *testing.T) {
 	}
 	if len(s.Generations("kfetch"))+len(s.Generations("klink")) != 0 {
 		t.Fatal("a refused fetch or link left a generation")
+	}
+}
+
+func TestPrimaryAndDraftNeedIndependentEvidence(t *testing.T) {
+	files := map[string]string{
+		"model_v1/config.json":                        "{}",
+		"model_v1/draft/config.json":                  "{}",
+		"model_v1/draft/model.safetensors.index.json": `{"weight_map":{"draft":"draft.safetensors"}}`,
+		"model_v1/draft/draft.safetensors":            "draft",
+	}
+	sh := Sharing{VariesByPod: true, ModelDir: "model_v1"}
+	entries, read := variesTree(t, files)
+	for _, sharing := range []Sharing{sh, {}} {
+		if _, err := Shareable(entries, read, sharing); !errors.Is(err, ErrIncomplete) {
+			t.Fatalf("missing primary: %v", err)
+		}
+	}
+	files["model_v1/model.safetensors"] = "primary"
+	entries, read = variesTree(t, files)
+	if _, err := Shareable(entries, read, sh); !errors.Is(err, ErrVariesByPod) {
+		t.Fatalf("unindexed primary: %v", err)
+	}
+	files["model_v1/model.safetensors.index.json"] = `{"weight_map":{"primary":"model.safetensors"}}`
+	entries, read = variesTree(t, files)
+	if v, err := Shareable(entries, read, sh); v != Complete || err != nil {
+		t.Fatalf("both complete: %v %v", v, err)
 	}
 }

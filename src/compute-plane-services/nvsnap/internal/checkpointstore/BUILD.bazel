@@ -23,6 +23,7 @@ go_library(
     visibility = ["//src/compute-plane-services/nvsnap:__subpackages__"],
     deps = [
         "//src/compute-plane-services/nvsnap/internal/cachedirlayout",
+        "//src/compute-plane-services/nvsnap/internal/nscapture",
         "//src/compute-plane-services/nvsnap/internal/tracing",
         "//src/compute-plane-services/nvsnap/internal/treecopy",
         "@com_github_sirupsen_logrus//:logrus",

@@ -1402,6 +1402,9 @@ func TestStructuralRefusalThatFailsToPersistIsWrittenAgainAsARefusal(t *testing.
 	}
 	kc := b.c.a.kubeClient.(*fake.Clientset)
 	failed := false
+	// ClaimRecord starts an asynchronous identity read. Serialize the
+	// reactor installation with the fake client's concurrent Invokes.
+	kc.Lock()
 	kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
 		if failed {
 			return false, nil, nil
@@ -1409,6 +1412,7 @@ func TestStructuralRefusalThatFailsToPersistIsWrittenAgainAsARefusal(t *testing.
 		failed = true
 		return true, nil, errWriteRefused()
 	})
+	kc.Unlock()
 	q := &nscapture.Refusal{Reason: nscapture.ReasonQuiesceRefused, Detail: "a process holds a device the dump cannot save"}
 	if _, err := b.e.CommitRecord(ctx, key, started, nscapture.Record{Key: key, State: nscapture.StateFailed, Scope: plan.Scope, Slots: plan.Slots()}, q); err == nil {
 		t.Fatal("the commit did not fail: the test proves nothing")

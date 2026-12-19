@@ -181,6 +181,14 @@ func (c *criuAutoRestorer) resolveAbandonedVerifies(ctx context.Context, now tim
 		if !ok {
 			continue
 		}
+		if pendingCaptureCleanup(r.Data) || r.Data["state"] == criuGroupStateCapturing {
+			// One write budget per claim. A long outage must not hold
+			// unrelated verifications behind every member's delete retries.
+			rctx, cancel := context.WithTimeout(ctx, groupRecordWriteTimeout)
+			c.recoverCapture(rctx, r, c.watchStart)
+			cancel()
+			continue
+		}
 		if !c.verifyEnded(ctx, r.Data) {
 			// Its namespace lives: ended only when nothing can verify it
 			// any more (resolveOrphanedVerify).

@@ -227,12 +227,57 @@ func holdsNvidiaFD(fdDir string) bool {
 // the workload's pid namespace (-p) as well as its network namespace (-n,
 // abstract unix sockets) and mount namespace (-m, the store path).
 func gpushareTool(ctx context.Context, hostPID int, timeout time.Duration, args ...string) (string, error) {
-	return gpushareToolEnv(ctx, hostPID, nil, timeout, args...)
+	return gpushareToolEnv(ctx, gpuToolTarget{pid: hostPID}, nil, timeout, args...)
+}
+
+type gpuToolTarget struct {
+	pid           int
+	restoredStart uint64 // agent's clock, zero for source operations
+}
+
+func restoredGPUTarget(procBase string, pid int) (gpuToolTarget, error) {
+	start, err := procStartTime(procBase, pid)
+	if err != nil {
+		return gpuToolTarget{}, fmt.Errorf("read restored root %d start time: %w", pid, err)
+	}
+	if start == 0 {
+		return gpuToolTarget{}, fmt.Errorf("restored root %d has no start time", pid)
+	}
+	return gpuToolTarget{pid: pid, restoredStart: start}, nil
+}
+
+// /proc start ticks are relative to the reader's boottime namespace.
+// CRIU can shift boottime even without --clock-at. The resume tool must
+// read the same ticks as the restored control thread. Source rollback
+// keeps the clock used to write the suspend markers.
+func (t gpuToolTarget) enter(procBase string) ([]string, []*os.File, error) {
+	kinds := []string{"mnt", "pid", "net", "ipc", "uts"}
+	if t.restoredStart != 0 {
+		// Only skip time on kernels without time namespaces. A missing
+		// target namespace must stop this resume before the tool starts.
+		if _, err := os.Stat("/proc/self/ns/time"); !os.IsNotExist(err) {
+			kinds = append(kinds, "time")
+		}
+	}
+	args, files, err := nsenterByFD(procBase, t.pid, kinds, true, 3)
+	if err != nil {
+		return nil, nil, err
+	}
+	if t.restoredStart != 0 {
+		// GPU discovery may have taken a minute. Recheck the root after
+		// opening the descriptors, still on the agent's clock.
+		start, err := procStartTime(procBase, t.pid)
+		if err != nil || start != t.restoredStart {
+			closeFiles(files)
+			return nil, nil, fmt.Errorf("cannot verify restored root %d after opening its namespaces", t.pid)
+		}
+	}
+	return args, files, nil
 }
 
 // gpushareToolEnv is gpushareTool with extra environment for the tool.
-func gpushareToolEnv(ctx context.Context, hostPID int, env []string, timeout time.Duration, args ...string) (string, error) {
-	nsArgs, files, err := nsenterByFD(hostProcBase(), hostPID, []string{"mnt", "pid", "net", "ipc", "uts"}, true, 3)
+func gpushareToolEnv(ctx context.Context, target gpuToolTarget, env []string, timeout time.Duration, args ...string) (string, error) {
+	nsArgs, files, err := target.enter(hostProcBase())
 	if err != nil {
 		return "", fmt.Errorf("%s: enter the workload's namespaces: %w", gpushareToolName, err)
 	}
@@ -278,7 +323,8 @@ var gpushareToolRun = gpushareToolEnv
 // would.
 func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir string, syncOpen time.Duration, log *logrus.Entry) (gpus string, suspended bool, err error) {
 	store := GPUShareStoreInContainer
-	gpus, err = gpushareToolRun(ctx, hostPID, podGPUEnv(hostPID), time.Minute, "gpus")
+	source := gpuToolTarget{pid: hostPID}
+	gpus, err = gpushareToolRun(ctx, source, podGPUEnv(hostPID), time.Minute, "gpus")
 	if err != nil {
 		return "", false, err
 	}
@@ -292,7 +338,7 @@ func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir str
 	// client went away, the group's driver timed out): killed half-way, it
 	// would leave the source in a state nothing records. nsenter forks the
 	// tool, so a cancel would kill only nsenter and lose the tool's result.
-	_, err = gpushareToolRun(context.WithoutCancel(ctx), hostPID, nil, 30*time.Minute, args...)
+	_, err = gpushareToolRun(context.WithoutCancel(ctx), source, nil, 30*time.Minute, args...)
 	// A suspend that exited 0 finished, however much it printed: only the
 	// log line below reads its stdout.
 	if err != nil && !errors.Is(err, errToolStdoutCut) {
@@ -302,7 +348,7 @@ func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir str
 		Info("gpushare: suspended")
 	// A stop reads no result from stdout either: one that exited 0
 	// finished, however much it printed.
-	if _, err := gpushareToolRun(ctx, hostPID, nil, 2*time.Minute, append([]string{"stop"}, intsToStrings(pids)...)...); err != nil && !errors.Is(err, errToolStdoutCut) {
+	if _, err := gpushareToolRun(ctx, source, nil, 2*time.Minute, append([]string{"stop"}, intsToStrings(pids)...)...); err != nil && !errors.Is(err, errToolStdoutCut) {
 		return "", true, err
 	}
 	return gpus, true, nil
@@ -351,11 +397,11 @@ func rollbackFailed(err error) bool {
 // resumed, waiting at most syncOpen for the driver's verdict (--sync-open;
 // fabricOpener). Zero: they go through at once, as before.
 func gpushareResume(ctx context.Context, hostPID int, pids []int, gpuMap, fabricDir string, syncOpen time.Duration, log *logrus.Entry) error {
-	_, err := gpushareResumeWithGPUsOf(ctx, hostPID, hostPID, pids, gpuMap, fabricDir, false, syncOpen, 0, log)
+	_, err := gpushareResumeWithGPUsOf(ctx, gpuToolTarget{pid: hostPID}, hostPID, pids, gpuMap, fabricDir, false, syncOpen, 0, log)
 	return err
 }
 
-// gpushareResumeWithGPUsOf resumes pids, entered through hostPID, on the
+// gpushareResumeWithGPUsOf resumes pids, entered through target, on the
 // GPUs of gpusPID's pod. They differ for a tree restored into a nested pid
 // namespace: its processes still carry the source pod's GPU environment.
 // holdGate keeps their GPU launches waiting until gpushareOpen: the pods of
@@ -364,9 +410,9 @@ func gpushareResume(ctx context.Context, hostPID int, pids []int, gpuMap, fabric
 // when set, is the CLOCK_MONOTONIC their dump recorded: the tool thaws them
 // only once their clocks have reached it (restore_clock_gpu.go); it
 // returns how long the tool waited for that.
-func gpushareResumeWithGPUsOf(ctx context.Context, hostPID, gpusPID int, pids []int, gpuMap, fabricDir string, holdGate bool, syncOpen time.Duration, clockAt int64, log *logrus.Entry) (time.Duration, error) {
+func gpushareResumeWithGPUsOf(ctx context.Context, target gpuToolTarget, gpusPID int, pids []int, gpuMap, fabricDir string, holdGate bool, syncOpen time.Duration, clockAt int64, log *logrus.Entry) (time.Duration, error) {
 	env := podGPUEnv(gpusPID)
-	if env == nil && gpusPID != hostPID {
+	if env == nil && gpusPID != target.pid {
 		// No UUIDs in NVIDIA_VISIBLE_DEVICES (GPUs given as device nodes,
 		// e.g. CDI): the pod's GPUs are the nodes in its own /dev. The
 		// restored tree's /dev can also hold the node's other GPUs, which
@@ -380,7 +426,7 @@ func gpushareResumeWithGPUsOf(ctx context.Context, hostPID, gpusPID int, pids []
 	env = append(env, resumeDiagEnv()...)
 	args := gpushareResumeArgs(gpuMap, fabricDir, holdGate, syncOpen, clockAt, pids)
 	t0 := time.Now()
-	out, err := gpushareToolRun(ctx, hostPID, env, gpushareResumeDeadline, args...)
+	out, err := gpushareToolRun(ctx, target, env, gpushareResumeDeadline, args...)
 	if err != nil {
 		return 0, err
 	}

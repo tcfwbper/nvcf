@@ -193,7 +193,10 @@ func readMountinfoFrom(t *testing.T, content string) []mountEntry {
 // appended while earlier members' host checks appended from their
 // goroutines, and findings were lost (review: 255 of 256). Run with -race.
 func TestCapturePreflightKeepsEveryFinding(t *testing.T) {
-	a := &Agent{config: Config{Webhook: WebhookConfig{CaptureLivenessBudget: 300}}}
+	a := &Agent{config: Config{Webhook: WebhookConfig{CaptureLivenessBudget: 300}}, log: quietLog()}
+	// Model a failed peer-client initialization. No rank should attempt
+	// to use the developer's kubeconfig or depend on cluster discovery.
+	a.peerKubeOnce.Do(func() {})
 	const n = 128
 	var ranks []*corev1.Pod
 	for i := range n {

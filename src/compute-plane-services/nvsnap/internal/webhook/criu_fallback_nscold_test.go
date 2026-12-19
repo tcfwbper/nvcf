@@ -465,3 +465,23 @@ func seedSkips(t *testing.T) float64 {
 	}
 	return 0
 }
+
+// Missing driver reports must not redirect a model bundled in the image
+// or put the engine's compile cache on an injected sidecar.
+func TestNSColdIncompleteDriverView(t *testing.T) {
+	b := nsColdBed(t)
+	clear(b.records)
+	b.m.NamespaceCapture.HoldGate = func(context.Context) string { return "peer not reported" }
+	withSeed(b, 1<<20, true, true)
+	p := asUser(nsShapes[0].pods("sr-b", "2")[0])
+	p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,
+		corev1.EnvVar{Name: "HF_HOME", Value: "/bundled/model"}, corev1.EnvVar{Name: "HF_HUB_OFFLINE", Value: "1"})
+	p.Spec.Containers = append([]corev1.Container{{Name: "proxy", Image: "registry.example/proxy:1"}}, p.Spec.Containers...)
+	got := b.admit(t, p)
+	proxy, gpu := got.Spec.Containers[0], got.Spec.Containers[1]
+	if got.Annotations[FallbackReasonAnnotation] != FallbackNSCold || got.Annotations[FallbackCaptureAnnotation] == "" ||
+		fbEnv(proxy)["TRITON_CACHE_DIR"] != "" || fbEnv(gpu)["TRITON_CACHE_DIR"] != testTriton ||
+		fbEnv(gpu)["HF_HOME"] != "/bundled/model" || fbEnv(gpu)["NIM_CACHE_PATH"] != "" || !hasLibrary(gpu) {
+		t.Error("an incomplete view must preserve the offline model and give the GPU container the compile cache and library")
+	}
+}

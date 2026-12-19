@@ -310,6 +310,9 @@ func TestLoggerMasksCredentialsInCommands(t *testing.T) {
 		}
 	}
 	for _, in := range []string{
+		"request failed: X-API-Key: first," + canary,
+		`{"env":[{"name":"API_KEY","value":"` + canary + `"}]}`,
+		`[{"value":"` + canary + `","key":"HF_TOKEN"}]`,
 		"tool --token-type Bearer --token " + canary,
 		"tool --auth-type Basic --password " + canary,
 		"--auth bearer --token " + canary,
@@ -494,5 +497,12 @@ func TestMixedQuotedUnterminatedArgument(t *testing.T) {
 	in := `{\"token\":\"--password\"} tool --token='x}` + "\n" + canary
 	if got := String(in); strings.Contains(got, canary) {
 		t.Errorf("continuation after a brace escaped the mask: %q", got)
+	}
+}
+
+func TestNonSecretEnv(t *testing.T) {
+	const raw = `{"name":"MAX_TOKENS","value":"1024"}`
+	if got := String(raw); got != raw {
+		t.Errorf("changed safe setting: %q", got)
 	}
 }

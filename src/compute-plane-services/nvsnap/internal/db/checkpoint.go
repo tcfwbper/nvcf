@@ -18,6 +18,7 @@ limitations under the License.
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -420,6 +421,12 @@ func (d *DB) GetCheckpoint(id string) (*Checkpoint, error) {
 //
 // Limit clamps to [1, 100], default 10.
 func (d *DB) LookupCheckpoints(c LookupCriteria) ([]Checkpoint, error) {
+	return d.LookupCheckpointPage(context.Background(), c, 0)
+}
+
+// LookupCheckpointPage allows the server to apply manifest authorization
+// before the result limit, even when an earlier page was entirely ineligible.
+func (d *DB) LookupCheckpointPage(ctx context.Context, c LookupCriteria, offset int) ([]Checkpoint, error) {
 	if c.ImageRef == "" {
 		return nil, fmt.Errorf("LookupCheckpoints: ImageRef is required")
 	}
@@ -438,8 +445,13 @@ func (d *DB) LookupCheckpoints(c LookupCriteria) ([]Checkpoint, error) {
 		// One rank of a workload instance's capture restores only with
 		// its instance, through the agent's group record.
 		"workload_type != 'criu-instance'", // checkpointstore.InstanceCaptureWorkloadType
+		"pvc_promote_state IN ('', 'ready')",
 	}
 	args := []interface{}{c.ImageRef}
+	if c.Namespace != "" {
+		conditions = append(conditions, "namespace = ?")
+		args = append(args, c.Namespace)
+	}
 
 	if c.ModelID != "" {
 		conditions = append(conditions, "model_id = ?")
@@ -464,9 +476,9 @@ func (d *DB) LookupCheckpoints(c LookupCriteria) ([]Checkpoint, error) {
 	// via placeholders in args, never concatenated into the query string.
 	query := "SELECT " + checkpointColumns +
 		" FROM checkpoints WHERE " + strings.Join(conditions, " AND ") +
-		" ORDER BY created_at DESC LIMIT " + strconv.Itoa(limit)
+		" ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
 
-	rows, err := d.db.Query(query, args...)
+	rows, err := d.db.QueryContext(ctx, query, append(args, limit, offset)...)
 	if err != nil {
 		return nil, err
 	}

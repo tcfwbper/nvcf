@@ -54,6 +54,9 @@ func (a *Agent) reapNode(ctx context.Context, now time.Time) {
 	a.recordBundleDigest(ctx)
 	a.reapGPUShareStores(pods.Items, now)
 	a.reapCheckpoints(ctx, pods.Items, now)
+	if a.localCaptures != nil {
+		a.reapDeferredRetirements(ctx)
+	}
 	a.reapBundleVersions(pods.Items, now)
 	a.syncCompanionTools()
 	if criuIsDefault() {

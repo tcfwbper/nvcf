@@ -56,7 +56,7 @@ type Checkpoint struct {
 	ImageRef          string   `json:"imageRef,omitempty"`
 	ImageDigest       string   `json:"imageDigest,omitempty"`
 	ModelID           string   `json:"modelId,omitempty"`
-	EngineFlags       []string `json:"engineFlags,omitempty"`
+	EngineFlags       []string `json:"-"` // Internal lookup input. May contain credentials.
 	GPUType           string   `json:"gpuType,omitempty"`
 	GPUCount          int      `json:"gpuCount,omitempty"`
 	DriverVersion     string   `json:"driverVersion,omitempty"`
@@ -96,6 +96,7 @@ const (
 // See nvsnap#59 for the design rationale; NVCA's Hook A uses this
 // to dedup checkpoints across function-version-IDs.
 type LookupCriteria struct {
+	Namespace   string   // target namespace for restore candidates
 	ImageRef    string   // required
 	ModelID     string   // optional
 	EngineFlags []string // optional, canonicalized server-side

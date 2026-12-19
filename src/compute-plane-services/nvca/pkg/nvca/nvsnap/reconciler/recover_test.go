@@ -42,7 +42,7 @@ func coldCFS(fvID string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": nvsnapv1alpha1.SchemeGroupVersion.String(),
 		"kind":       "NvSnapFunctionState",
-		"metadata":   map[string]any{"name": fvID},
+		"metadata":   map[string]any{"name": fvID, "annotations": map[string]any{lookupNamespaceAnnotation: "ns1"}},
 		"spec":       map[string]any{"functionVersionID": fvID},
 	}}
 }
@@ -60,7 +60,7 @@ func TestReconcileRecoversExistingCapture(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/api/v1/checkpoints/lookup"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"matches": []map[string]any{{"hash": hash, "checkpointId": "ck-rec", "imageRef": image}},
+				"matches": []map[string]any{{"namespace": "ns1", "hash": hash, "checkpointId": "ck-rec", "imageRef": image}},
 			})
 		case strings.Contains(r.URL.Path, "/pvc-state"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"hash": hash, "state": "ready", "pvc_name": "rox-deadbeef"})
@@ -104,7 +104,7 @@ func TestReconcileRecovery_SkipsFailedPromote(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/api/v1/checkpoints/lookup"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"matches": []map[string]any{{"hash": hash, "imageRef": image}},
+				"matches": []map[string]any{{"namespace": "ns1", "hash": hash, "imageRef": image}},
 			})
 		case strings.Contains(r.URL.Path, "/pvc-state"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"hash": hash, "state": "failed"})

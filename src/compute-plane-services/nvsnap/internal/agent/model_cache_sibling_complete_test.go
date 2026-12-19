@@ -39,7 +39,7 @@ func nonVaryingWorkerCachePod(t *testing.T, name, node string, uid types.UID) *c
 	init := &pod.Spec.InitContainers[0]
 	init.Env = append(init.Env, corev1.EnvVar{Name: "NGC_NODE_CACHE_DIR", Value: "/ngc-node-cache"})
 	pod = relabel(t, pod)
-	if d, _ := webhook.ResolveModelCacheDownload(context.Background(), nil, pod, 0); d.VariesByPod {
+	if d, _ := webhook.ResolveModelCacheDownload(context.Background(), testCacheTenants{}, pod, 0); d.VariesByPod {
 		t.Fatal("fixture: the worker's download should not vary by pod")
 	}
 	return pod

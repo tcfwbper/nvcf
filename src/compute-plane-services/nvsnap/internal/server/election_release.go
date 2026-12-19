@@ -35,10 +35,11 @@ import (
 // electionReleaser holds the cluster access the release needs; both the
 // HTTP handler and the reconciler use it.
 type electionReleaser struct {
-	kube    kubernetes.Interface
-	leaseNS string
-	log     logrus.FieldLogger
-	now     func() time.Time
+	kube        kubernetes.Interface
+	leaseNS     string
+	tenantLabel string
+	log         logrus.FieldLogger
+	now         func() time.Time
 	// promoteState reads the durable promote state of a hash from the
 	// catalog ("" when no capture row has one). Reconcile uses it to
 	// decide the fate of gated followers whose election is gone. nil
@@ -64,7 +65,39 @@ func (r *electionReleaser) listGated(ctx context.Context, hash string) ([]corev1
 	if err != nil {
 		return nil, fmt.Errorf("list gated followers: %w", err)
 	}
-	return pods.Items, nil
+	var followers []corev1.Pod
+	for i := range pods.Items {
+		if followerOf(&pods.Items[i], hash) {
+			followers = append(followers, pods.Items[i])
+		}
+	}
+	return followers, nil
+}
+
+// A short label is an index, not proof of which capture a pod follows.
+func followerOf(p *corev1.Pod, hash string) bool {
+	return p.UID != "" && checkpointstore.IsHash(hash) && p.Annotations[election.HashAnnotation] == hash &&
+		p.Annotations[election.RoleAnnotation] == string(election.RoleFollower) &&
+		p.Labels[election.HashLabel] == checkpointstore.ShortHash(hash) && p.Labels[election.GatedLabel] == "true"
+}
+
+func (r *electionReleaser) currentLease(ctx context.Context, hash string) (*coordinationv1.Lease, error) {
+	l, err := r.kube.CoordinationV1().Leases(r.leaseNS).Get(ctx, election.LeaseName(hash), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if l.Annotations[election.HashAnnotation] != hash || l.Labels[election.LeaseKindLabel] != election.LeaseKindValue {
+		return nil, errElectionReplaced
+	}
+	return l, nil
+}
+
+func (r *electionReleaser) deleteFollower(ctx context.Context, p *corev1.Pod) error {
+	pre := &metav1.Preconditions{UID: &p.UID, ResourceVersion: &p.ResourceVersion}
+	return r.kube.CoreV1().Pods(p.Namespace).Delete(ctx, p.Name, metav1.DeleteOptions{Preconditions: pre})
 }
 
 // release drops the scheduling gate on every gated follower of hash and
@@ -78,10 +111,18 @@ func (r *electionReleaser) listGated(ctx context.Context, hash string) ([]corev1
 // and admission takes the completed-capture path, which mints the claim.
 // One whose claim cannot be checked stays gated for the orphan sweep.
 func (r *electionReleaser) release(ctx context.Context, hash string) (released int, err error) {
+	lease, err := r.currentLease(ctx, hash)
+	if err != nil {
+		return 0, err
+	}
 	pods, err := r.listGated(ctx, hash)
 	if err != nil {
 		return 0, err
 	}
+	return r.releaseFollowers(ctx, hash, pods, lease)
+}
+
+func (r *electionReleaser) releaseFollowers(ctx context.Context, hash string, pods []corev1.Pod, lease *coordinationv1.Lease) (released int, err error) {
 	var claimless []*corev1.Pod
 	for i := range pods {
 		p := &pods[i]
@@ -103,14 +144,16 @@ func (r *electionReleaser) release(ctx context.Context, hash string) (released i
 		}
 		released++
 	}
-	r.deleteLease(ctx, hash)
+	if err := r.retireLease(ctx, hash, lease); err != nil {
+		return released, err
+	}
 	for _, p := range claimless {
 		log := r.log.WithFields(logrus.Fields{"pod": p.Namespace + "/" + p.Name, "hash": checkpointstore.ShortHash(hash)})
 		if metav1.GetControllerOf(p) == nil {
 			log.Warn("election: follower's restore claim is missing and it has no controller; left gated (delete it by hand)")
 			continue
 		}
-		if err := r.kube.CoreV1().Pods(p.Namespace).Delete(ctx, p.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.deleteFollower(ctx, p); err != nil && !apierrors.IsNotFound(err) {
 			return released, fmt.Errorf("recreate %s/%s without its restore claim: %w", p.Namespace, p.Name, err)
 		}
 		log.Info("election: follower's restore claim is missing; deleted so admission restores it with the claim")
@@ -130,6 +173,7 @@ const ungateAttempts = 5
 // fails the test and is re-read; one that no longer carries the gate is
 // only marked.
 func (r *electionReleaser) ungate(ctx context.Context, p *corev1.Pod) error {
+	uid, hash := p.UID, p.Annotations[election.HashAnnotation]
 	pods := r.kube.CoreV1().Pods(p.Namespace)
 	var err error
 	for attempt := 0; attempt < ungateAttempts; attempt++ {
@@ -138,7 +182,13 @@ func (r *electionReleaser) ungate(ctx context.Context, p *corev1.Pod) error {
 				return err
 			}
 		}
-		var ops []map[string]any
+		if p.UID != uid || !followerOf(p, hash) {
+			return errElectionReplaced
+		}
+		ops := []map[string]any{{"op": "test", "path": "/metadata/uid", "value": uid}}
+		if p.ResourceVersion != "" {
+			ops = append(ops, map[string]any{"op": "test", "path": "/metadata/resourceVersion", "value": p.ResourceVersion})
+		}
 		for i, g := range p.Spec.SchedulingGates {
 			if g.Name == election.GateName {
 				path := fmt.Sprintf("/spec/schedulingGates/%d", i)
@@ -148,11 +198,7 @@ func (r *electionReleaser) ungate(ctx context.Context, p *corev1.Pod) error {
 				break
 			}
 		}
-		if p.Labels == nil {
-			ops = append(ops, map[string]any{"op": "add", "path": "/metadata/labels", "value": map[string]string{election.GatedLabel: "false"}})
-		} else {
-			ops = append(ops, map[string]any{"op": "add", "path": "/metadata/labels/" + strings.ReplaceAll(election.GatedLabel, "/", "~1"), "value": "false"})
-		}
+		ops = append(ops, map[string]any{"op": "add", "path": "/metadata/labels/" + strings.ReplaceAll(election.GatedLabel, "/", "~1"), "value": "false"})
 		patch, merr := json.Marshal(ops)
 		if merr != nil {
 			return merr
@@ -174,11 +220,14 @@ func (r *electionReleaser) restoreClaimPresent(ctx context.Context, pod *corev1.
 		if v.PersistentVolumeClaim == nil || v.PersistentVolumeClaim.ClaimName != claim {
 			continue
 		}
-		_, err := r.kube.CoreV1().PersistentVolumeClaims(pod.Namespace).Get(ctx, claim, metav1.GetOptions{})
+		pvc, err := r.kube.CoreV1().PersistentVolumeClaims(pod.Namespace).Get(ctx, claim, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
 			return false, nil
 		}
-		return err == nil, err
+		if err != nil || !checkpointstore.IsCaptureReader(pvc, hash) {
+			return false, err
+		}
+		return checkpointstore.FilesystemOwnerAllows(ctx, r.kube, r.leaseNS, hash, pod.Namespace, r.tenantLabel)
 	}
 	return true, nil
 }
@@ -197,6 +246,12 @@ func (r *electionReleaser) restoreClaimPresent(ctx context.Context, pod *corev1.
 // starts a new election instead. Only the followers listed before the
 // retirement are deleted, so a new election's pods are never touched.
 func (r *electionReleaser) evict(ctx context.Context, hash, reason string, failed *coordinationv1.Lease) (evicted int, err error) {
+	if failed == nil {
+		failed, err = r.currentLease(ctx, hash)
+		if err != nil {
+			return 0, err
+		}
+	}
 	pods, err := r.listGated(ctx, hash)
 	if err != nil {
 		return 0, err
@@ -209,6 +264,10 @@ func (r *electionReleaser) evict(ctx context.Context, hash, reason string, faile
 		}
 		return 0, fmt.Errorf("retire election lease: %w", err)
 	}
+	return r.evictFollowers(ctx, hash, reason, pods)
+}
+
+func (r *electionReleaser) evictFollowers(ctx context.Context, hash, reason string, pods []corev1.Pod) (evicted int, err error) {
 	for i := range pods {
 		p := &pods[i]
 		if metav1.GetControllerOf(p) == nil {
@@ -216,7 +275,7 @@ func (r *electionReleaser) evict(ctx context.Context, hash, reason string, faile
 				Warn("election: gated follower has no controller; left gated (delete it by hand)")
 			continue
 		}
-		if err := r.kube.CoreV1().Pods(p.Namespace).Delete(ctx, p.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.deleteFollower(ctx, p); err != nil && !apierrors.IsNotFound(err) {
 			return evicted, fmt.Errorf("evict %s/%s: %w", p.Namespace, p.Name, err)
 		}
 		evicted++
@@ -234,19 +293,15 @@ func (r *electionReleaser) evict(ctx context.Context, hash, reason string, faile
 func (r *electionReleaser) retireLease(ctx context.Context, hash string, failed *coordinationv1.Lease) error {
 	leases := r.kube.CoordinationV1().Leases(r.leaseNS)
 	name := election.LeaseName(hash)
+	if failed == nil {
+		return nil
+	}
 	target := failed
 	return retry.OnError(leaseRetireBackoff, func(err error) bool {
 		return ctx.Err() == nil && !errors.Is(err, errElectionReplaced)
 	}, func() error {
-		if target == nil {
-			cur, err := leases.Get(ctx, name, metav1.GetOptions{})
-			if apierrors.IsNotFound(err) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			target = cur
+		if target.Name != name || target.Namespace != r.leaseNS || target.Annotations[election.HashAnnotation] != hash || target.Labels[election.LeaseKindLabel] != election.LeaseKindValue {
+			return errElectionReplaced
 		}
 		uid, rv := target.UID, target.ResourceVersion
 		err := leases.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}})
@@ -268,12 +323,6 @@ func (r *electionReleaser) retireLease(ctx context.Context, hash string, failed 
 		target = cur
 		return err
 	})
-}
-
-func (r *electionReleaser) deleteLease(ctx context.Context, hash string) {
-	if err := r.kube.CoordinationV1().Leases(r.leaseNS).Delete(ctx, election.LeaseName(hash), metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		r.log.WithError(err).WithField("hash", checkpointstore.ShortHash(hash)).Warn("election: lease delete failed")
-	}
 }
 
 // onPromoteState reacts to the agent's promote state for hash.
@@ -319,7 +368,7 @@ func (r *electionReleaser) reconcile(ctx context.Context) {
 	for i := range leases.Items {
 		l := &leases.Items[i]
 		hash := l.Annotations[election.HashAnnotation]
-		if hash == "" {
+		if !checkpointstore.IsHash(hash) || l.Name != election.LeaseName(hash) {
 			continue
 		}
 		// The promote handler persists ready before it releases the
@@ -382,10 +431,12 @@ func (r *electionReleaser) reconcileOrphans(ctx context.Context) {
 		r.log.WithError(err).Warn("election: list gated followers failed")
 		return
 	}
-	hashes := map[string]bool{}
+	// Only settle pods in this snapshot. A later election might have
+	// started by the time we act, even for this exact hash.
+	hashes := map[string][]corev1.Pod{}
 	for i := range pods.Items {
-		if h := pods.Items[i].Annotations[election.HashAnnotation]; h != "" {
-			hashes[h] = true
+		if h := pods.Items[i].Annotations[election.HashAnnotation]; followerOf(&pods.Items[i], h) {
+			hashes[h] = append(hashes[h], pods.Items[i])
 		}
 	}
 	if len(hashes) == 0 {
@@ -401,7 +452,7 @@ func (r *electionReleaser) reconcileOrphans(ctx context.Context) {
 	for i := range leases.Items {
 		delete(hashes, leases.Items[i].Annotations[election.HashAnnotation])
 	}
-	for hash := range hashes {
+	for hash, followers := range hashes {
 		log := r.log.WithField("hash", checkpointstore.ShortHash(hash))
 		state, err := r.promoteState(hash)
 		if err != nil {
@@ -411,14 +462,16 @@ func (r *electionReleaser) reconcileOrphans(ctx context.Context) {
 		}
 		switch state {
 		case "ready":
-			n, err := r.release(ctx, hash)
+			n, err := r.releaseFollowers(ctx, hash, followers, nil)
 			if err != nil {
 				log.WithError(err).Warn("election: release of orphaned followers failed")
 				continue
 			}
 			log.WithField("released", n).Info("election: followers admitted after the release were released")
 		case "failed", "":
-			r.evictLogged(ctx, hash, "followers outlived their election", nil)
+			if _, err := r.evictFollowers(ctx, hash, "followers outlived their election", followers); err != nil {
+				log.WithError(err).Warn("election: orphan eviction incomplete")
+			}
 		default:
 			log.WithField("state", state).Debug("election: orphaned followers wait for the promote in progress")
 		}

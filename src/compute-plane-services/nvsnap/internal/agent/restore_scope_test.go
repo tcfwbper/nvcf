@@ -7,24 +7,29 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 func TestSameRestoreTenant(t *testing.T) {
 	ns := func(name string, labels map[string]string) *corev1.Namespace {
-		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
+		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name + "-uid"), Labels: labels}}
 	}
 	kube := fake.NewSimpleClientset(
 		ns("rs-team-a", map[string]string{"org": "acme"}),
@@ -52,10 +57,11 @@ func TestSameRestoreTenant(t *testing.T) {
 		{"rs-plain-1", "", false},
 		{"", "rs-plain-1", false},
 	} {
-		got, err := a.sameRestoreTenant(context.Background(), tc.podNS, tc.captureNS)
-		if err != nil {
-			t.Fatalf("%s <- %s: %v", tc.podNS, tc.captureNS, err)
-		}
+		src, _ := a.filesystemScope(t.Context(), tc.captureNS)
+		dst, _ := a.filesystemScope(t.Context(), tc.podNS)
+		meta := map[string]string{}
+		src.Stamp(meta)
+		got := dst.Allows(meta)
 		if got != tc.want {
 			t.Errorf("%s <- %s: same tenant = %v, want %v", tc.podNS, tc.captureNS, got, tc.want)
 		}
@@ -66,8 +72,7 @@ func TestSameRestoreTenant(t *testing.T) {
 func TestSameRestoreTenantFailsClosedOnUnreadableNamespace(t *testing.T) {
 	kube := fake.NewSimpleClientset()
 	a := &Agent{log: logrus.New(), kubeClient: kube}
-	got, err := a.sameRestoreTenant(context.Background(), "rs-missing-1", "rs-missing-2")
-	if err == nil && got {
+	if _, err := a.filesystemScope(t.Context(), "rs-missing-1"); err == nil {
 		t.Fatal("unreadable namespaces must not be treated as one tenant")
 	}
 }
@@ -76,11 +81,19 @@ func TestSameRestoreTenantFailsClosedOnUnreadableNamespace(t *testing.T) {
 // namespace ns.
 type scopedBackend struct {
 	checkpointstore.Backend
-	ns string
+	ns     string
+	uid    string
+	tenant string
+	method string
 }
 
 func (b scopedBackend) Stat(_ context.Context, hash string) (checkpointstore.Manifest, error) {
-	return checkpointstore.Manifest{Hash: hash, SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: b.ns}}, nil
+	meta := map[string]string{checkpointstore.SourceNamespaceMetaKey: b.ns, checkpointstore.SourceNamespaceUIDMetaKey: b.uid, checkpointstore.SourceTenantMetaKey: b.tenant}
+	return checkpointstore.Manifest{Hash: hash, CaptureMethod: b.method, SourcePodMeta: meta, Volumes: []checkpointstore.VolumeMeta{{Name: "vol", MountPath: "/cache", Type: "emptyDir", FileCount: 1}}}, nil
+}
+
+func (b scopedBackend) Mount(context.Context, string, checkpointstore.VolumeMeta) (checkpointstore.PodMount, error) {
+	return checkpointstore.PodMount{Volume: corev1.Volume{Name: "vol", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}, nil
 }
 
 // The overlay and prep APIs take the pod and the capture from their
@@ -102,7 +115,12 @@ func TestRestoreOverlayAPIsRefuseAnotherTenantsCapture(t *testing.T) {
 			t.Fatal(err)
 		}
 		a.prepJobs = NewPrepJobManager(&fakePreparer{}, nil)
+		a.overlay, _, _ = newTestManager(t)
 		return a
+	}
+	a := newAgent()
+	if _, err := a.PrepareOverlay("tenant-b_p", hash, checkpointstore.VolumeMeta{Name: "v", Type: "emptyDir", MountPath: "/cache"}, ""); !errors.Is(err, webhook.ErrRestoreScope) {
+		t.Errorf("inline prepare accepted foreign capture: %v", err)
 	}
 	for _, tc := range []struct {
 		name, path string
@@ -174,5 +192,78 @@ func TestOverlayLowerDirFollowsSymlinksBeforeAuthorizing(t *testing.T) {
 	}
 	if got := ag.overlayCaptureHash(hint, lower); got != b {
 		t.Fatalf("a hint through a link is authorized as capture %q, want %q", got, b)
+	}
+}
+
+func TestFilesystemRestoreRechecksNamespaceLifetime(t *testing.T) {
+	ctx := t.Context()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-a", UID: "original", Labels: map[string]string{"org": "A"}}}
+	sibling := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sibling", UID: "other", Labels: map[string]string{"org": "B"}}}
+	kc := fake.NewSimpleClientset(ns, sibling)
+	a := &Agent{kubeClient: kc, log: quietLog(), config: Config{TenantLabel: "org"}}
+	hash := strings.Repeat("a", 64)
+	backend := scopedBackend{ns: ns.Name, uid: string(ns.UID), tenant: "tenant:org=A"}
+	a.captureBackend = backend
+	if why := a.overlayScopeMismatch(ctx, "tenant-a_p", hash); why != "" {
+		t.Fatal(why)
+	}
+	mut := &webhook.Mutator{Backend: backend, Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 580}}
+	a.wireCRIUAdmission(mut)
+	for _, tc := range []struct {
+		uid    types.UID
+		tenant string
+	}{{"original", "B"}, {"new", "A"}, {"new", "B"}} {
+		ns.UID, ns.Labels["org"] = tc.uid, tc.tenant
+		if _, err := kc.CoreV1().Namespaces().Update(ctx, ns, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{ns.Name, sibling.Name} {
+			if why := a.overlayScopeMismatch(ctx, name+"_p", hash); why == "" {
+				t.Errorf("%s prepared overlay for old capture after %v", name, tc)
+			}
+			for _, method := range []string{"rootfs", "cachedir"} {
+				backend.method = method
+				mut.Backend = backend
+				for _, selection := range []string{hash, "auto"} {
+					p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: name, Name: "p", Annotations: map[string]string{webhook.RestoreFromAnnotation: selection}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "engine:1"}}}}
+					ops, err := mut.Mutate(ctx, p)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, op := range ops {
+						if !strings.HasPrefix(op.Path, "/metadata/annotations/") {
+							t.Errorf("stale %s admission in %s, %s: unexpected patch %s", method, name, selection, op.Path)
+						}
+					}
+				}
+			}
+		}
+	}
+	a.captureBackend = scopedBackend{ns: ns.Name}
+	if why := a.overlayScopeMismatch(ctx, "tenant-a_p", hash); why == "" {
+		t.Fatal("legacy manifest accepted")
+	}
+}
+
+func TestAgentCapturerRequiresLiveSourceIdentity(t *testing.T) {
+	ctx := t.Context()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "source", UID: "active", Labels: map[string]string{"org": "A", "function-version-id": "fn"}}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name, Name: "pod", UID: "original"}}
+	kc := fake.NewSimpleClientset(ns, pod)
+	a := &Agent{kubeClient: kc, log: quietLog(), config: Config{TenantLabel: "org"}}
+	for _, dir := range []string{"", "/cache"} {
+		w := a.rootfsWatcher(nil, kc, RootfsCaptureConfig{PodCacheDir: dir})
+		if w.Capturer.SourceScope == nil {
+			t.Fatal("source scope not wired")
+		}
+		req := rootfsonly.CaptureRequest{Namespace: ns.Name, Name: pod.Name, PodUID: string(pod.UID)}
+		scope, err := w.Capturer.SourceScope(ctx, req)
+		if err != nil || scope.UID != "active" || scope.Function != "fn" || scope.Tenant != "tenant:org=A" {
+			t.Fatalf("source %+v: %v", scope, err)
+		}
+		req.PodUID = "stale"
+		if _, err = w.Capturer.SourceScope(ctx, req); err == nil {
+			t.Fatal("old pod authorized with current namespace labels")
+		}
 	}
 }

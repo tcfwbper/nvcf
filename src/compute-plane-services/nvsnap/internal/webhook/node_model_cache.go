@@ -51,9 +51,10 @@ const (
 	ModelCacheInitAnnotation = "nvsnap.io/model-cache-init"
 )
 
-// TenantScoper names the tenant of a namespace (tenant.Resolver).
+// TenantScoper checks the current namespace (tenant.Resolver).
+// An empty result disables model cache access for this operation.
 type TenantScoper interface {
-	Scope(ctx context.Context, ns string) string
+	ModelCacheScope(ctx context.Context, ns string) string
 }
 
 // NodeModelCache configures the node-local model cache.
@@ -299,9 +300,12 @@ func ResolveModelCacheDownload(ctx context.Context, tenants TenantScoper, pod *c
 	if !ok {
 		return d, false
 	}
-	scope := "namespace:" + pod.Namespace
-	if tenants != nil {
-		scope = tenants.Scope(ctx, pod.Namespace)
+	if tenants == nil {
+		return d, false
+	}
+	scope := tenants.ModelCacheScope(ctx, pod.Namespace)
+	if scope == "" {
+		return d, false
 	}
 	varies := variesByPod(pod, &init)
 	recipe := downloadRecipe(pod, &init)

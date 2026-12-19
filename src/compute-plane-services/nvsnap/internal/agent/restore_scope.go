@@ -9,36 +9,54 @@ import (
 	"fmt"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 )
 
-// sameRestoreTenant reports whether pods in namespace podNS may restore a
-// capture taken in namespace captureNS: the same namespace, the same
-// tenant (--tenant-label), or the same function version (the label the
-// platform puts on each function namespace). Both labels are on the
-// namespace, which the platform writes and its workloads cannot.
-func (a *Agent) sameRestoreTenant(ctx context.Context, podNS, captureNS string) (bool, error) {
-	if podNS == "" || captureNS == "" {
-		return false, nil
+// filesystemScope reads both sharing labels and the namespace lifetime in
+// one live read. Neither a cached name nor a hash establishes ownership.
+func (a *Agent) filesystemScope(ctx context.Context, ns string) (checkpointstore.FilesystemScope, error) {
+	var scope checkpointstore.FilesystemScope
+	if a.kubeClient == nil || ns == "" {
+		return scope, errors.New("no namespace identity available")
 	}
-	if podNS == captureNS {
-		return true, nil
-	}
-	if a.tenantScope(podNS) == a.tenantScope(captureNS) {
-		return true, nil
-	}
-	podScope, err := a.criuGroupScope(ctx, podNS)
+	n, err := a.kubeClient.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
 	if err != nil {
-		return false, err
+		return scope, err
 	}
-	captureScope, err := a.criuGroupScope(ctx, captureNS)
+	scope = checkpointstore.NewFilesystemScope(n, a.config.TenantLabel)
+	if scope.Namespace != ns {
+		return checkpointstore.FilesystemScope{}, errors.New("no active namespace identity")
+	}
+	return scope, nil
+}
+
+// A queued pod may have disappeared before its namespace was read.
+// Verify it still belongs to the lifetime recorded on the capture.
+func (a *Agent) captureSourceScope(ctx context.Context, req rootfsonly.CaptureRequest) (checkpointstore.FilesystemScope, error) {
+	scope, _, err := a.captureSourcePod(ctx, req.Namespace, req.Name, req.PodUID)
+	return scope, err
+}
+
+// Read the namespace first. A matching pod UID then proves membership in
+// that lifetime. Derive capture metadata from this same pod snapshot.
+func (a *Agent) captureSourcePod(ctx context.Context, namespace, name, uid string) (checkpointstore.FilesystemScope, *corev1.Pod, error) {
+	scope, err := a.filesystemScope(ctx, namespace)
 	if err != nil {
-		return false, err
+		return scope, nil, err
 	}
-	return strings.HasPrefix(podScope, "function-version/") && podScope == captureScope, nil
+	p, err := a.kubeClient.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return checkpointstore.FilesystemScope{}, nil, err
+	}
+	if uid == "" || string(p.UID) != uid || p.DeletionTimestamp != nil {
+		return checkpointstore.FilesystemScope{}, nil, errors.New("the capture pod was replaced or is terminating")
+	}
+	return scope, p, nil
 }
 
 // overlayScopeMismatch returns why an overlay of capture hash may not be
@@ -59,16 +77,12 @@ func (a *Agent) overlayScopeMismatch(ctx context.Context, podKey, hash string) s
 	if err != nil {
 		return fmt.Sprintf("capture %s: %v", checkpointstore.ShortHash(hash), err)
 	}
-	captureNS := man.SourcePodMeta[checkpointstore.SourceNamespaceMetaKey]
-	if captureNS == "" {
-		return "the capture records no source namespace"
-	}
-	same, err := a.sameRestoreTenant(ctx, podNS, captureNS)
+	scope, err := a.filesystemScope(ctx, podNS)
 	if err != nil {
-		return fmt.Sprintf("cannot resolve the tenant of namespace %s or %s: %v", podNS, captureNS, err)
+		return fmt.Sprintf("cannot read the destination namespace identity: %v", err)
 	}
-	if !same {
-		return "the capture belongs to another tenant"
+	if !scope.Allows(man.SourcePodMeta) {
+		return "the capture is not authorized for this namespace"
 	}
 	return ""
 }

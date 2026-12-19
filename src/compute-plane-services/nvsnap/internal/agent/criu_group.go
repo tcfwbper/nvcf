@@ -37,6 +37,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
@@ -236,12 +237,22 @@ func parseCRIUGroup(key string, data map[string]string) (webhook.CRIUGroup, bool
 		return webhook.CRIUGroup{}, false
 	}
 	size, err := strconv.Atoi(data["size"])
-	if err != nil || size < 1 {
+	if err != nil || size < 1 || size > len(data) {
 		return webhook.CRIUGroup{}, false
 	}
 	g := webhook.CRIUGroup{Key: key, GPUShare: data["gpushare"] == "true", VerifyNamespace: verifyNamespace(data), IdentityNamespace: data[identityNamespaceKey],
 		Checkpoints: make([]string, size), Nodes: make([]string, size), Companion: make([]bool, size), Containers: make([]string, size), Bundles: make([]string, size), ColdEntrypoints: make([]string, size),
 		ProcessConfigs: make([]string, size)}
+	for k, v := range data {
+		if instance, ok := strings.CutPrefix(k, orphanHoldPrefix); ok {
+			if until, err := time.Parse(time.RFC3339Nano, v); err == nil && time.Now().Before(until) {
+				if g.ColdUntil == nil {
+					g.ColdUntil = map[string]time.Time{}
+				}
+				g.ColdUntil[instance] = until
+			}
+		}
+	}
 	for i := range size {
 		g.Checkpoints[i] = data[fmt.Sprintf("checkpoint.%d", i)]
 		if g.Checkpoints[i] == "" {
@@ -474,6 +485,11 @@ func podRank(pod *corev1.Pod, ordinalKey, sizeKey string) (ordinal, size int, ok
 // an instance of one, so by controller and ordinal alone any replica
 // would fill it, and a capture decided on one would dump another.
 func instanceRanks(pods []corev1.Pod, leader *corev1.Pod, size int, ordinalKey, sizeKey string, keep func(*corev1.Pod) bool) ([]*corev1.Pod, error) {
+	// Both capture and restore use a size from editable annotations. One
+	// pod is required per slot, so never allocate more slots than pods.
+	if size < 1 || size > len(pods) {
+		return nil, fmt.Errorf("cannot assemble %d ranks from %d pods", size, len(pods))
+	}
 	ranks := make([]*corev1.Pod, size)
 	leaderRank, _, leaderRanked := podRank(leader, ordinalKey, sizeKey)
 	for i := range pods {
@@ -1059,7 +1075,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		c.unholdForCapture(ctx, members, log)
 		return true
 	}
-	record, err := c.claimGroupRecord(ctx, key, drv, leader, len(uris), reconfigured)
+	record, err := c.claimCapture(ctx, key, drv, members, reconfigured)
 	if err != nil {
 		log.WithError(err).Warn("CRIU group capture: cannot claim the group record")
 		// Not captured yet: the members are held as before, by the limit
@@ -1088,7 +1104,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	startedAt := record.Data["startedAt"]
 	recordMemberConfigs(record.Data, members, len(ranks), companionContainers)
 	if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		if d["state"] != criuGroupStateCapturing || d["startedAt"] != startedAt {
+		if d["state"] != criuGroupStateCapturing || d["startedAt"] != startedAt || d[nsClaimKey] != record.Data[nsClaimKey] {
 			return false
 		}
 		recordMemberConfigs(d, members, len(ranks), companionContainers)
@@ -1120,8 +1136,11 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 			}
 		}
 	}
-	results, stopped, err := c.checkpointInstance(cctx, ranks, companions, companionContainers, log)
+	results, stopped, err := c.checkpointInstance(cctx, ranks, companions, companionContainers, log, dispatchOf(key, record))
 	data := record.Data
+	delete(data, captureMembersKey)
+	delete(data, captureDriverKey)
+	delete(data, captureDriverEpochKey)
 	if err != nil {
 		c.captureFailed(context.WithoutCancel(ctx), data, members, err, log)
 	} else {
@@ -1214,7 +1233,7 @@ func (c *criuAutoRestorer) commitCapture(ctx context.Context, key, started strin
 	written := false
 	if uerr := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		written = false
-		if d["state"] != criuGroupStateCapturing || d["startedAt"] != started {
+		if d["state"] != criuGroupStateCapturing || d["startedAt"] != started || d[nsClaimKey] != data[nsClaimKey] {
 			return false // another capture took the record over
 		}
 		for k := range d {
@@ -1634,18 +1653,7 @@ func goneOrDeleting(ns *corev1.Namespace, err error) bool {
 	return err == nil && ns.DeletionTimestamp != nil
 }
 
-// claimGroupRecord makes the agent the capturer of key: it creates the
-// record, or takes over one that may be captured again. It returns nil
-// when another agent holds it.
-//
-// replaceIf, when given, also lets it take over a record that may not be
-// captured again but is of another process configuration than the
-// instance's (replaceableRecord): that configuration's attempts start over.
-func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv int, leader *corev1.Pod, size int, replaceIf ...func(map[string]string) bool) (*corev1.ConfigMap, error) {
-	return c.takeGroupRecord(ctx, key, drv, leader, size, nil, replaceIf...)
-}
-
-// takeGroupRecord is claimGroupRecord; finish, when given, changes the
+// takeGroupRecord claims a group for capture. finish, when given, changes the
 // claimed record's data d before it is written, so the record is taken and
 // left in its final state in one write (create or compare-and-swap): an
 // API error leaves the record as it was, not claimed (invariant 7). prev
@@ -1656,7 +1664,7 @@ func (c *criuAutoRestorer) takeGroupRecord(ctx context.Context, key string, drv 
 	}
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	data := map[string]string{"state": criuGroupStateCapturing, "size": strconv.Itoa(size), "captures": "1",
-		"source": leader.Namespace + "/" + leader.Name, "startedAt": time.Now().UTC().Format(time.RFC3339),
+		"source": leader.Namespace + "/" + leader.Name, "startedAt": time.Now().UTC().Format(time.RFC3339Nano),
 		groupAgentBundleKey: c.a.currentBundle(), nsClaimKey: string(uuid.NewUUID())}
 	if drv > 0 {
 		// The driver its key was made with (driver_gate.go).
@@ -1693,6 +1701,12 @@ func (c *criuAutoRestorer) takeGroupRecord(ctx context.Context, key string, drv 
 			// abandons it, then claims it.
 			return nil, nil
 		}
+	}
+	// A different bundle may normally take over a failed capture. Its
+	// claim would erase the original UIDs a restarting agent still needs.
+	// Return a retryable failure so the new attempt releases its holds.
+	if pendingCaptureCleanup(prev.Data) {
+		return nil, errors.New("the previous capture is still replacing its interrupted members")
 	}
 	replace := false
 	boundRecapture := c.boundToEndedNamespace(ctx, prev.Data)
@@ -2243,17 +2257,14 @@ func (c *criuAutoRestorer) updateGroupRecord(ctx context.Context, key string, ch
 
 // updateRecord is updateGroupRecord on the ConfigMap named name.
 func (c *criuAutoRestorer) updateRecord(ctx context.Context, name string, change func(map[string]string) bool) error {
-	_, err := c.updateRecordToken(ctx, name, change)
-	return err
+	return c.updateRecordWithBackoff(ctx, name, retry.DefaultRetry, change)
 }
 
-// updateRecordToken is updateRecord that also returns its write's token,
-// which a write that landed leaves on the record.
-func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, change func(map[string]string) bool) (string, error) {
+func (c *criuAutoRestorer) updateRecordWithBackoff(ctx context.Context, name string, conflicts wait.Backoff, change func(map[string]string) bool) error {
 	token := newGroupWriteToken()
 	// Even a terminal Update error may be from a second PUT within
 	// client-go after a lost response with Retry-After. Remember any PUT
-	// across client-go, RetryOnConflict and our outer retries. A refusal
+	// across client-go, conflicts and our outer retries. A refusal
 	// on the initial GET still means nothing was sent.
 	sent := false
 	once := func(d map[string]string) bool {
@@ -2276,7 +2287,7 @@ func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, c
 	err := retryUntil(octx, groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total, func() (bool, error) {
 		actx, cancel := context.WithTimeout(octx, groupRecordWriteTimeout)
 		defer cancel()
-		err := c.updateRecordOnce(actx, name, once)
+		err := c.updateRecordOnce(actx, name, conflicts, once)
 		if err == nil || !retriableAPIError(err) {
 			final = err
 			return true, nil
@@ -2288,9 +2299,9 @@ func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, c
 	}
 	if err != nil && sent {
 		// Settle on the record before undoing any publication.
-		return token, fmt.Errorf("%w: %v", errRecordWriteUnknown, err)
+		return fmt.Errorf("%w: %s", errRecordWriteUnknown, err.Error())
 	}
-	return token, err
+	return err
 }
 
 // errRecordWriteUnknown is a record write whose outcome is not known: an
@@ -2299,14 +2310,12 @@ func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, c
 // that would undo on a failed write settles it on the record first.
 var errRecordWriteUnknown = errors.New("the record write may have landed")
 
-// updateRecordOnce is one attempt of updateRecord.
-func (c *criuAutoRestorer) updateRecordOnce(ctx context.Context, name string, change func(map[string]string) bool) error {
+// updateRecordOnce is one attempt of updateRecord. A conflict needs a
+// fresh read and decision. The waits share the API calls' deadline.
+func (c *criuAutoRestorer) updateRecordOnce(ctx context.Context, name string, conflicts wait.Backoff, change func(map[string]string) bool) error {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
-	// The attempt's own error: retry.RetryOnConflict returns nil for a
-	// first try that ends with its context (wait.Interrupted), which would
-	// report a write that timed out as done.
 	var last error
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	err := wait.ExponentialBackoffWithContext(ctx, conflicts, func(ctx context.Context) (bool, error) {
 		last = func() error {
 			cm, err := cms.Get(ctx, name, metav1.GetOptions{})
 			if err != nil {
@@ -2321,10 +2330,14 @@ func (c *criuAutoRestorer) updateRecordOnce(ctx context.Context, name string, ch
 			_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
 			return err
 		}()
-		return last
+		if apierrors.IsConflict(last) {
+			return false, nil
+		}
+		return true, last
 	})
-	if err == nil {
-		err = last
+	// Preserve the API error when the conflict budget runs out.
+	if wait.Interrupted(err) && last != nil && ctx.Err() == nil {
+		return last
 	}
 	return err
 }
@@ -2358,7 +2371,7 @@ func recordOf(d map[string]string, id string) bool {
 // liveness probe) would take down an instance resumed after it. Its pods
 // are replaced by a restore instead (captureGroup). stopped reports that
 // a failed capture got as far as stopping the instance.
-func (c *criuAutoRestorer) checkpointInstance(ctx context.Context, ranks, companions []*corev1.Pod, companionContainers map[string]string, log *logrus.Entry) (results []*CheckpointResult, stopped bool, err error) {
+func (c *criuAutoRestorer) checkpointInstance(ctx context.Context, ranks, companions []*corev1.Pod, companionContainers map[string]string, log *logrus.Entry, dispatch *captureDispatch) (results []*CheckpointResult, stopped bool, err error) {
 	defer metrics.Active("checkpoint")()
 	capture := time.Now().UTC().Format("20060102T150405.000000000")
 	reqs := make([]CheckpointRequest, 0, len(ranks)+len(companions))
@@ -2393,7 +2406,7 @@ func (c *criuAutoRestorer) checkpointInstance(ctx context.Context, ranks, compan
 		}
 		return out, true, nil
 	}
-	res, err := c.a.groupCheckpoint(ctx, GroupCheckpointRequest{Members: reqs}, log)
+	res, err := c.a.groupCheckpoint(ctx, GroupCheckpointRequest{Members: reqs, dispatch: dispatch}, log)
 	stopped = res != nil && res.Fabric.Went
 	if err != nil {
 		return nil, stopped, err
@@ -2509,12 +2522,81 @@ func isGroupPlaceholder(pod *corev1.Pod) bool {
 	return pod.Annotations[webhook.CRIUGroupAnnotation] != "" && ok && s >= 2
 }
 
+// An expired follower without a driver can outlive a webhook failure on
+// the leader. A short hold on just this instance makes its replacement
+// start cold even if the leader never appeared. Other deployments using
+// the same capture can still restore.
+const orphanHoldPrefix = "orphaned."
+
+func (c *criuAutoRestorer) recoverOrphanedRank(ctx context.Context, seen *corev1.Pod) {
+	if isCompanion(seen) || seen.CreationTimestamp.IsZero() || time.Since(seen.CreationTimestamp.Time) < groupPlaceholderWait || !waitingV1Placeholder(seen) {
+		return
+	}
+	pods := c.a.kubeClient.CoreV1().Pods(seen.Namespace)
+	p, err := pods.Get(ctx, seen.Name, metav1.GetOptions{})
+	if err != nil || p.UID == "" || p.UID != seen.UID || !waitingV1Placeholder(p) || isCompanion(p) || !c.orphanedRank(ctx, p) {
+		return
+	}
+	if phase, token := podClaim(p); phase != "" {
+		if active, claimErr := c.claimLive(ctx, p, token); claimErr != nil || active {
+			return
+		}
+	}
+	key := p.Annotations[webhook.CRIUGroupAnnotation]
+	// The record can have failed or changed since admission. Its key
+	// must still belong to this configuration and tenant. No checkpoint
+	// is restored, charged or blocked by cleaning up an idle follower.
+	if why, keyErr := c.groupKeyRefusal(ctx, p, key); keyErr != nil || why != "" {
+		return
+	}
+	if _, ok := c.restoredRecordOf(p.UID); ok {
+		return
+	}
+	container := p.Annotations[webhook.CRIURestoreContainerAnnotation]
+	if runs, local, inspectErr := podRunsWorkload(ctx, c.a, p, container); inspectErr != nil || !local || runs {
+		return
+	}
+	instance := groupAttemptKey(p)
+	held := false
+	err = c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		held = false
+		if token := attemptToken(d[instance]); token != "" {
+			lk := leaseKey(token)
+			if c.leaseLive(criuGroupConfigMapName(key), lk, d[lk]) {
+				return false
+			}
+		}
+		now := time.Now()
+		for k, v := range d {
+			if strings.HasPrefix(k, orphanHoldPrefix) {
+				until, _ := time.Parse(time.RFC3339Nano, v)
+				if !now.Before(until) {
+					delete(d, k)
+				}
+			}
+		}
+		d[orphanHoldPrefix+instance] = now.Add(criuGroupPlaceholderWait).UTC().Format(time.RFC3339Nano)
+		held = true
+		return true
+	})
+	if err != nil || !held {
+		return
+	}
+	// A leader joining concurrently must claim the rank before restoring
+	// it. A claim, mark or replacement wins over this stale delete.
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &p.UID, ResourceVersion: &p.ResourceVersion}}
+	if err = pods.Delete(ctx, p.Name, opts); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+		c.a.log.WithError(err).Warn("CRIU group restore: cannot replace the orphaned rank yet")
+	}
+}
+
 func (c *criuAutoRestorer) considerGroupRestore(ctx context.Context, pod *corev1.Pod) {
 	if pod.DeletionTimestamp != nil {
 		return // a leader on its way out restores nothing, and ends nothing
 	}
 	key, size, ok := criuGroupRestoreLeader(pod)
 	if !ok {
+		c.recoverOrphanedRank(ctx, pod)
 		return
 	}
 	if _, done := c.attempted.LoadOrStore("restore/"+string(pod.UID), struct{}{}); done {
@@ -2721,9 +2803,9 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// Every rank's restore is its pod's to ask for, so each is checked as
 	// the leader was (restore_trust.go).
 	for _, p := range ranks {
-		why, err := c.restoreRefusal(ctx, p)
-		if err != nil {
-			log.WithError(err).WithField("placeholder", p.Name).Warn("CRIU group restore: cannot verify a rank's restore yet; trying again on the leader's next event")
+		why, targetErr := c.targetRefusal(ctx, p)
+		if targetErr != nil {
+			log.WithError(targetErr).WithField("placeholder", p.Name).Warn("CRIU group restore: cannot verify a rank's restore yet; trying again on the leader's next event")
 			c.attempted.Delete("restore/" + string(leader.UID))
 			return
 		}
@@ -2918,6 +3000,10 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		// restored instance with a route is watched (its own entries,
 		// never the capture's record, restored_watch_entries.go).
 		if werr := pub.watches(c, key, ranks); werr != nil {
+			return
+		}
+		if placementErr := c.recheckRanks(wctx, key, ranks); placementErr != nil {
+			_ = pub.fail(placementErr)
 			return
 		}
 		// The routes only now, to watched ranks, then the marks. A rank

@@ -439,7 +439,7 @@ func TestResumeSource_UnsyncedOpenIsStalled(t *testing.T) {
 	t.Cleanup(func() { gpushareToolRun = prev })
 	out := "thawed all pids\npid=7 open: ok opened\n"
 	var args []string
-	gpushareToolRun = func(_ context.Context, _ int, _ []string, _ time.Duration, a ...string) (string, error) {
+	gpushareToolRun = func(_ context.Context, _ gpuToolTarget, _ []string, _ time.Duration, a ...string) (string, error) {
 		args = a
 		return out, nil
 	}
@@ -462,4 +462,57 @@ func TestResumeSource_UnsyncedOpenIsStalled(t *testing.T) {
 	if !errors.Is(err, errResumeStalled) || errors.Is(err, errSourceLeftSuspended) || !report.HasCode(err, codeOpenUnsynced) {
 		t.Fatalf("resume through the holder: %v; want stalled, not left suspended", err)
 	}
+}
+
+// Inspect the live descriptors passed by the resume path, without entering
+// anything on the test host. A restored tree can have a boottime offset
+// even when no --clock-at budget was set. Rollback uses the source clock.
+func TestGPUShareResumeTimeNamespace(t *testing.T) {
+	if _, err := os.Stat("/proc/self/ns/time"); os.IsNotExist(err) {
+		t.Skip("kernel without time namespaces")
+	}
+	if admin, err := hasCapability("/proc/self/status", capSysAdmin); err != nil || admin {
+		t.Skip("the agent refuses to enter a workload with CAP_SYS_ADMIN")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	pid := os.Getpid()
+	log := logrus.NewEntry(logrus.New())
+	run := func(restored bool, clock int64) {
+		t.Helper()
+		want := "no"
+		if restored {
+			want = "yes"
+		}
+		probe := `#!/bin/sh
+seen=no
+for arg in "$@"; do
+  case "$arg" in
+    --time=*) [ "${arg#--time=}" -ef /proc/self/ns/time ] || exit 81; seen=yes ;;
+    --root=*|--wd=*) [ -d "${arg#*=}" ] || exit 82 ;;
+  esac
+done
+[ "$seen" = ` + want + ` ] || exit 83
+echo "thawed all pids"
+`
+		if err := os.WriteFile(filepath.Join(dir, "nsenter"), []byte(probe), 0o700); err != nil { //nolint:gosec // private executable stand-in for nsenter
+			t.Fatal(err)
+		}
+		var err error
+		if restored {
+			target, targetErr := restoredGPUTarget(hostProcBase(), pid)
+			if targetErr != nil {
+				t.Fatal(targetErr)
+			}
+			_, err = gpushareResumeWithGPUsOf(t.Context(), target, pid, []int{7}, "", "", false, 0, clock, log)
+		} else {
+			err = gpushareResume(t.Context(), pid, []int{7}, "", "", 0, log)
+		}
+		if err != nil {
+			t.Errorf("restored=%v clock=%d: %v", restored, clock, err)
+		}
+	}
+	run(false, 0)
+	run(true, 0)
+	run(true, 123)
 }

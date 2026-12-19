@@ -344,7 +344,11 @@ func TestSharedVolumeEnsureClaim_RefusesAPrimaryBeingReclaimed(t *testing.T) {
 	if _, err := p.Promote(ctx, PromoteInput{Hash: delHash, Namespace: "capture-ns", WriterPVCName: "rwx-" + ShortHash(delHash)}); err != nil {
 		t.Fatalf("Promote: %v", err)
 	}
-	if err := p.markReclaimPending(ctx, "pv-primary", ShortHash(delHash)); err != nil {
+	seen, readErr := p.KubeClient.CoreV1().PersistentVolumes().Get(ctx, "pv-primary", metav1.GetOptions{})
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if err := markObservedVolume(ctx, p.KubeClient, seen, ShortHash(delHash)); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.EnsureClaim(ctx, delHash, "fn-ns"); !errors.Is(err, ErrNotFound) {
@@ -566,7 +570,11 @@ func TestSharedVolumeEnsureClaim_ReadErrorKeepsTheClaim(t *testing.T) {
 func TestSharedVolumeEnsureClaim_ExistingClaimOverAReclaimedPrimary(t *testing.T) {
 	kc, p := promotedWithReader(t)
 	ctx := context.Background()
-	if err := p.markReclaimPending(ctx, "pv-primary", ShortHash(delHash)); err != nil {
+	seen, readErr := p.KubeClient.CoreV1().PersistentVolumes().Get(ctx, "pv-primary", metav1.GetOptions{})
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if err := markObservedVolume(ctx, p.KubeClient, seen, ShortHash(delHash)); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.EnsureClaim(ctx, delHash, "fn-ns"); !errors.Is(err, ErrNotFound) {

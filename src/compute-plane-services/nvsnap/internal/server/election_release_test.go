@@ -364,7 +364,12 @@ func withRestoreClaim(p *corev1.Pod, ns string) *corev1.Pod {
 }
 
 func roxClaim(ns string) *corev1.PersistentVolumeClaim {
-	return &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "rox-" + checkpointstore.ShortHash(electTestHash), Namespace: ns}}
+	class := "model"
+	short := checkpointstore.ShortHash(electTestHash)
+	return &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "rox-" + short, Namespace: ns,
+		Labels:      map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/per-capture": "true", "nvsnap.io/role": "reader", "nvsnap.io/hash-short": short},
+		Annotations: map[string]string{"nvsnap.io/capture-hash": electTestHash}},
+		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "nvsnap-ro-pv-" + short, StorageClassName: &class, AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}}}
 }
 
 // A follower first admitted in a namespace while the promote was minting
@@ -375,6 +380,7 @@ func roxClaim(ns string) *corev1.PersistentVolumeClaim {
 func TestElectionRelease_ReadyRecreatesFollowerWithoutRestoreClaim(t *testing.T) {
 	kc := fake.NewSimpleClientset(
 		withRestoreClaim(gatedFollower("with-claim", true), "fn"), roxClaim("fn"),
+		electionOwner(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn", UID: "live"}},
 		withRestoreClaim(gatedFollower("late", true), "other"),
 		withRestoreClaim(gatedFollower("bare", false), "other"),
 		electionLease("L", time.Now().Add(time.Hour)),
@@ -476,5 +482,116 @@ func TestElectionRelease_UngateSurvivesConcurrentGateRemoval(t *testing.T) {
 	want := []corev1.PodSchedulingGate{{Name: "example.com/provisioning"}}
 	if !raced || !reflect.DeepEqual(p.Spec.SchedulingGates, want) || p.Labels[election.GatedLabel] != "false" {
 		t.Errorf("raced=%v gates %v gated=%q, want %v and released", raced, p.Spec.SchedulingGates, p.Labels[election.GatedLabel], want)
+	}
+}
+
+func TestElectionRelease_ConflictingPrefix(t *testing.T) {
+	live := electionLease("L", time.Now().Add(time.Hour))
+	live.UID = "real"
+	live.ResourceVersion = "1"
+	forged := gatedFollower("decoy", true)
+	forged.Namespace = "other"
+	forged.Annotations[election.HashAnnotation] = checkpointstore.ShortHash(electTestHash) + electTestHash[:31] + "a"
+	k := fake.NewSimpleClientset(live, leaderPod(corev1.PodRunning), gatedFollower("valid", true))
+	r := &electionReleaser{kube: k, leaseNS: "nvsnap-system", log: quietLog()}
+	setPromoteState(r, map[string]string{electTestHash: "writing"})
+	ctx := t.Context()
+	r.reconcile(ctx)
+	if _, err := k.CoreV1().Pods("fn").Get(ctx, "valid", metav1.GetOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.CoreV1().Pods("other").Create(ctx, forged, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	r.reconcile(ctx)
+	_, pe := k.CoreV1().Pods("fn").Get(ctx, "valid", metav1.GetOptions{})
+	_, le := k.CoordinationV1().Leases("nvsnap-system").Get(ctx, live.Name, metav1.GetOptions{})
+	if pe != nil || le != nil {
+		t.Fatalf("pod=%v lease=%v", pe, le)
+	}
+	for _, state := range []string{"ready", "failed"} {
+		r.onPromoteState(ctx, forged.Annotations[election.HashAnnotation], state)
+		if _, err := k.CoordinationV1().Leases(live.Namespace).Get(ctx, live.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("%s retired live election: %v", state, err)
+		}
+		if p, err := k.CoreV1().Pods("fn").Get(ctx, "valid", metav1.GetOptions{}); err != nil || len(p.Spec.SchedulingGates) != 1 {
+			t.Fatalf("%s touched live follower: %v", state, err)
+		}
+	}
+}
+func TestElectionRelease_ReplacedFollower(t *testing.T) {
+	l := electionLease("L", time.Now().Add(-time.Minute))
+	old := gatedFollower("engine-0", true)
+	k := fake.NewSimpleClientset(old, l)
+	r := &electionReleaser{kube: k, leaseNS: "nvsnap-system", log: quietLog()}
+	replaced := false
+	k.PrependReactor("delete", "leases", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		g := corev1.SchemeGroupVersion.WithResource("pods")
+		if err := k.Tracker().Delete(g, old.Namespace, old.Name); err != nil {
+			t.Fatal(err)
+		}
+		next := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: old.Namespace, Name: old.Name, UID: "replacement"}}
+		if err := k.Tracker().Create(g, next, next.Namespace); err != nil {
+			t.Fatal(err)
+		}
+		replaced = true
+		return false, nil, nil
+	})
+	k.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if p := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions; p != nil && p.UID != nil && *p.UID == old.UID {
+			return true, nil, apierrors.NewConflict(corev1.Resource("pods"), old.Name, fmt.Errorf("UID changed"))
+		}
+		return false, nil, nil
+	})
+	_, err := r.evict(t.Context(), electTestHash, "timeout", l)
+	if err != nil && !apierrors.IsConflict(err) {
+		t.Fatal(err)
+	}
+	p, err := k.CoreV1().Pods(old.Namespace).Get(t.Context(), old.Name, metav1.GetOptions{})
+	if !replaced || err != nil || p.UID != "replacement" {
+		t.Fatalf("replacement lost: %v", err)
+	}
+}
+
+func TestElectionRelease_UngatePinsUIDAcrossRetries(t *testing.T) {
+	old := gatedFollower("worker", true)
+	next := old.DeepCopy()
+	next.UID = "replacement"
+	k := fake.NewSimpleClientset(next)
+	r := &electionReleaser{kube: k, leaseNS: "nvsnap-system", log: quietLog()}
+	if err := r.ungate(t.Context(), old); err == nil {
+		t.Fatal("accepted replacement")
+	}
+	p, err := k.CoreV1().Pods(old.Namespace).Get(t.Context(), old.Name, metav1.GetOptions{})
+	if err != nil || len(p.Spec.SchedulingGates) != 1 {
+		t.Fatalf("replacement ungated: %v", err)
+	}
+}
+
+func TestElectionRelease_RejectsRecreatedNamespace(t *testing.T) {
+	p := withRestoreClaim(gatedFollower("f", false), "fn")
+	k := fake.NewSimpleClientset(p, roxClaim("fn"), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn", UID: "other"}}, electionOwner())
+	r := &electionReleaser{kube: k, leaseNS: "nvsnap-system", log: quietLog()}
+	r.onPromoteState(t.Context(), electTestHash, "ready")
+	got, err := k.CoreV1().Pods("fn").Get(t.Context(), "f", metav1.GetOptions{})
+	if err != nil || len(got.Spec.SchedulingGates) != 1 {
+		t.Fatalf("released follower into a replacement namespace: %v", err)
+	}
+}
+
+func electionOwner() *corev1.ConfigMap {
+	return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-owner-" + checkpointstore.ShortHash(electTestHash), Namespace: "nvsnap-system"}, Data: map[string]string{"hash": electTestHash, "namespace": "fn", "namespace_uid": "live"}}
+}
+
+func TestElectionRelease_RefusesForeignPVC(t *testing.T) {
+	p := withRestoreClaim(gatedFollower("f", false), "fn")
+	claim := roxClaim("fn")
+	delete(claim.Annotations, "nvsnap.io/capture-hash")
+	k := fake.NewSimpleClientset(p, claim, electionOwner(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn", UID: "live"}})
+	r := &electionReleaser{kube: k, leaseNS: "nvsnap-system", log: quietLog()}
+	r.onPromoteState(t.Context(), electTestHash, "ready")
+	got, err := k.CoreV1().Pods("fn").Get(t.Context(), "f", metav1.GetOptions{})
+	if err != nil || len(got.Spec.SchedulingGates) != 1 {
+		t.Fatalf("released follower with unverified PVC: %v", err)
 	}
 }

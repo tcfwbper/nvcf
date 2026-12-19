@@ -41,6 +41,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -450,8 +451,8 @@ func (c *criuAutoRestorer) driverMismatch(ctx context.Context, key string) strin
 		return ""
 	}
 	d, err := c.a.groupRecordData(ctx, key)
-	if err != nil {
-		return ""
+	if err != nil && !apierrors.IsNotFound(err) {
+		return "cannot read the capture's driver"
 	}
 	want := recordDriver(d)
 	if want == 0 {
@@ -459,7 +460,10 @@ func (c *criuAutoRestorer) driverMismatch(ctx context.Context, key string) strin
 	}
 	own := int(c.a.ownDriver.Load())
 	if own == 0 {
-		own, _, _ = c.a.nodeDriverMajor(ctx)
+		own, _, err = c.a.nodeDriverMajor(ctx)
+		if err != nil {
+			return "cannot read this node's driver"
+		}
 	}
 	if own == 0 || own == want {
 		return ""
@@ -479,8 +483,8 @@ func (c *criuAutoRestorer) groupDriverMismatch(ctx context.Context, key string, 
 		return ""
 	}
 	d, err := c.a.groupRecordData(ctx, key)
-	if err != nil {
-		return ""
+	if err != nil && !apierrors.IsNotFound(err) {
+		return "cannot read the capture's driver"
 	}
 	want := recordDriver(d)
 	if want == 0 {
@@ -494,11 +498,16 @@ func (c *criuAutoRestorer) groupDriverMismatch(ctx context.Context, key string, 
 				continue
 			}
 			if n, aerr := strconv.Atoi(p.Annotations[DriverMajorAnnotation]); aerr == nil && n > 0 {
-				nodes[p.Spec.NodeName] = n
+				// Overlapping agents can report different majors. A
+				// later matching report cannot rule out the mismatch.
+				if nodes[p.Spec.NodeName] == 0 || n != want {
+					nodes[p.Spec.NodeName] = n
+				}
 			}
 		}
 	} else {
-		c.a.log.WithError(lerr).Warn("CRIU group restore: cannot list the agents to read the ranks' drivers; checking this node's only")
+		c.a.log.WithError(lerr).Warn("CRIU group restore: cannot list the agents to read the ranks' drivers")
+		return "cannot verify the ranks' drivers"
 	}
 	if own := int(c.a.ownDriver.Load()); own > 0 && c.a.config.NodeName != "" {
 		nodes[c.a.config.NodeName] = own

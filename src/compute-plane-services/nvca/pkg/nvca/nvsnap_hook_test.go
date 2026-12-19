@@ -138,7 +138,8 @@ func TestStampWarmHashStampsRestoreFrom(t *testing.T) {
 	c := newHookTestBackend(t,
 		nvsnapFunctionStateUnstructured("fv-1", false, "deadbeef", nvsnapv1alpha1.LocalCacheStateWarm),
 	)
-	pod := &corev1.Pod{}
+	c.nvsnapClient = nvsnap.NewClient(nvsnap.WithBaseURL(nvsnapServerStub(t, http.StatusOK)))
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn"}}
 	c.stampNvSnapAnnotations(context.Background(), pod, newReq("fv-1"), logrus.NewEntry(logrus.New()))
 	if got := pod.Annotations[NvSnapRestoreFromAnnotation]; got != "deadbeef" {
 		t.Errorf("restore-from = %q, want deadbeef", got)
@@ -281,7 +282,7 @@ func nvsnapServerStub(t *testing.T, code int) string {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(code)
 		if code == http.StatusOK {
-			_, _ = w.Write([]byte(`{"id":"deadbeef","status":"Completed","hash":"deadbeef"}`))
+			_, _ = w.Write([]byte(`{"namespace":"fn","hash":"deadbeef","restoreEligible":true}`))
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -299,7 +300,7 @@ func TestStampWarm_ArtifactMissing_ResetsAndRecaptures(t *testing.T) {
 	)
 	c.nvsnapClient = nvsnap.NewClient(nvsnap.WithBaseURL(nvsnapServerStub(t, http.StatusNotFound)))
 
-	pod := &corev1.Pod{}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn"}}
 	c.stampNvSnapAnnotations(context.Background(), pod, newReq("fv-1"), logrus.NewEntry(logrus.New()))
 
 	if got, ok := pod.Annotations[NvSnapRestoreFromAnnotation]; ok {
@@ -318,21 +319,27 @@ func TestStampWarm_ArtifactMissing_ResetsAndRecaptures(t *testing.T) {
 	}
 }
 
-// TestStampWarm_ArtifactCheckErrorFailsOpen: a transient nvsnap-server error
-// (non-404) must NOT invalidate a Warm CFS — Hook A fails open and still
-// stamps restore-from so valid restores aren't broken by a blip.
-func TestStampWarm_ArtifactCheckErrorFailsOpen(t *testing.T) {
+// A transient failure leaves the saved state intact without reusing an
+// unverified hash or scheduling a duplicate capture.
+func TestStampWarm_ArtifactCheckErrorPreservesState(t *testing.T) {
 	defer withFlagEnabled(t, "NvSnapCheckpointRestore")()
 	c := newHookTestBackend(t,
 		nvsnapFunctionStateUnstructured("fv-1", false, "deadbeef", nvsnapv1alpha1.LocalCacheStateWarm),
 	)
 	c.nvsnapClient = nvsnap.NewClient(nvsnap.WithBaseURL(nvsnapServerStub(t, http.StatusInternalServerError)))
 
-	pod := &corev1.Pod{}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn"}}
 	c.stampNvSnapAnnotations(context.Background(), pod, newReq("fv-1"), logrus.NewEntry(logrus.New()))
 
-	if got := pod.Annotations[NvSnapRestoreFromAnnotation]; got != "deadbeef" {
-		t.Errorf("fail-open: restore-from should still be stamped on a transient error, got %q", got)
+	if pod.Annotations[NvSnapRestoreFromAnnotation] != "" || pod.Annotations[NvSnapCheckpointOnWarmAnnotation] != "" {
+		t.Fatalf("unverified restore or duplicate capture: %v", pod.Annotations)
+	}
+	state, err := c.dynClient.Resource(nvsnapFunctionStateGVR).Get(t.Context(), "fv-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hash, _, _ := unstructured.NestedString(state.Object, "status", "checkpointHash"); hash != "deadbeef" {
+		t.Fatalf("lost saved hash: %q", hash)
 	}
 }
 
@@ -345,7 +352,7 @@ func TestStampWarm_ArtifactExists_StampsRestoreFrom(t *testing.T) {
 	)
 	c.nvsnapClient = nvsnap.NewClient(nvsnap.WithBaseURL(nvsnapServerStub(t, http.StatusOK)))
 
-	pod := &corev1.Pod{}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn"}}
 	c.stampNvSnapAnnotations(context.Background(), pod, newReq("fv-1"), logrus.NewEntry(logrus.New()))
 
 	if got := pod.Annotations[NvSnapRestoreFromAnnotation]; got != "deadbeef" {
@@ -365,7 +372,8 @@ func TestStampModelServedFromCacheDoesNothing(t *testing.T) {
 	c := newHookTestBackend(t,
 		nvsnapFunctionStateUnstructured("fv-1", false, "deadbeef", nvsnapv1alpha1.LocalCacheStateWarm),
 	)
-	pod := &corev1.Pod{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+	c.nvsnapClient = nvsnap.NewClient(nvsnap.WithBaseURL(nvsnapServerStub(t, http.StatusOK)))
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn"}, Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
 		Name:         ModelVolumeName,
 		VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "fn-abc-" + ROPVCSuffix, ReadOnly: true}},
 	}}}}
@@ -378,7 +386,7 @@ func TestStampModelServedFromCacheDoesNothing(t *testing.T) {
 	// The recorded cache reference identifies the claim exactly.
 	refReq := newReq("fv-1")
 	refReq.Status.CacheReferenceName = "shared-cache-claim"
-	refPod := &corev1.Pod{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+	refPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn"}, Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
 		Name:         ModelVolumeName,
 		VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "shared-cache-claim", ReadOnly: true}},
 	}}}}
@@ -387,7 +395,7 @@ func TestStampModelServedFromCacheDoesNothing(t *testing.T) {
 		t.Errorf("the request's recorded cache claim is the NVCA cache, got %v", refPod.Annotations)
 	}
 	// A user's own claim on the model volume is not the NVCA cache.
-	userPod := &corev1.Pod{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+	userPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn"}, Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
 		Name:         ModelVolumeName,
 		VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "my-models"}},
 	}}}}
@@ -396,7 +404,7 @@ func TestStampModelServedFromCacheDoesNothing(t *testing.T) {
 		t.Error("a user-provided model claim keeps NvSnap on")
 	}
 	// The same pod with an emptyDir model volume (no cache) is stamped.
-	plain := &corev1.Pod{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+	plain := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn"}, Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
 		Name: ModelVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
 	}}}}
 	c.stampNvSnapAnnotations(context.Background(), plain, newReq("fv-1"), logrus.NewEntry(logrus.New()))
@@ -411,11 +419,86 @@ func TestStampModelServedFromCacheDoesNothing(t *testing.T) {
 		function.LaunchArtifact{Type: function.LaunchArtifactTypeInitCacheJob, Specification: "apiVersion: batch/v1"},
 		function.LaunchArtifact{Type: function.LaunchArtifactTypeBlockDevice, Specification: "apiVersion: v1"},
 	)
-	intent := &corev1.Pod{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+	intent := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn"}, Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
 		Name: ModelVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
 	}}}}
 	c.stampNvSnapAnnotations(context.Background(), intent, cachingReq, logrus.NewEntry(logrus.New()))
 	if intent.Annotations[NvSnapRestoreFromAnnotation] == "" {
 		t.Errorf("a cache request that fell back to an emptyDir model is still stamped, got %v", intent.Annotations)
+	}
+}
+
+func TestStampWarmRequiresScopedHash(t *testing.T) {
+	defer withFlagEnabled(t, "NvSnapCheckpointRestore")()
+	for _, mode := range []string{"valid", "stale", "older server", "wrong hash", "wrong namespace", "fresh state"} {
+		t.Run(mode, func(t *testing.T) {
+			state := nvsnapFunctionStateUnstructured("fv-1", false, "stored", nvsnapv1alpha1.LocalCacheStateWarm)
+			// The previous deployment's namespace is only a hint for the
+			// recovery sweep. Probe the live deployment and preserve Warm
+			// when the server authorizes this destination.
+			state.SetAnnotations(map[string]string{"nvsnap.io/lookup-namespace": "sr-old"})
+			c := newHookTestBackend(t, state)
+			ctx := t.Context()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/checkpoints/stored" || r.Method != http.MethodGet {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+					return
+				}
+				if r.URL.Query().Get("namespace") != "sr-new" || r.URL.Query().Get("forRestore") != "true" {
+					t.Errorf("unscoped probe %v", r.URL)
+				}
+				switch mode {
+				case "fresh state":
+					fresh := state.DeepCopy()
+					fresh.SetResourceVersion("2")
+					if err := unstructured.SetNestedField(fresh.Object, "new", "status", "checkpointHash"); err != nil {
+						t.Error(err)
+					}
+					if _, err := c.dynClient.Resource(nvsnapFunctionStateGVR).UpdateStatus(ctx, fresh, metav1.UpdateOptions{}); err != nil {
+						t.Error(err)
+					}
+					http.NotFound(w, r)
+				case "stale":
+					http.NotFound(w, r)
+				case "older server":
+					_, _ = w.Write([]byte(`{"namespace":"sr-new","hash":"stored"}`))
+				case "wrong hash":
+					_, _ = w.Write([]byte(`{"namespace":"sr-new","hash":"other","restoreEligible":true}`))
+				case "wrong namespace":
+					_, _ = w.Write([]byte(`{"namespace":"other","hash":"stored","restoreEligible":true}`))
+				default:
+					_, _ = w.Write([]byte(`{"namespace":"sr-new","hash":"stored","restoreEligible":true}`))
+				}
+			}))
+			defer srv.Close()
+			c = c.withNvSnapClient(srv)
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-new"}}
+			c.stampNvSnapAnnotations(ctx, pod, newReq("fv-1"), logrus.NewEntry(logrus.New()))
+			if (pod.Annotations[NvSnapRestoreFromAnnotation] == "stored") != (mode == "valid") || (pod.Annotations[NvSnapCheckpointOnWarmAnnotation] == "true") != (mode == "stale") {
+				t.Errorf("bad annotations %v", pod.Annotations)
+			}
+			cur, err := c.dynClient.Resource(nvsnapFunctionStateGVR).Get(ctx, "fv-1", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hash, _, _ := unstructured.NestedString(cur.Object, "status", "checkpointHash")
+			want := "stored"
+			if mode == "stale" {
+				want = ""
+			}
+			if mode == "fresh state" {
+				want = "new"
+			}
+			if mode == "valid" {
+				cache, _, _ := unstructured.NestedString(cur.Object, "status", "localCacheState")
+				if cache != string(nvsnapv1alpha1.LocalCacheStateWarm) || pod.Labels[NvSnapCaptureLabel] == "true" {
+					t.Errorf("redeployment triggered recapture: state=%q labels=%v", cache, pod.Labels)
+				}
+			}
+			if hash != want {
+				t.Errorf("CFS hash %q want %q", hash, want)
+			}
+		})
 	}
 }

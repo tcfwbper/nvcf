@@ -12,6 +12,7 @@ import (
 	"archive/tar"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,19 +39,34 @@ func writeMark(tw *tar.Writer, mark string) error {
 // Names in skip (relative to dir) are left out. Absolute symlinks and
 // special files are skipped. Each entry carries its owner and mode.
 func Write(w io.Writer, dir string, skip map[string]bool) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	return WriteRoot(w, root, func(rel string, _ os.FileInfo) bool { return skip[rel] })
+}
+
+// WriteRoot streams a tree through its pinned root. Use the opened
+// file's identity as well as its name: a writer can replace either a
+// parent or a leaf between the directory walk and the read.
+func WriteRoot(w io.Writer, root *os.Root, skip func(string, os.FileInfo) bool) error {
 	tw := tar.NewWriter(w)
 	if err := writeMark(tw, markBegin); err != nil {
 		return err
 	}
-	err := filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+	err := fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		rel, rerr := filepath.Rel(dir, p)
-		if rerr != nil {
-			return rerr
+		info, err := root.Lstat(rel)
+		if err != nil {
+			return err
 		}
-		if rel != "." && skip[rel] {
+		if d.IsDir() != info.IsDir() {
+			return fmt.Errorf("entry changed while streaming %s", rel)
+		}
+		if rel != "." && skip(rel, info) {
 			if info.IsDir() {
 				return filepath.SkipDir
 			}
@@ -58,7 +74,7 @@ func Write(w io.Writer, dir string, skip map[string]bool) error {
 		}
 		link := ""
 		if info.Mode()&os.ModeSymlink != 0 {
-			target, lerr := os.Readlink(p)
+			target, lerr := root.Readlink(rel)
 			if lerr != nil || filepath.IsAbs(target) {
 				return nil
 			}
@@ -88,11 +104,18 @@ func Write(w io.Writer, dir string, skip map[string]bool) error {
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		f, ferr := os.Open(p)
+		f, ferr := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 		if ferr != nil {
 			return ferr
 		}
 		defer f.Close()
+		actual, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if !actual.Mode().IsRegular() || !os.SameFile(actual, info) || skip(rel, actual) {
+			return fmt.Errorf("file changed while streaming %s", rel)
+		}
 		_, cerr := io.Copy(tw, f)
 		return cerr
 	})

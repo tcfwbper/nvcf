@@ -64,7 +64,7 @@ func cachePodWith(t *testing.T, name, node string, uid types.UID, mutate func(*c
 	if mutate != nil {
 		mutate(pod)
 	}
-	d, ok := webhook.ResolveModelCacheDownload(context.Background(), nil, pod, 0)
+	d, ok := webhook.ResolveModelCacheDownload(context.Background(), testCacheTenants{}, pod, 0)
 	if !ok {
 		t.Fatal("fixture is not a cache download")
 	}
@@ -98,7 +98,7 @@ func newMCNode(t *testing.T, kube *fake.Clientset, node string, urls map[string]
 	t.Helper()
 	cfg := NodeModelCacheConfig{Enabled: true, Root: t.TempDir(), MaxPercent: 50, FetchTimeout: 10 * time.Second}
 	peer := func(_ context.Context, n string) (string, error) { return urls[n], nil }
-	c := newNodeModelCache(cfg, kube, node, mcNS, nil, 0, peer, logrus.New())
+	c := newNodeModelCache(cfg, kube, node, mcNS, testCacheTenants{}, 0, peer, logrus.New())
 	c.podsRoot = t.TempDir()
 	c.client = &http.Client{} // its own: a test may set its timeout
 	c.statfs = func(string) (int64, int64, error) { return 100 << 30, 90 << 30, nil }
@@ -516,4 +516,10 @@ func TestModelCacheDeletesASourceListOnceEmpty(t *testing.T) {
 	if _, err := kube.CoreV1().ConfigMaps(mcNS).Get(context.Background(), sourcesName(key), metav1.GetOptions{}); err == nil {
 		t.Fatal("an empty source list was kept")
 	}
+}
+
+type testCacheTenants struct{}
+
+func (testCacheTenants) ModelCacheScope(_ context.Context, ns string) string {
+	return "namespace:" + ns
 }

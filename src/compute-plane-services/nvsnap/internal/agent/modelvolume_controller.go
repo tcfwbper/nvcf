@@ -8,8 +8,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -37,6 +39,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
@@ -94,6 +97,8 @@ type ModelVolumeController struct {
 	// emptyDirs are materialised. Defaults: /host, /var/lib/kubelet/pods.
 	HostFSRoot     string
 	KubeletPodsDir string
+	// peerURL verifies the serving agent before a request carries the agent credential.
+	peerURL func(context.Context, string) (string, error)
 	// fetchRankFn is the seam tests use for remote ranks; nil means HTTP.
 	fetchRankFn func(ctx context.Context, uri string, r rankSource, dst string) error
 	// rankSizeFn measures a remote rank's tree on its node (seam for
@@ -157,7 +162,6 @@ type ModelVolumeController struct {
 	bindLocks sync.Map
 	inflight  map[string]bool
 	attempts  map[string]int
-	scopes    map[string]scopeEntry
 	checked   map[string]time.Time
 }
 
@@ -218,9 +222,6 @@ func (c *ModelVolumeController) init() {
 	}
 	if c.stageSize == nil {
 		c.stageSize = stagedSize
-	}
-	if c.treeStat == nil {
-		c.treeStat = treeStatFS
 	}
 	if c.markFailed == nil {
 		c.markFailed = c.markFailedThroughHolder
@@ -302,7 +303,8 @@ func (c *ModelVolumeController) handle(ctx context.Context, obj any) {
 		}
 		return
 	}
-	if !restoring && pod.Labels[cacheCaptureLabel] != "true" && pod.Labels[modelvolume.CacheKeyLabel] != "" && pod.Annotations[cacheURIAnnotation] != "" {
+	cacheRank := c.trustedCacheRank(ctx, pod)
+	if cacheRank && pod.Labels[cacheCaptureLabel] != "true" {
 		// A warm rank seeded from a complete set. Once Ready and settled
 		// its cachedir is compared with the seed index; a rank that gained
 		// files proposes a refresh and every agent runs that election.
@@ -314,7 +316,7 @@ func (c *ModelVolumeController) handle(ctx context.Context, obj any) {
 			c.scanWarmRank(ctx, pod)
 		}
 	}
-	if !restoring && pod.Labels[cacheCaptureLabel] == "true" && pod.Annotations[cacheURIAnnotation] != "" {
+	if cacheRank && pod.Labels[cacheCaptureLabel] == "true" {
 		switch {
 		case pod.Annotations[modelvolume.CacheRankReadyAnnotation] == "true":
 			// A rank became ready somewhere in the cluster: every agent
@@ -954,7 +956,7 @@ func (c *ModelVolumeController) captureCache(ctx context.Context, pod *corev1.Po
 			log.WithError(err).Warn("cache volume: cache tree not in the pod's volumes; not captured")
 			return
 		}
-		bytes, files, err := c.treeStat(filepath.Join(c.HostFSRoot, src))
+		bytes, files, err := c.measureCacheTree(filepath.Join(c.HostFSRoot, src))
 		if err != nil || bytes <= 0 {
 			log.WithError(err).WithField("bytes", bytes).Info("cache volume: nothing to capture yet")
 			return
@@ -968,7 +970,7 @@ func (c *ModelVolumeController) captureCache(ctx context.Context, pod *corev1.Po
 		case <-ctx.Done():
 			return
 		}
-		again, filesAgain, err := c.treeStat(filepath.Join(c.HostFSRoot, src))
+		again, filesAgain, err := c.measureCacheTree(filepath.Join(c.HostFSRoot, src))
 		if err != nil || again != bytes || filesAgain != files {
 			log.WithFields(logrus.Fields{"bytes": bytes, "bytes_after": again, "files": files, "files_after": filesAgain}).Info("cache volume: tree still changing; retrying on the next event")
 			return
@@ -1007,12 +1009,14 @@ func (c *ModelVolumeController) groupRanksWhere(ctx context.Context, uri string,
 	byOrdinal := map[int]rankSource{}
 	for i := range pods.Items {
 		p := &pods.Items[i]
-		if p.DeletionTimestamp != nil || p.Annotations[cacheURIAnnotation] != uri || (keep != nil && !keep(p)) {
+		if p.Annotations[cacheURIAnnotation] != uri || (keep != nil && !keep(p)) || !c.trustedCacheRank(ctx, p) {
 			continue
 		}
-		if n, err := strconv.Atoi(p.Annotations[modelvolume.CacheGroupSizeAnnotation]); err == nil && n > size {
-			size = n
+		n, err := strconv.Atoi(p.Annotations[modelvolume.CacheGroupSizeAnnotation])
+		if err != nil || n <= 0 {
+			continue
 		}
+		size = max(size, n)
 		if p.Annotations[modelvolume.CacheRankReadyAnnotation] != "true" {
 			continue
 		}
@@ -1032,6 +1036,11 @@ func (c *ModelVolumeController) groupRanksWhere(ctx context.Context, uri string,
 	}
 	if size == 0 {
 		size = 1
+	}
+	// The annotation is mutable. Bound allocations and iteration by
+	// actual rank records, even when the claimed size fits in an int.
+	if size > len(byOrdinal) {
+		return nil, len(byOrdinal), size, false, nil
 	}
 	ranks := make([]rankSource, 0, size)
 	for o := 0; o < size; o++ {
@@ -1137,13 +1146,50 @@ func cacheSetExcludes() []string {
 	return out
 }
 
-// cacheSetSkip is credentialPaths in the form the tar writer takes.
-func cacheSetSkip() map[string]bool {
-	out := make(map[string]bool, len(credentialPaths))
-	for _, p := range credentialPaths {
-		out[p] = true
+// pinCacheTree resolves a host path once, without traversing any
+// symbolic link, including the pod-controlled emptyDir subpath.
+func pinCacheTree(src string) (*os.File, error) {
+	if !filepath.IsAbs(src) {
+		return nil, fmt.Errorf("expected absolute cache path %q", src)
 	}
-	return out
+	return openNoLinks("/", strings.TrimPrefix(src, "/"))
+}
+
+// The trailing dot makes Lstat inspect the pinned directory itself.
+func pinnedCachePath(dir *os.File) string {
+	return fmt.Sprintf("/proc/self/fd/%d/.", dir.Fd())
+}
+
+func openCacheRoot(src string) (*os.Root, error) {
+	dir, err := pinCacheTree(src)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dir.Close() }()
+	return os.OpenRoot(pinnedCachePath(dir))
+}
+
+func (c *ModelVolumeController) measureCacheTree(src string) (bytes, files int64, err error) {
+	if c.treeStat != nil {
+		return c.treeStat(src)
+	}
+	root, err := openCacheRoot(src)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = root.Close() }()
+	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		info, err := root.Lstat(rel)
+		if err == nil && info.Mode().IsRegular() {
+			bytes += info.Size()
+			files++
+		}
+		return err
+	})
+	return bytes, files, err
 }
 
 func (c *ModelVolumeController) collectSet(ctx context.Context, uri, sysNS, claim string, ranks []rankSource, meta map[string]string, log logrus.FieldLogger) error {
@@ -1169,7 +1215,7 @@ func (c *ModelVolumeController) collectSet(ctx context.Context, uri, sysNS, clai
 	for _, r := range ranks {
 		rankDst := filepath.Join(dst, strconv.Itoa(r.ordinal))
 		if r.pod.Spec.NodeName == c.NodeName {
-			if _, _, err := c.Copier.Copy(ctx, rankDst, []checkpointstore.CaptureSource{{Kind: checkpointstore.SourceKindRootfs, SrcPath: r.src, Excludes: cacheSetExcludes(), Faithful: true}}); err != nil {
+			if _, _, err := c.Copier.Copy(ctx, rankDst, []checkpointstore.CaptureSource{{Kind: checkpointstore.SourceKindRootfs, SrcPath: r.src, Excludes: cacheSetExcludes(), SkipCredentials: true, Faithful: true}}); err != nil {
 				return fmt.Errorf("copy rank %d: %w", r.ordinal, err)
 			}
 			continue
@@ -1266,12 +1312,22 @@ func (c *ModelVolumeController) fetchRank(ctx context.Context, uri string, r ran
 	return err
 }
 
-func (c *ModelVolumeController) fetchRankHTTP(ctx context.Context, uri string, r rankSource, dst string) error {
-	agents, err := c.Kube.CoreV1().Pods(c.Cache.Cfg.SystemNamespace()).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/name=nvsnap-agent", FieldSelector: "spec.nodeName=" + r.pod.Spec.NodeName})
-	if err != nil || len(agents.Items) == 0 || agents.Items[0].Status.PodIP == "" {
-		return fmt.Errorf("no agent found on node %s: %v", r.pod.Spec.NodeName, err)
+func (c *ModelVolumeController) rankURL(ctx context.Context, uri string, r rankSource) (string, error) {
+	if c.peerURL == nil {
+		return "", errors.New("missing cache rank agent resolver")
 	}
-	u := fmt.Sprintf("http://%s:%d/v1/cache-rank/%s/%d", agents.Items[0].Status.PodIP, agentAPIPort, modelvolume.Key(uri), r.ordinal)
+	base, err := c.peerURL(ctx, r.pod.Spec.NodeName)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s/v1/cache-rank/%s/%d", base, modelvolume.Key(uri), r.ordinal), nil
+}
+
+func (c *ModelVolumeController) fetchRankHTTP(ctx context.Context, uri string, r rankSource, dst string) error {
+	u, err := c.rankURL(ctx, uri, r)
+	if err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
 	if err != nil {
 		return err
@@ -1295,6 +1351,10 @@ func (c *ModelVolumeController) fetchRankHTTP(ctx context.Context, uri string, r
 // ServeRank answers GET /v1/cache-rank/{key}/{ordinal}: the tar of a
 // ready rank whose pod runs on this node, for the collecting agent.
 func (c *ModelVolumeController) ServeRank(w http.ResponseWriter, r *http.Request) {
+	if c.Cache == nil {
+		http.NotFound(w, r)
+		return
+	}
 	vars := mux.Vars(r)
 	key, ordinal := vars["key"], vars["ordinal"]
 	pods, err := c.Kube.CoreV1().Pods("").List(r.Context(), metav1.ListOptions{LabelSelector: modelvolume.CacheKeyLabel + "=" + key, FieldSelector: "spec.nodeName=" + c.NodeName})
@@ -1304,7 +1364,9 @@ func (c *ModelVolumeController) ServeRank(w http.ResponseWriter, r *http.Request
 	}
 	for i := range pods.Items {
 		p := &pods.Items[i]
-		if p.Annotations[modelvolume.CacheOrdinalAnnotation] != ordinal || p.Annotations[modelvolume.CacheRankReadyAnnotation] != "true" {
+		if p.Spec.NodeName != c.NodeName || p.Labels[modelvolume.CacheKeyLabel] != key ||
+			p.Annotations[modelvolume.CacheOrdinalAnnotation] != ordinal || p.Annotations[modelvolume.CacheRankReadyAnnotation] != "true" ||
+			!c.trustedCacheRank(r.Context(), p) {
 			continue
 		}
 		tree, err := c.emptyDirTree(p, p.Annotations[cacheVolumeAnnotation], p.Annotations[cacheSubpathAnnotation])
@@ -1316,7 +1378,7 @@ func (c *ModelVolumeController) ServeRank(w http.ResponseWriter, r *http.Request
 		if r.URL.Query().Get("stat") == "1" {
 			// The collector sizes the set from what the ranks hold now,
 			// not from the stamp made when the rank first reported Ready.
-			bytes, files, err := c.treeStat(src)
+			bytes, files, err := c.measureCacheTree(src)
 			if err != nil {
 				failErr(w, http.StatusInternalServerError, err, codeInternal)
 				return
@@ -1325,16 +1387,42 @@ func (c *ModelVolumeController) ServeRank(w http.ResponseWriter, r *http.Request
 			_ = json.NewEncoder(w).Encode(map[string]int64{"bytes": bytes, "files": files})
 			return
 		}
-		w.Header().Set("Content-Type", "application/x-tar")
-		if err := tarstream.Write(w, src, cacheSetSkip()); err != nil {
-			c.log().WithError(err).WithField("pod", p.Namespace+"/"+p.Name).Warn("cache volume: rank stream failed")
-		}
+		c.serveRankTree(w, r, p, src)
 		return
 	}
 	fail(w, http.StatusNotFound, codeNotFound, report.Msg("no ready rank"), report.Name(ordinal), report.Msg("for the key on this node"))
 }
 
-const agentAPIPort = 8081
+func (c *ModelVolumeController) serveRankTree(w http.ResponseWriter, r *http.Request, p *corev1.Pod, src string) {
+	dir, err := pinCacheTree(src)
+	if err != nil {
+		failErr(w, http.StatusForbidden, err, codeForbidden)
+		return
+	}
+	defer func() { _ = dir.Close() }()
+	checked, err := cachedirlayout.BeforeCheck(r.Context(), pinnedCachePath(dir))
+	if err != nil {
+		failErr(w, http.StatusForbidden, err, codeForbidden)
+		return
+	}
+	root, err := os.OpenRoot(pinnedCachePath(dir))
+	if err != nil {
+		failErr(w, http.StatusForbidden, err, codeForbidden)
+		return
+	}
+	defer func() { _ = root.Close() }()
+	if err := cachedirlayout.CheckCredentialLinks(r.Context(), root); err != nil {
+		failErr(w, http.StatusForbidden, err, codeForbidden)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-tar")
+	skip := func(rel string, info os.FileInfo) bool {
+		return cachedirlayout.CredentialFile(rel) || !checked.Unchanged(rel, info)
+	}
+	if err := tarstream.WriteRoot(w, root, skip); err != nil {
+		c.log().WithError(err).WithField("pod", p.Namespace+"/"+p.Name).Warn("cache volume: rank stream failed")
+	}
+}
 
 // copyStaged is one attempt: measure, claim, copy, complete.
 func (c *ModelVolumeController) copyStaged(ctx context.Context, uri, src string, log logrus.FieldLogger) error {
@@ -1746,7 +1834,7 @@ func (c *ModelVolumeController) scanWarmRank(ctx context.Context, pod *corev1.Po
 			log.WithError(err).Warn("cache volume: cache tree not in the pod's volumes; not scanned")
 			return
 		}
-		bytes, files, err := c.treeStat(filepath.Join(c.HostFSRoot, src))
+		bytes, files, err := c.measureCacheTree(filepath.Join(c.HostFSRoot, src))
 		if err != nil || bytes <= 0 {
 			log.WithError(err).Info("cache volume: warm rank not measurable yet")
 			return
@@ -1760,7 +1848,7 @@ func (c *ModelVolumeController) scanWarmRank(ctx context.Context, pod *corev1.Po
 		case <-ctx.Done():
 			return
 		}
-		if again, filesAgain, err := c.treeStat(filepath.Join(c.HostFSRoot, src)); err != nil || again != bytes || filesAgain != files {
+		if again, filesAgain, statErr := c.measureCacheTree(filepath.Join(c.HostFSRoot, src)); statErr != nil || again != bytes || filesAgain != files {
 			log.Info("cache volume: warm rank still changing; retrying on the next event")
 			return
 		}
@@ -1829,13 +1917,28 @@ func readyAt(pod *corev1.Pod) time.Time {
 // bookkeeping the engine rewrites on every start: lock files, logs and
 // tmp directories. indexed is false when there is no index.
 func scanSeedDelta(root string, before time.Time) (int, int64, string, bool, error) {
-	raw, err := os.ReadFile(filepath.Join(root, webhook.SeedIndexFile))
+	dir, err := pinCacheTree(root)
 	if err != nil {
-		if os.IsNotExist(err) {
+		return 0, 0, "", false, err
+	}
+	defer func() { _ = dir.Close() }()
+	index, err := openNoLinks(pinnedCachePath(dir), webhook.SeedIndexFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			return 0, 0, "", false, nil
 		}
 		return 0, 0, "", false, err
 	}
+	defer func() { _ = index.Close() }()
+	raw, err := io.ReadAll(index)
+	if err != nil {
+		return 0, 0, "", false, err
+	}
+	tree, err := os.OpenRoot(pinnedCachePath(dir))
+	if err != nil {
+		return 0, 0, "", false, err
+	}
+	defer func() { _ = tree.Close() }()
 	seeded := map[string]bool{}
 	for _, line := range strings.Split(string(raw), "\n") {
 		if line = strings.TrimSpace(line); line != "" {
@@ -1844,15 +1947,14 @@ func scanSeedDelta(root string, before time.Time) (int, int64, string, bool, err
 	}
 	var added []string
 	var bytes int64
-	err = filepath.WalkDir(root, func(p string, d os.DirEntry, werr error) error {
+	err = fs.WalkDir(tree.FS(), ".", func(rel string, d fs.DirEntry, werr error) error {
 		if werr != nil || d.IsDir() {
 			return nil
 		}
-		rel, rerr := filepath.Rel(root, p)
-		if rerr != nil || seeded[rel] || deltaIgnored(rel) {
+		if seeded[rel] || deltaIgnored(rel) {
 			return nil
 		}
-		info, ierr := d.Info()
+		info, ierr := tree.Lstat(rel)
 		if ierr != nil {
 			return nil
 		}
@@ -2016,7 +2118,7 @@ func (c *ModelVolumeController) measureRanks(ctx context.Context, uri string, ra
 		var fresh int64
 		var err error
 		if r.pod.Spec.NodeName == c.NodeName {
-			fresh, _, err = c.treeStat(filepath.Join(c.HostFSRoot, r.src))
+			fresh, _, err = c.measureCacheTree(filepath.Join(c.HostFSRoot, r.src))
 		} else {
 			measure := c.rankSizeFn
 			if measure == nil {
@@ -2036,12 +2138,11 @@ func (c *ModelVolumeController) measureRanks(ctx context.Context, uri string, ra
 }
 
 func (c *ModelVolumeController) rankSizeHTTP(ctx context.Context, uri string, r rankSource) (int64, error) {
-	agents, err := c.Kube.CoreV1().Pods(c.Cache.Cfg.SystemNamespace()).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/name=nvsnap-agent", FieldSelector: "spec.nodeName=" + r.pod.Spec.NodeName})
-	if err != nil || len(agents.Items) == 0 || agents.Items[0].Status.PodIP == "" {
-		return 0, fmt.Errorf("no agent found on node %s: %v", r.pod.Spec.NodeName, err)
+	u, err := c.rankURL(ctx, uri, r)
+	if err != nil {
+		return 0, err
 	}
-	u := fmt.Sprintf("http://%s:%d/v1/cache-rank/%s/%d?stat=1", agents.Items[0].Status.PodIP, agentAPIPort, modelvolume.Key(uri), r.ordinal)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u+"?stat=1", http.NoBody)
 	if err != nil {
 		return 0, err
 	}

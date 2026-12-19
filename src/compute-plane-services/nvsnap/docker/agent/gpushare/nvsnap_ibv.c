@@ -236,6 +236,7 @@ struct vmr {
 struct vcq {
     struct ibv_cq v; struct vctx *c; struct ibv_cq *real; int comp_vector;
     struct ibv_wc *held; int n_held, cap_held;  /* completions polled at suspend, for NCCL */
+    int held_end;  /* one past the last saved completion, fixed while callers can poll */
 };
 #define RECV_SGE 4  /* a receive with more makes the process uncheckpointable */
 struct recv_rec { uint64_t wr_id, seq; int n; struct ibv_sge sg[RECV_SGE]; };
@@ -2134,11 +2135,17 @@ static int w_poll_cq(struct ibv_cq *cq, int n, struct ibv_wc *wc)
     struct vcq *q = (struct vcq *)cq;
     enter();
     int got = 0;
-    if (q->n_held) {
-        got = q->n_held < n ? q->n_held : n;
-        memcpy(wc, q->held, got * sizeof(*wc));
-        memmove(q->held, q->held + got, (q->n_held - got) * sizeof(*wc));
-        q->n_held -= got;
+    /* Several callers can poll this CQ. Reserve distinct ranges before
+     * copying. The gate keeps the array and its end fixed until every
+     * poll has left, so only the remaining count needs an atomic update. */
+    int left = __atomic_load_n(&q->n_held, __ATOMIC_RELAXED);
+    while (left && n > 0) {
+        int take = left < n ? left : n;
+        if (!__atomic_compare_exchange_n(&q->n_held, &left, left - take, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            continue;
+        memcpy(wc, q->held + (q->held_end - left), take * sizeof(*wc));
+        got = take;
+        break;
     }
     while (got < n) {
         int r = q->real->context->ops.poll_cq(q->real, n - got, wc + got);
@@ -2171,9 +2178,18 @@ static double now_s(void)
  * Made before they are polled: one polled and not kept is lost for good. */
 static int held_room(struct vcq *q, int k)
 {
-    if (q->n_held + k <= q->cap_held) return 0;
+    /* The gate is closed and polls have drained. Compact the unclaimed
+     * suffix once before appending any more provider completions. */
+    if (q->held_end != q->n_held) {
+        if (q->n_held) memmove(q->held, q->held + (q->held_end - q->n_held), q->n_held * sizeof(*q->held));
+        q->held_end = q->n_held;
+    }
+    if (k <= q->cap_held - q->n_held) return 0;
     int cap = q->cap_held ? q->cap_held : 16;
-    while (cap < q->n_held + k) cap *= 2;
+    while (cap - q->n_held < k) {
+        if (cap > INT_MAX / 2) return -1;
+        cap *= 2;
+    }
     struct ibv_wc *t = realloc(q->held, cap * sizeof(*q->held));
     if (!t) return -1;
     q->held = t, q->cap_held = cap;
@@ -2182,8 +2198,11 @@ static int held_room(struct vcq *q, int k)
 
 static void hold_wc(struct vcq *q, const struct ibv_wc *w)
 {
-    q->held[q->n_held++] = *w;  /* held_room made room */
+    q->held[q->held_end++] = *w;  /* held_room made room */
+    q->n_held++;
 }
+
+static int untracked(char *reply, size_t n);
 
 /* Every send posted before the suspend completes before the queue pair is
  * destroyed: a signaled zero-length write behind them (mark) completes
@@ -2235,16 +2254,20 @@ static int fence(char *reply, size_t n, int mark)
             }
             int r = cqs[i]->real->context->ops.poll_cq(cqs[i]->real, 16, wc);
             if (r != 0) last = 0;
+            /* A poll consumed the whole batch. Retire receives, keep every
+             * application completion and account for all markers even if
+             * the first marker failed. */
+            int marker_error = 0;
             for (int j = 0; j < r; j++) {
                 struct vqp *q = qp_by_real_num(cqs[i]->c, wc[j].qp_num);
                 if (wc[j].status != IBV_WC_SUCCESS && getenv("NVSNAP_IBV_DEBUG"))
                     logf_("fence: completion wr_id %#llx qp %u status %d vendor_err %#x opcode %d",
                           (unsigned long long)wc[j].wr_id, wc[j].qp_num, wc[j].status, wc[j].vendor_err, wc[j].opcode);
                 if (seen_wc(cqs[i], &wc[j])) {
-                    if (wc[j].status != IBV_WC_SUCCESS) {
+                    if (wc[j].status != IBV_WC_SUCCESS && !marker_error) {
                         snprintf(reply, n, "err fence on queue pair %u: completion status %d", q->v.qp_num,
                                  wc[j].status);
-                        return -1;
+                        marker_error = 1;
                     }
                     if (q->fence_wait && !__atomic_load_n(&q->markers, __ATOMIC_SEQ_CST)) q->fence_wait = 0, want--;
                     continue;
@@ -2253,6 +2276,7 @@ static int fence(char *reply, size_t n, int mark)
                 if (!map_get(&cqs[i]->c->qpn_v, wc[j].qp_num, &v)) wc[j].qp_num = v;
                 hold_wc(cqs[i], &wc[j]);
             }
+            if (marker_error) return -1;
         }
         if (now_s() - t0 > 5) {
             snprintf(reply, n, "err %d queue pair(s) did not finish their sends in 5 s%s", want,
@@ -2260,7 +2284,10 @@ static int fence(char *reply, size_t n, int mark)
             return -1;
         }
     }
-    return 0;
+    /* A failed application completion can first appear in this drain,
+     * even after quiesce fenced the sends. Its opcode cannot tell us
+     * which receive to retire. Never replay that queue pair. */
+    return untracked(reply, n);
 }
 
 /* Let NCCL's calls go, unless they are held for good (G_DOOM): decided and

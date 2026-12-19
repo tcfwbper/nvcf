@@ -1607,7 +1607,6 @@ func TestPendingLoneMark_FailedDisposal(t *testing.T) {
 				c = idAgent(t, kc, false).criuRestorer()
 				c.a.config.CheckpointDir = dir
 			}
-			c.verdicts.Store(string(uid)+"\x00ck\x00"+idKey, "")
 			c.attempted.Store("fetch/ck", struct{}{})
 			c.consider(t.Context(), p)
 			waitFor(func() bool { _, ok := c.restoredRecordOf(uid); return !ok || restores.Load() != 0 })

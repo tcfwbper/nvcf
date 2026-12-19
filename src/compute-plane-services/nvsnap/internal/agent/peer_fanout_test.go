@@ -20,6 +20,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,9 +28,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 // newTestAgent returns an Agent whose CheckpointDir is the given
@@ -291,4 +296,88 @@ func genOf(t *testing.T, dir string) string {
 		t.Fatal(err)
 	}
 	return g
+}
+
+func TestConcurrentCaptureFetchPublishesOneCompleteTree(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	hash := strings.Repeat("a", 64)
+	root := t.TempDir()
+	dest := filepath.Join(root, hash)
+	a := newTestAgent(t, root)
+	a.config.NodeName = "receiver"
+	a.config.RootfsCapture.CMNamespace = "system"
+	cm := peerCaptureCM(t, "system", hash)
+	raw := cm.Data["manifest.json"]
+	a.kubeClient = fake.NewSimpleClientset(cm, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "receiver"}})
+	gen, readErr := a.readPeerCapture(ctx, hash)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	gateA, gateB := make(chan struct{}), make(chan struct{})
+	enteredB := make(chan struct{}, 2)
+	start := func(name string, gate chan struct{}) <-chan error {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/manifest") {
+				_, _ = fmt.Fprintf(w, `{"files":[{"path":"tree/one","size":1},{"path":"tree/two","size":1},{"path":"manifest.json","size":%d}]}`, len(raw))
+				return
+			}
+			if r.URL.Query().Get("path") == "manifest.json" {
+				_, _ = io.WriteString(w, raw)
+				return
+			}
+			if name == "B" {
+				enteredB <- struct{}{}
+			}
+			if name == "B" || r.URL.Query().Get("path") == "tree/two" {
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return
+				}
+			}
+			_, _ = io.WriteString(w, name)
+		}))
+		t.Cleanup(s.Close)
+		done := make(chan error, 1)
+		go func() { done <- a.fetchCaptureFromPeer(ctx, s.URL, gen, dest) }()
+		return done
+	}
+	first := start("A", gateA)
+	waitUntil(t, "first staged file", func() bool {
+		paths, _ := filepath.Glob(dest + ".tmp.*/tree/one")
+		if len(paths) != 1 {
+			return false
+		}
+		data, _ := os.ReadFile(paths[0])
+		return string(data) == "A"
+	})
+	second := start("B", gateB)
+	select {
+	case <-enteredB:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	close(gateA)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	assertWinner := func() {
+		t.Helper()
+		for _, name := range []string{"one", "two"} {
+			data, err := os.ReadFile(filepath.Join(dest, "tree", name))
+			if err != nil || string(data) != "A" {
+				t.Fatalf("winner file %s: %q, %v", name, data, err)
+			}
+		}
+	}
+	assertWinner()
+	close(gateB)
+	if err := <-second; err != nil {
+		t.Fatal(err)
+	}
+	assertWinner()
+	if stale, _ := filepath.Glob(dest + ".tmp.*"); len(stale) != 0 {
+		t.Fatalf("left stages %v", stale)
+	}
 }

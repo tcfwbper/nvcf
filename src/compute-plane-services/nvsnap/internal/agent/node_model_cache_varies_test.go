@@ -42,6 +42,11 @@ func variesRefused() map[string]map[string]string {
 			"model_v1/config.json":     "{}",
 			"model_v1/mtp.safetensors": "kept",
 		},
+		"draft index cannot prove a missing primary": {
+			"model_v1/config.json":                        "{}",
+			"model_v1/draft/model.safetensors.index.json": `{"weight_map":{"draft":"draft.safetensors"}}`,
+			"model_v1/draft/draft.safetensors":            "draft weights",
+		},
 		// MX_TARGET_NGC_MODEL_NAME: a target replica downloads another
 		// artifact, complete in its own directory.
 		"another artifact's directory": under("model-mx-target_v1", map[string]string{

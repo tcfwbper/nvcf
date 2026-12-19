@@ -1032,3 +1032,59 @@ type viewScale map[string]int32
 func (v viewScale) Replicas(_ context.Context, _, _, _, name string) (int32, error) {
 	return v[name], nil
 }
+
+func TestFunctionNamespaceRoutesExistingV1Placeholder(t *testing.T) {
+	noServiceAccount(t)
+	ctx := t.Context()
+	p := criuPlaceholderPod(corev1.PodRunning, true)
+	p.Spec.Containers = []corev1.Container{{Name: "inference", Command: []string{webhook.IdleBin}}}
+	p.Spec.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: webhook.CRIURestoredCondition}}
+	p.Spec.NodeName = "node-1"
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: p.Namespace, Labels: map[string]string{"function-version-id": "old-admission"}}}
+	kc := fake.NewSimpleClientset(ns, p)
+	a := &Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: p.Spec.NodeName}}
+	c := a.criuRestorer()
+	id := p.Annotations[webhook.CRIURestoreAnnotation]
+	vouchScope(t, c, "function-version/old-admission", id)
+	if err := os.WriteFile(filepath.Join(a.config.CheckpointDir, id, "inventory.img"), []byte("local"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prev := restoreForRequest
+	t.Cleanup(func() { restoreForRequest = prev })
+	called := make(chan RestoreRequest, 2)
+	restoreForRequest = func(_ *Agent, _ context.Context, req RestoreRequest) (*RestoreResult, error) {
+		called <- req
+		return &RestoreResult{}, nil
+	}
+	for range 3 {
+		c.consider(ctx, p)
+	}
+	select {
+	case req := <-called:
+		if req.PlaceholderPodUID != string(p.UID) || req.CheckpointID != id {
+			t.Fatal("changed placeholder")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("placeholder left without a driver")
+	}
+	eventually(t, "the restored mark", func() bool {
+		live, err := kc.CoreV1().Pods(p.Namespace).Get(ctx, p.Name, metav1.GetOptions{})
+		return err == nil && live.Annotations[webhook.CRIURestoredAnnotation] != ""
+	})
+	live, err := kc.CoreV1().Pods(p.Namespace).Get(ctx, p.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A restarted agent must leave a marked pod with the namespace driver.
+	next := (&Agent{kubeClient: kc, log: quietLog(), config: a.config}).criuRestorer()
+	if !next.considerNamespace(ctx, live) {
+		t.Error("a marked placeholder went back to v1")
+	}
+	eventually(t, "namespace attempt to finish", func() bool {
+		_, busy := next.a.namespaceCapture().running.Load(p.Namespace)
+		return !busy
+	})
+	if len(called) != 0 {
+		t.Error("duplicate restore")
+	}
+}

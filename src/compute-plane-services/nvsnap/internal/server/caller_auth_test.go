@@ -4,11 +4,14 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/db"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,7 +30,7 @@ func tokenAgent(t *testing.T, s *Server, token string) *atomic.Int32 {
 		authorized.Add(1)
 		switch r.URL.Path {
 		case "/v1/checkpoints":
-			_, _ = w.Write([]byte(`{"checkpoints":[{"id":"demo"}]}`))
+			_, _ = w.Write([]byte(`{"checkpoints":[{"id":"demo","podNamespace":"tenant-a","catalogInfo":{"engineFlags":["--api-key","ArgumentCanary"]}}]}`))
 		case "/v1/checkpoints/demo/file":
 			_, _ = w.Write([]byte("CANARY"))
 		default:
@@ -37,6 +40,7 @@ func tokenAgent(t *testing.T, s *Server, token string) *atomic.Int32 {
 	t.Cleanup(srv.Close)
 	host, port, _ := splitHostPort(strings.TrimPrefix(srv.URL, "http://"))
 	s.config.AgentPort = mustAtoi(port)
+	addReadyAgent(t, s, "worker", host)
 	if _, err := s.kubeClient.CoreV1().Nodes().Create(t.Context(), &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker",
 		Labels: map[string]string{"nvidia.com/gpu.present": "true"}},
 		Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: host}}}}, metav1.CreateOptions{}); err != nil {
@@ -90,6 +94,8 @@ func TestAgentCredentialRoutesNeedTheToken(t *testing.T) {
 		{http.MethodGet, "/api/v1/demo/checkpoint/files"},
 		{http.MethodGet, "/api/v1/demo/checkpoint/file?path=state"},
 		{http.MethodPost, "/api/v1/demo/checkpoint"},
+		{http.MethodPost, "/api/v1/demo/restore"},
+		{http.MethodPost, "/api/v1/demo/scale-out"},
 	} {
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, httptest.NewRequest(rt.method, rt.path, strings.NewReader("{}")))
@@ -121,6 +127,7 @@ func checkpointFileOpen(t *testing.T, token string) {
 	t.Cleanup(tokenAgentOpen.Close)
 	host, port, _ := splitHostPort(strings.TrimPrefix(tokenAgentOpen.URL, "http://"))
 	s.config.AgentPort = mustAtoi(port)
+	addReadyAgent(t, s, "worker", host)
 	if _, err := s.kubeClient.CoreV1().Nodes().Create(t.Context(), &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker",
 		Labels: map[string]string{"nvidia.com/gpu.present": "true"}},
 		Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: host}}}}, metav1.CreateOptions{}); err != nil {
@@ -175,6 +182,8 @@ func TestRequiredWithoutTokenRefusesEveryone(t *testing.T) {
 		{http.MethodGet, "/api/v1/demo/checkpoint/files"},
 		{http.MethodGet, "/api/v1/demo/checkpoint/file?path=state"},
 		{http.MethodPost, "/api/v1/demo/checkpoint"},
+		{http.MethodPost, "/api/v1/demo/restore"},
+		{http.MethodPost, "/api/v1/demo/scale-out"},
 	} {
 		for _, hdr := range []string{"", "Bearer ", "Bearer x"} {
 			w := httptest.NewRecorder()
@@ -187,5 +196,75 @@ func TestRequiredWithoutTokenRefusesEveryone(t *testing.T) {
 				t.Errorf("%s %s with Authorization %q: status %d, want 401", rt.method, rt.path, hdr, w.Code)
 			}
 		}
+	}
+}
+
+func TestDemoRejectsCheckpointOutsideSession(t *testing.T) {
+	for _, id := range []string{"foreign", "../host", "demo\"\n        - name: EXTRA\n          value: \"benign"} {
+		s := newTestServerWithCatalog(t)
+		s.demo.state = DemoState{Phase: PhaseCheckpointed, Checkpoints: []DemoCheckpoint{{ID: "demo"}, {ID: "../host"}}}
+		w := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/demo/restore", strings.NewReader(fmt.Sprintf(`{"checkpointId":%q}`, id)))
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("accepted %q, HTTP %d", id, w.Code)
+		}
+	}
+}
+
+func TestCallerAuthPreflight(t *testing.T) {
+	s := newTestServerWithCatalog(t)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequestWithContext(t.Context(), "OPTIONS", "/api/v1/checkpoints/demo/file", http.NoBody)
+	r.Header.Set("Origin", "https://client.example")
+	r.Header.Set("Access-Control-Request-Headers", "authorization")
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != 200 || !strings.Contains(strings.ToLower(w.Header().Get("Access-Control-Allow-Headers")), "authorization") {
+		t.Fatalf("missing bearer support: %d %v", w.Code, w.Header())
+	}
+}
+
+func TestCatalogHidesLegacyArgumentsAndFiltersNamespace(t *testing.T) {
+	s := newTestServerWithCatalog(t)
+	s.config.AgentToken = "synthetic"
+	s.config.RequireCallerToken = true
+	tokenAgent(t, s, "synthetic")
+	seedLookupRow(t, s, "from-db", db.Checkpoint{Namespace: "tenant-a", EngineFlags: []string{"--api-key", "ArgumentCanary"}})
+	for _, path := range []string{"demo", "?namespace=tenant-b", "?namespace=tenant-a", "?source=db", "from-db"} {
+		w := httptest.NewRecorder()
+		url := "/api/v1/checkpoints"
+		if !strings.HasPrefix(path, "?") {
+			url += "/"
+		}
+		s.Handler().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), "GET", url+path, http.NoBody))
+		if w.Code != 200 || strings.Contains(w.Body.String(), "ArgumentCanary") {
+			t.Errorf("%s returned status %d or confidential arguments", path, w.Code)
+		}
+		if strings.Contains(path, "tenant-") && strings.Contains(w.Body.String(), `"id":"demo"`) != strings.Contains(path, "tenant-a") {
+			t.Errorf("bad namespace filter for %s", path)
+		}
+	}
+}
+
+func TestBindRestorePod(t *testing.T) {
+	const manifest = `
+spec:
+  nodeName: __NODE_NAME__
+  containers:
+  - name: restore
+    env:
+    - name: CHECKPOINT_ID
+      value: "__CHECKPOINT_ID__"
+  volumes:
+  - name: gpu
+    hostPath:
+      path: /snapshots/__CHECKPOINT_ID__/gpushare
+`
+	var p corev1.Pod
+	if err := bindRestorePod(manifest, "worker", "a__20261217-010203", &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Spec.NodeName != "worker" || p.Spec.Containers[0].Env[0].Value != "a__20261217-010203" || p.Spec.Volumes[0].HostPath.Path != "/snapshots/a__20261217-010203/gpushare" {
+		t.Fatal("incorrect restore pod bindings")
 	}
 }

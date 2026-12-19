@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -41,6 +43,9 @@ func TestPeerAddCheckpoint_AcceptsOnlyTheAgentOnTheNode(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newTestServerWithCatalog(t)
+			s.config.AgentNamespace = "nvsnap-system"
+			addReadyAgent(t, s, "node-A", "10.0.0.1")
+			addReadyAgent(t, s, "node-B", "10.1.0.7")
 			kube := s.kubeClient.CoreV1()
 			ctx := t.Context()
 			if _, err := kube.Nodes().Create(ctx, &corev1.Node{
@@ -52,7 +57,7 @@ func TestPeerAddCheckpoint_AcceptsOnlyTheAgentOnTheNode(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, p := range []*corev1.Pod{
-				agentPod("nvsnap-system", "nvsnap-agent-b", "node-B", "10.1.0.7"),
+
 				agentPod("tenant", "fake-agent", "node-B", "10.1.0.8"),
 			} {
 				if _, err := kube.Pods(p.Namespace).Create(ctx, p, metav1.CreateOptions{}); err != nil {
@@ -75,5 +80,89 @@ func TestPeerAddCheckpoint_AcceptsOnlyTheAgentOnTheNode(t *testing.T) {
 				t.Fatalf("catalog peers = %+v after status %d", peers, rr.Code)
 			}
 		})
+	}
+}
+
+func addReadyAgent(t *testing.T, s *Server, node, ip string) {
+	t.Helper()
+	ns := s.agentNamespace()
+	ctx := t.Context()
+	ds := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-agent", Namespace: ns, UID: "agent-controller"}}
+	if _, err := s.kubeClient.AppsV1().DaemonSets(ns).Create(ctx, ds, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatal(err)
+	}
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "agent-" + node, Namespace: ns, Labels: map[string]string{"app": "nvsnap-agent"},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ds, appsv1.SchemeGroupVersion.WithKind("DaemonSet"))}},
+		Spec:   corev1.PodSpec{NodeName: node},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: ip, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+	}
+	if _, err := s.kubeClient.CoreV1().Pods(ns).Create(ctx, p, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAgentRegistrationRequiresLiveAgentOnPodNetwork(t *testing.T) {
+	s := newTestServerWithCatalog(t)
+	s.config.AgentNamespace = "nvsnap-system"
+	addReadyAgent(t, s, "node-A", "2001:db8::7")
+	if why := s.peerURLMismatch(t.Context(), "node-A", "http://[2001:db8::7]:8081"); why != "" {
+		t.Fatal(why)
+	}
+	if why := s.peerURLMismatch(t.Context(), "node-A", "http://10.0.0.1:8081"); why == "" {
+		t.Fatal("accepted the bare node address")
+	}
+	pods := s.kubeClient.CoreV1().Pods(s.agentNamespace())
+	p, err := pods.Get(t.Context(), "agent-node-A", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"unready", "stale owner", "wrong controller", "terminating", "other node"} {
+		cp := p.DeepCopy()
+		switch bad {
+		case "unready":
+			cp.Status.Conditions = nil
+		case "stale owner":
+			cp.OwnerReferences[0].UID = "old"
+		case "wrong controller":
+			cp.OwnerReferences[0].Kind = "ReplicaSet"
+		case "terminating":
+			now := metav1.Now()
+			cp.DeletionTimestamp = &now
+		case "other node":
+			cp.Spec.NodeName = "node-B"
+		}
+		if _, err := pods.Update(t.Context(), cp, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if why := s.peerURLMismatch(t.Context(), "node-A", "http://[2001:db8::7]:8081"); why == "" {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}
+
+func TestBatchAgentDiscoveryDoesNotUseBareNode(t *testing.T) {
+	s := newTestServerWithCatalog(t)
+	s.config.AgentToken = "synthetic"
+	if urls, err := s.agentBaseURLs(t.Context()); err == nil || len(urls) != 0 {
+		t.Fatalf("without DaemonSet got %v %v", urls, err)
+	}
+	addReadyAgent(t, s, "node-A", "192.0.2.37")
+	addReadyAgent(t, s, "node-B", "2001:db8::7")
+	urls, err := s.agentBaseURLs(t.Context())
+	if err != nil || len(urls) != 2 || urls["node-A"] != "http://192.0.2.37:8081" || urls["node-B"] != "http://[2001:db8::7]:8081" {
+		t.Fatalf("unexpected routes %v %v", urls, err)
+	}
+	pods := s.kubeClient.CoreV1().Pods(s.agentNamespace())
+	p, err := pods.Get(t.Context(), "agent-node-B", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Spec.NodeName = "node-A"
+	if _, err := pods.Update(t.Context(), p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if url, err := s.agentBaseURL(t.Context(), "node-A"); err == nil {
+		t.Fatalf("ambiguous rollout chose %q", url)
 	}
 }

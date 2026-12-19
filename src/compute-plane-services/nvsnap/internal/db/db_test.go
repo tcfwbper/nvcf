@@ -552,3 +552,39 @@ func TestGetRestoreNotFound(t *testing.T) {
 		t.Error("expected error for nonexistent restore")
 	}
 }
+
+func TestRetentionAppliesByteLimitOnceInStableOrder(t *testing.T) {
+	d := openTestDB(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, c := range []Checkpoint{
+		{ID: "a", Namespace: "one", CheckpointSize: 1, CreatedAt: now.Add(-12 * time.Hour)},
+		{ID: "b", Namespace: "one", CheckpointSize: 2, CreatedAt: now},
+		{ID: "c", Namespace: "one", CheckpointSize: 4, CreatedAt: now},
+		{ID: "d", Namespace: "two", CheckpointSize: 40, CreatedAt: now},
+	} {
+		c.Status = "Completed"
+		c.CheckpointID = c.ID
+		if err := d.UpsertCheckpoint(&c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		limit      int64
+		age, count int
+		want       string
+	}{
+		{7, 0, 0, ""}, {6, 0, 0, "a"}, {5, 0, 0, "ba"}, {7, 2, 2, "a"}, {3, 1, 1, "cba"},
+	} {
+		rows, err := d.FindExpiredCheckpoints(&RetentionPolicy{Namespace: "one", WorkloadType: "*", MaxAgeHours: tc.age, MaxCount: tc.count, MaxTotalBytes: tc.limit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := ""
+		for _, row := range rows {
+			got += row.ID
+		}
+		if got != tc.want {
+			t.Errorf("limit=%d got %q want %q", tc.limit, got, tc.want)
+		}
+	}
+}

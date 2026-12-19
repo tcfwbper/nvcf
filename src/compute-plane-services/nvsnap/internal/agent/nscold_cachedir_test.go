@@ -155,19 +155,28 @@ func TestNSColdCaptureCarriesOnlyCompileCaches(t *testing.T) {
 	a, _ := fallbackAgent(t)
 	pods := fastCapture(t, 1<<20)
 	pod, _ := stampedPod(t, pods, "uid-only", webhook.FallbackNSCold, map[string]string{
-		"cache/torchinductor/a.py":               "code",
-		"cache/.triton/cache/k.so":               "kernel",
-		"cache/.cache/vllm/plan":                 "plan",
-		"cache/.nv/ComputeCache/index":           "ptx",
-		"cache/.netrc":                           "machine x login y password z",
-		"cache/.cache/huggingface/token":         "hf_token",
-		"cache/.cache/huggingface/hub/m/weights": "weights",
-		"model/blobs/b1":                         "weights",
-		"cache/.ssh/id_ed25519":                  "key",
+		"cache/torchinductor/a.py":                 "code",
+		"cache/.triton/cache/k.so":                 "kernel",
+		"cache/.cache/vllm/plan":                   "plan",
+		"cache/.nv/ComputeCache/index":             "ptx",
+		"cache/.netrc":                             "machine x login y password z",
+		"cache/torchinductor/.netrc":               hostileNetrc,
+		"cache/.triton/cache/.aws/sso/cache/login": hostileToken,
+		"cache/.cache/huggingface/token":           "hf_token",
+		"cache/.cache/huggingface/hub/m/weights":   "weights",
+		"model/blobs/b1":                           "weights",
+		"cache/.ssh/id_ed25519":                    "key",
 	})
+	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: webhook.NSColdVolumeName, MountPath: webhook.NSColdRoot}}
+	const login = "cache/torchinductor/.netrc"
+	pod.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "NETRC", Value: webhook.NSColdRoot + "/" + login}}
+	servePod(t, a, pod)
 	s := captured(t, a, pod)
 	if s.Capture == "" {
 		t.Fatal("nothing captured")
+	}
+	if code, body := peerFileGet(a, s.Capture, webhook.FallbackCaptureTree+"/"+login); code == http.StatusOK || body == hostileNetrc {
+		t.Errorf("peer served a login under a compile cache (HTTP %d)", code)
 	}
 	got := treeOf(t, a, s.Capture)
 	want := map[string]string{"cache/torchinductor/a.py": "code", "cache/.triton/cache/k.so": "kernel", "cache/.cache/vllm/plan": "plan", "cache/.nv/ComputeCache/index": "ptx"}
@@ -826,5 +835,47 @@ func TestNSColdEnsureLocalPinsTheAdmittedGeneration(t *testing.T) {
 	}
 	if advertised.Load() != 1 {
 		t.Fatalf("peer advertisements: %d, want one", advertised.Load())
+	}
+}
+
+func TestNSColdRefusesCredentialAliases(t *testing.T) {
+	for _, kind := range []string{"hardlink", "symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			a, _ := fallbackAgent(t)
+			pods := fastCapture(t, 1<<20)
+			pod, vol := stampedPod(t, pods, "uid-link", webhook.FallbackNSCold, map[string]string{
+				"cache/torchinductor/login.bin": hostileNetrc,
+				"cache/torchinductor/kernel":    "kernel",
+			})
+			base := filepath.Join(vol, "cache", "torchinductor")
+			name := filepath.Join(base, ".netrc")
+			var err error
+			if kind == "hardlink" {
+				err = os.Link(filepath.Join(base, "login.bin"), name)
+			} else {
+				err = os.Symlink("login.bin", name)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = (&criuAutoRestorer{a: a}).captureFallbackRank(t.Context(), pod); err == nil {
+				t.Error("accepted credential alias")
+			}
+			if found := secretsIn(t, a.config.CheckpointDir); len(found) != 0 {
+				t.Errorf("credential captured at %v", found)
+			}
+		})
+	}
+}
+
+func TestNSColdRefusesCustomLauncherLogin(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	pods := fastCapture(t, 1<<20)
+	pod, _ := stampedPod(t, pods, "uid-launcher", webhook.FallbackNSCold, map[string]string{"cache/torchinductor/kernel": "safe", "cache/torchinductor/login.bin": hostileNetrc})
+	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: webhook.NSColdVolumeName, MountPath: webhook.NSColdRoot}}
+	pod.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "NETRC", Value: webhook.NSColdRoot + "/cache/torchinductor/login.bin"}}
+	servePod(t, a, pod)
+	if s := captured(t, a, pod); s.Capture != "" {
+		t.Fatal("published a custom login path")
 	}
 }

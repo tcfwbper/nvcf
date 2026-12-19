@@ -62,7 +62,7 @@ func (f *fakeLookupServer) handler() http.Handler {
 			// GET /api/v1/checkpoints/{id} — the Warm-path artifact
 			// existence check. Serve 200 (exists) unless artifactMissing.
 			if strings.HasPrefix(r.URL.Path, "/api/v1/checkpoints/") && !f.artifactMissing {
-				_, _ = w.Write([]byte(`{}`))
+				_ = json.NewEncoder(w).Encode(map[string]any{"hash": strings.TrimPrefix(r.URL.Path, "/api/v1/checkpoints/"), "namespace": r.URL.Query().Get("namespace"), "restoreEligible": true})
 				return
 			}
 			http.NotFound(w, r)
@@ -87,6 +87,7 @@ func (b K8sComputeBackend) withNvSnapClient(srv *httptest.Server) K8sComputeBack
 
 func inferencePodWithSpec(name, fvID, image, model string, args []string) *corev1.Pod {
 	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns1"},
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{
 				{
@@ -107,7 +108,7 @@ func inferencePodWithSpec(name, fvID, image, model string, args []string) *corev
 func TestStampContentAddressedDedupAcrossFVIDs(t *testing.T) {
 	defer withFlagEnabled(t, "NvSnapCheckpointRestore")()
 
-	fake := &fakeLookupServer{matches: []nvsnap.LookupMatch{{
+	fake := &fakeLookupServer{matches: []nvsnap.LookupMatch{{Namespace: "other", Hash: "foreign"}, {Namespace: "ns1",
 		Hash:           "85ec4d75ee57c1be444dd19733f63cfd",
 		CheckpointID:   "85ec4d75__20260531-174604",
 		CapturedOnNode: "node-1",
@@ -132,6 +133,9 @@ func TestStampContentAddressedDedupAcrossFVIDs(t *testing.T) {
 		t.Error("checkpoint-on-warm should NOT be stamped on dedup hit")
 	}
 	// Server must have been queried with the canonical inputs.
+	if fake.recordedRequest.Namespace != "ns1" {
+		t.Errorf("namespace=%q", fake.recordedRequest.Namespace)
+	}
 	if fake.recordedRequest.ImageRef != "nvcr.io/foo:1.2" {
 		t.Errorf("ImageRef sent = %q", fake.recordedRequest.ImageRef)
 	}
@@ -396,6 +400,9 @@ func TestLookupRequestShape(t *testing.T) {
 		[]string{"--port", "8000", "--model", "ignored-in-args", "--tp", "1"})
 	c.stampNvSnapAnnotations(context.Background(), pod, newReq("fv-1"), logrus.NewEntry(logrus.New()))
 
+	if fake.recordedRequest.Limit != 1 {
+		t.Errorf("admission needs one match, requested limit %d", fake.recordedRequest.Limit)
+	}
 	if fake.recordedRequest.ImageRef != "nvcr.io/foo:1.2" {
 		t.Errorf("ImageRef = %q", fake.recordedRequest.ImageRef)
 	}
@@ -441,5 +448,77 @@ func TestLookupRequest_JSONRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(src, dst) {
 		t.Errorf("round-trip mismatch:\n src=%+v\n dst=%+v", src, dst)
+	}
+}
+
+func TestStampRejectsUnscopedLookupDuringRollout(t *testing.T) {
+	defer withFlagEnabled(t, "NvSnapCheckpointRestore")()
+	fake := &fakeLookupServer{matches: []nvsnap.LookupMatch{{Hash: "unverified"}}}
+	srv := httptest.NewServer(fake.handler())
+	defer srv.Close()
+	c := newHookTestBackend(t).withNvSnapClient(srv)
+	pod := inferencePodWithSpec("pod", "fv-Y", "model", "llama", nil)
+	pod.Namespace = "tenant-a"
+	c.stampNvSnapAnnotations(context.Background(), pod, newReq("fv-Y"), logrus.NewEntry(logrus.New()))
+	if pod.Annotations[NvSnapRestoreFromAnnotation] != "" || pod.Annotations[NvSnapCheckpointOnWarmAnnotation] != "true" {
+		t.Fatalf("unverified match: %v", pod.Annotations)
+	}
+}
+
+func TestStampLookupCannotOverwriteFunctionStateChangedDuringLookup(t *testing.T) {
+	defer withFlagEnabled(t, "NvSnapCheckpointRestore")()
+	for _, mode := range []string{"cold", "reset then updated", "recreated", "reset only"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			state := nvsnapFunctionStateUnstructured("fv", false, "", nvsnapv1alpha1.LocalCacheStateCold)
+			if strings.HasPrefix(mode, "reset") {
+				state = nvsnapFunctionStateUnstructured("fv", false, "stale", nvsnapv1alpha1.LocalCacheStateWarm)
+			}
+			state.SetUID("old")
+			state.SetResourceVersion("1")
+			c := newHookTestBackend(t, state)
+			objects := c.dynClient.Resource(nvsnapFunctionStateGVR)
+			fake := &fakeLookupServer{artifactMissing: true, matches: []nvsnap.LookupMatch{{Namespace: "ns1", Hash: "borrowed"}}}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && mode != "reset only" {
+					// Another controller publishes a capture while the
+					// catalog lookup is in flight.
+					fresh := nvsnapFunctionStateUnstructured("fv", false, "new", nvsnapv1alpha1.LocalCacheStateWarm)
+					fresh.SetUID(state.GetUID())
+					fresh.SetResourceVersion("2")
+					if mode == "recreated" {
+						fresh.SetUID("replacement")
+						fresh.SetResourceVersion("1")
+					}
+					if err := unstructured.SetNestedField(fresh.Object, true, "status", "capturedHere"); err != nil {
+						t.Error(err)
+					}
+					if _, err := objects.UpdateStatus(ctx, fresh, metav1.UpdateOptions{}); err != nil {
+						t.Error(err)
+					}
+				}
+				fake.handler().ServeHTTP(w, r)
+			}))
+			c = c.withNvSnapClient(srv)
+			pod := inferencePodWithSpec("pod", "fv", "img", "model", nil)
+			c.stampNvSnapAnnotations(ctx, pod, newReq("fv"), logrus.NewEntry(logrus.New()))
+			srv.Close() // wait for the handler before reading its request counter
+			if fake.requestCount != 1 {
+				t.Fatalf("got %d lookups, want one", fake.requestCount)
+			}
+			got, err := objects.Get(ctx, "fv", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hash, _, _ := unstructured.NestedString(got.Object, "status", "checkpointHash")
+			here, _, _ := unstructured.NestedBool(got.Object, "status", "capturedHere")
+			if mode == "reset only" {
+				if hash != "borrowed" || here {
+					t.Fatalf("dedup after reset failed, hash=%q capturedHere=%t", hash, here)
+				}
+			} else if hash != "new" || !here {
+				t.Fatalf("lookup overwrote the new capture, hash=%q capturedHere=%t", hash, here)
+			}
+		})
 	}
 }

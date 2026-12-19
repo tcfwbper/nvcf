@@ -33,20 +33,21 @@ import (
 const testHashA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 const testHashB = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 
-// TestExtractCaptureHashes asserts only "<64-hex>/manifest.json" keys are
+// TestExtractCaptureHashes asserts only "<64-hex>/replica-v1.json" keys are
 // matched — tree files, partial keys, short/garbage hashes are ignored,
 // and duplicates collapse.
 func TestExtractCaptureHashes(t *testing.T) {
 	objs := []objectstore.ObjectInfo{
-		{Key: testHashA + "/manifest.json"},
-		{Key: testHashA + "/tree/rootfs/weights.bin"}, // ignored: tree file
-		{Key: testHashB + "/manifest.json"},
-		{Key: testHashB + "/tree/x"},          // ignored
-		{Key: "notahash/manifest.json"},       // ignored: not 64-hex
-		{Key: "deadbeef/manifest.json"},       // ignored: too short
-		{Key: testHashA + "/manifest.jsonbk"}, // ignored: suffix
-		{Key: "manifest.json"},                // ignored: no hash prefix
-		{Key: testHashA + "/manifest.json"},   // duplicate of A
+		{Key: testHashA + "/replica-v1.json"},
+		{Key: testHashA + "/tree/rootfs/weights.bin"},
+		{Key: strings.Repeat("f", 64) + "/manifest.json"}, // ignored: unverified legacy manifest
+		{Key: testHashB + "/replica-v1.json"},
+		{Key: testHashB + "/tree/x"},            // ignored
+		{Key: "notahash/replica-v1.json"},       // ignored: not 64-hex
+		{Key: "deadbeef/replica-v1.json"},       // ignored: too short
+		{Key: testHashA + "/replica-v1.jsonbk"}, // ignored: suffix
+		{Key: "replica-v1.json"},                // ignored: no hash prefix
+		{Key: testHashA + "/replica-v1.json"},   // duplicate of A
 	}
 	got := extractCaptureHashes(objs)
 	sort.Strings(got)

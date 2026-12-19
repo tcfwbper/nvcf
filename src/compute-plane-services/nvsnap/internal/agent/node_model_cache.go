@@ -1162,7 +1162,10 @@ const singleFlightPlanWait = 60
 // agentTenants scopes keys by the agent's tenant resolver.
 type agentTenants struct{ a *Agent }
 
-func (t agentTenants) Scope(_ context.Context, ns string) string { return t.a.tenantScope(ns) }
+func (t agentTenants) ModelCacheScope(ctx context.Context, ns string) string {
+	t.a.bindTenants(t.a.kubeClient)
+	return t.a.tenants.ModelCacheScope(ctx, ns)
+}
 
 // nodeModelCacheOn reports whether this agent runs the cache: admission
 // wraps download inits only where the agent fills and harvests them.

@@ -295,3 +295,49 @@ func TestMissingPods(t *testing.T) {
 		t.Error("a controller at zero wants nothing")
 	}
 }
+
+// A worker can start pulling while the preflight or claim calls are
+// blocked. Never use a stale acknowledgement to stop its engine.
+func TestCaptureRechecksWorkersBeforeCheckpoint(t *testing.T) {
+	for _, drift := range []string{"expired", "serving", "lost-ack", "renewed-ack", "replaced", "late"} {
+		t.Run(drift, func(t *testing.T) {
+			b := newCaptureBed(t, shapes[0], "sr-a")
+			names := heldWorkers(b)
+			ack(b, names, b.now.Add(-2*time.Minute))
+			b.eng.onRead = func(n int, pods []corev1.Pod) {
+				if n != 2 && drift != "late" || n != 3 && drift == "late" {
+					return
+				}
+				for i := range pods {
+					p := &pods[i]
+					if p.Name != names[0] {
+						continue
+					}
+					switch drift {
+					case "expired", "late":
+						b.now = b.now.Add(HoldLease + time.Second)
+					case "serving":
+						p.Status.ContainerStatuses[len(p.Status.ContainerStatuses)-1].Ready = true
+						p.Status.Conditions[0].Status = corev1.ConditionTrue
+						b.eng.serving = p.Name
+						b.eng.inbound[p.Name] = [][]Conn{{{Inbound: true, BytesReceived: 1}}}
+					case "lost-ack":
+						b.eng.workers[p.Name] = WorkerState{}
+					case "renewed-ack":
+						ack(b, names[:1], b.now)
+					case "replaced":
+						p.UID += "-other"
+					}
+					b.eng.pods[i] = *p.DeepCopy()
+				}
+			}
+			res := b.cap.Attempt(t.Context(), "sr-a")
+			if len(b.eng.checkpoints) != 0 || res.Outcome == CaptureCaptured {
+				t.Fatalf("stale worker hold allowed a checkpoint: %+v", res)
+			}
+			if drift != "replaced" && (len(b.eng.releasedWorkers) != 1 || b.eng.marks != b.eng.unmarks) {
+				t.Fatalf("holds left behind: %+v", res)
+			}
+		})
+	}
+}

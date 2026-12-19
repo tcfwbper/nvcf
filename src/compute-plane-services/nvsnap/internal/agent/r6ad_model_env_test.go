@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -74,6 +75,11 @@ func TestCachedirEnvIntoTheModelSubtreeIsJudgedAlike(t *testing.T) {
 			pod := hostilePod(t, spec, func(vol string) { plant(t, filepath.Join(vol, "model", "hub", "w"), "weights") })
 			if tc.envFrom {
 				pod.Spec.Containers[0].EnvFrom = cm
+				key, value, _ := strings.Cut(tc.extra, "=")
+				config := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "hf", Namespace: pod.Namespace}, Data: map[string]string{key: value}}
+				if _, err := a.kubeClient.CoreV1().ConfigMaps(pod.Namespace).Create(t.Context(), config, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			proc := slices.Clone(injected)
 			if tc.extra != "" {

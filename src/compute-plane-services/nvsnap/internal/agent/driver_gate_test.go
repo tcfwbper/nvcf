@@ -470,6 +470,21 @@ func TestGroupDriverMismatch(t *testing.T) {
 			t.Errorf("%s: %q, want none", name, why)
 		}
 	}
+	// Two agents overlap during a rollout. The mismatched report must
+	// win regardless of the order of the list.
+	for name, major := range map[string]string{"aa": "615", "zz": "610"} {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{"app": "nvsnap-agent"},
+			Annotations: map[string]string{DriverMajorAnnotation: major}}, Spec: corev1.PodSpec{NodeName: "overlap"}}
+		if _, err := cs.CoreV1().Pods(ns).Create(ctx, p, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if why := c.groupDriverMismatch(ctx, "k610", on("overlap")); !strings.Contains(why, "615") {
+		t.Fatalf("contradictory agent reports: %q", why)
+	}
+	if why := c.groupDriverMismatch(ctx, "k610", on("n1")); why != "" {
+		t.Fatalf("an unrelated overlap blocked the restore: %q", why)
+	}
 	// This node's own driver is its own, whatever its agent pod says.
 	a.ownDriver.Store(615)
 	if why := c.groupDriverMismatch(ctx, "k610", on("n0", "n1")); !strings.Contains(why, "n0") {
@@ -571,4 +586,29 @@ func TestDriverReportFollowsAnUpgrade(t *testing.T) {
 		time.Sleep(driverReportRefresh)
 		check("610")
 	})
+}
+
+func TestDriverMismatchRejectsInventoryReadFailure(t *testing.T) {
+	noServiceAccount(t)
+	ctx := t.Context()
+	a, kc := fallbackAgent(t)
+	c := a.criuRestorer()
+	a.config.NodeName = "node"
+	old := nvidiaVersionFile
+	nvidiaVersionFile = filepath.Join(t.TempDir(), "absent")
+	t.Cleanup(func() { nvidiaVersionFile = old })
+	d := record(criuGroupConfigMapName("k"), map[string]string{recordDriverKey: "610"})
+	if _, err := kc.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &d, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	fail := func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, errors.New("API unavailable") }
+	kc.PrependReactor("list", "pods", fail)
+	kc.PrependReactor("get", "nodes", fail)
+	if c.groupDriverMismatch(ctx, "k", nil) == "" || c.driverMismatch(ctx, "k") == "" {
+		t.Fatal("accepted a failed driver inventory read")
+	}
+	kc.PrependReactor("get", "configmaps", fail)
+	if c.groupDriverMismatch(ctx, "k", nil) == "" || c.driverMismatch(ctx, "k") == "" {
+		t.Fatal("accepted an unreadable capture record")
+	}
 }

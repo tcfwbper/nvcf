@@ -184,6 +184,32 @@ func (c *Client) GetCheckpoint(ctx context.Context, id string) (*Checkpoint, err
 	return &out, nil
 }
 
+// CheckpointEligible verifies a saved hash for a destination namespace.
+// A detail response from an earlier server has no restoreEligible field
+// and cannot authorize a restore. Only a 404 indicates a stale hash.
+func (c *Client) CheckpointEligible(ctx context.Context, namespace, hash string) (bool, error) {
+	if namespace == "" || hash == "" {
+		return false, errors.New("nvsnap: namespace and checkpoint hash required")
+	}
+	path := "/api/v1/checkpoints/" + url.PathEscape(hash) + "?forRestore=true&namespace=" + url.QueryEscape(namespace)
+	var out struct {
+		Namespace string `json:"namespace"`
+		Hash      string `json:"hash"`
+		Eligible  bool   `json:"restoreEligible"`
+	}
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			return false, nil
+		}
+		return false, err
+	}
+	if out.Namespace != namespace || out.Hash != hash || !out.Eligible {
+		return false, errors.New("nvsnap: server did not confirm checkpoint eligibility")
+	}
+	return true, nil
+}
+
 // LookupRequest asks nvsnap-server "do you have a checkpoint for this
 // canonical workload identity?" The response carries any matching
 // catalog rows, freshest-first. Used by Hook A to dedup checkpoints
@@ -191,11 +217,12 @@ func (c *Client) GetCheckpoint(ctx context.Context, id string) (*Checkpoint, err
 // two functions with the same image + model + flags + driver should
 // share one checkpoint instead of each cold-starting and re-capturing.
 //
-// ImageRef is required (the indexed lookup key — kubelet has it on
+// Namespace and ImageRef are required (the indexed lookup key — kubelet has it on
 // every pod spec); the rest narrows the match. EngineFlags is
 // canonicalized server-side (sort + strip --model*) before
 // comparison. DriverMajor=0 means "match any driver".
 type LookupRequest struct {
+	Namespace   string   `json:"namespace"`
 	ImageRef    string   `json:"imageRef"`
 	ModelID     string   `json:"modelId,omitempty"`
 	EngineFlags []string `json:"engineFlags,omitempty"`
@@ -203,10 +230,12 @@ type LookupRequest struct {
 	Limit       int      `json:"limit,omitempty"`
 }
 
-// LookupMatch is one row of LookupResponse. Just enough for NVCA to
+// LookupMatch names the authorized destination namespace, which can
+// differ from the captured deployment. Just enough for NVCA to
 // decide "restore from this hash" — the rest of CatalogInfo (function
 // name, GPU type, etc.) is accessible via GetCheckpoint(id).
 type LookupMatch struct {
+	Namespace      string    `json:"namespace"`
 	Hash           string    `json:"hash"`
 	CheckpointID   string    `json:"checkpointId"`
 	CapturedAt     time.Time `json:"capturedAt"`
@@ -232,6 +261,9 @@ type LookupResponse struct {
 // Used by Hook A. Empty result is NOT an error — it just means
 // "this is a Cold start, fall through to the capture flow".
 func (c *Client) LookupCheckpoints(ctx context.Context, req LookupRequest) (*LookupResponse, error) {
+	if req.Namespace == "" {
+		return nil, errors.New("nvsnap: LookupRequest.Namespace required")
+	}
 	if req.ImageRef == "" {
 		return nil, errors.New("nvsnap: LookupRequest.ImageRef required")
 	}
@@ -243,6 +275,15 @@ func (c *Client) LookupCheckpoints(ctx context.Context, req LookupRequest) (*Loo
 	if err := c.do(ctx, http.MethodPost, "/api/v1/checkpoints/lookup", bytes.NewReader(body), &out); err != nil {
 		return nil, err
 	}
+	// Older servers ignore namespace and return unscoped hits.
+	// Neither admission nor the recovery sweep may persist those as warm.
+	matches := out.Matches[:0]
+	for _, m := range out.Matches {
+		if m.Namespace == req.Namespace && m.Hash != "" {
+			matches = append(matches, m)
+		}
+	}
+	out.Matches = matches
 	return &out, nil
 }
 

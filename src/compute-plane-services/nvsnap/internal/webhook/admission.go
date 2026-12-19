@@ -19,6 +19,8 @@ package webhook
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,6 +110,7 @@ func (h *Handler) Decide(ctx context.Context, body []byte) (*admissionv1.Admissi
 		return out, nil
 	}
 
+	ctx = context.WithValue(ctx, admissionKey{}, string(review.Request.UID))
 	patches, err := h.Mutator.Mutate(ctx, pod)
 	if err != nil {
 		h.logger().WithError(err).Warn("mutator error; admitting unchanged (fail-open)")
@@ -148,4 +151,26 @@ func (h *Handler) logger() logrus.FieldLogger {
 		return h.Log
 	}
 	return logrus.NewEntry(logrus.New()).WithField("subsys", "webhook.admission")
+}
+
+type admissionKey struct{}
+
+// restorePodKey distinguishes same-name replacements and generateName creates.
+// A real admission retry carries the same request UID, even when no pod UID
+// exists yet. Direct callers without either identity get a fresh key.
+func restorePodKey(ctx context.Context, pod *corev1.Pod) string {
+	if pod.UID != "" {
+		return string(pod.UID)
+	}
+	if pod.Namespace == "" {
+		return ""
+	}
+	id, _ := ctx.Value(admissionKey{}).(string)
+	if id == "" {
+		id = rand.Text()
+	}
+	sum := sha256.Sum256([]byte(id))
+	// A namespace and pod name cannot contain underscores. Keep these keys
+	// disjoint from the old namespace_name format during a rolling upgrade.
+	return fmt.Sprintf("%s__%x", pod.Namespace, sum[:16])
 }

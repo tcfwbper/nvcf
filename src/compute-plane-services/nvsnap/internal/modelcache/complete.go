@@ -115,15 +115,17 @@ func judge(entries []Entry, read func(Entry) ([]byte, error)) (Verdict, []string
 		return Entry{}, false
 	}
 	var indexes, others []Entry
-	shards, weights, config := 0, 0, ""
+	shards := 0
+	var configs []string
+	weightDirs := map[string]bool{}
 	for _, e := range entries {
 		name := strings.ToLower(path.Base(e.Path))
-		if name == ConfigName && config == "" {
-			config = e.Path
+		if name == ConfigName {
+			configs = append(configs, e.Path)
 		}
 		if isWeight(name) {
 			if f, ok := resolve(e.Path); ok && f.Type == TypeFile && f.Size > 0 {
-				weights++
+				weightDirs[path.Dir(e.Path)] = true
 			}
 		}
 		switch {
@@ -157,12 +159,35 @@ func judge(entries []Entry, read func(Entry) ([]byte, error)) (Verdict, []string
 			indexes = append(indexes, ix)
 		}
 	}
-	if len(indexes) == 0 && shards == 0 {
-		// A model config without any weight file: a metadata-only copy
-		// of an unsharded model, whose one weight file no index names.
-		if config != "" && weights == 0 {
-			return Incomplete, nil, fmt.Errorf("%w: %s and no weight file", ErrIncomplete, config)
+	// Each config or index starts a component. A file under a plain
+	// weights/ subdirectory counts for the enclosing component. A
+	// draft model with its own index cannot satisfy its parent's config.
+	components := make(map[string]bool, len(configs)+len(indexes))
+	for _, config := range configs {
+		components[path.Dir(config)] = false
+	}
+	for _, ix := range indexes {
+		components[path.Dir(ix.Path)] = true // index verified below
+	}
+	for dir := range weightDirs {
+		for {
+			if _, found := components[dir]; found {
+				components[dir] = true
+				break
+			}
+			parent := path.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
 		}
+	}
+	for _, config := range configs {
+		if !components[path.Dir(config)] {
+			return Incomplete, nil, fmt.Errorf("%w: %s and no weight file or index", ErrIncomplete, config)
+		}
+	}
+	if len(indexes) == 0 && shards == 0 {
 		return Unjudged, nil, nil
 	}
 	for _, ix := range indexes {
@@ -315,14 +340,19 @@ func (s *Store) SharingOf(key string) (sh Sharing, ok bool) {
 // the same tree: the rule must not find it incomplete.
 //
 // For one that varies by pod, one pod's tree says what another pod needs
-// only when an index names every shard the model has: the rule must find
-// it complete by at least one index. A tree complete with no index (a
+// only when indexes name the shards for every configured component.
+// The rule must find at least one index. A tree complete with no index (a
 // per-rank subset, a metadata-only download that kept one weight file)
 // counts as unjudged. And when sh names the model's directory, every
 // model file (weights, indexes, model configs) lies in it: a tree with
 // the model elsewhere is another artifact's download (a ModelExpress
 // target replica's).
 func Shareable(entries []Entry, read func(Entry) ([]byte, error), sh Sharing) (Verdict, error) {
+	if sh.VariesByPod && sh.ModelDir != "" {
+		if err := inModelDir(entries, sh.ModelDir); err != nil {
+			return Unjudged, err
+		}
+	}
 	v, indexes, err := judge(entries, read)
 	switch {
 	case v == Incomplete:
@@ -334,9 +364,15 @@ func Shareable(entries []Entry, read func(Entry) ([]byte, error), sh Sharing) (V
 	case len(indexes) == 0:
 		return Unjudged, fmt.Errorf("%w: no index names the shards", ErrVariesByPod)
 	}
-	if sh.ModelDir != "" {
-		if err := inModelDir(entries, sh.ModelDir); err != nil {
-			return Unjudged, err
+	// A retained, unindexed subset in one component cannot borrow
+	// the proof from another component's index.
+	indexed := make(map[string]bool, len(indexes))
+	for _, ix := range indexes {
+		indexed[path.Dir(ix)] = true
+	}
+	for _, e := range entries {
+		if strings.EqualFold(path.Base(e.Path), ConfigName) && !indexed[path.Dir(e.Path)] {
+			return Unjudged, fmt.Errorf("%w: no index alongside %s", ErrVariesByPod, e.Path)
 		}
 	}
 	return v, nil

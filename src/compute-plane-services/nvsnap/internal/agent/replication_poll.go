@@ -37,11 +37,11 @@ import (
 // path simultaneously.
 const replicationPollerLeaseName = "nvsnap-replication-poller"
 
-// manifestKeyRe matches "<64-hex-hash>/manifest.json" — the per-capture
+// manifestKeyRe matches "<64-hex-hash>/replica-v1.json" — the per-capture
 // manifest object. Tree files ("<hash>/tree/...") and any other key are
 // ignored, so listing the whole bucket and filtering yields exactly the
 // set of capture hashes present.
-var manifestKeyRe = regexp.MustCompile(`^([0-9a-f]{64})/manifest\.json$`)
+var manifestKeyRe = regexp.MustCompile(`^([0-9a-f]{64})/replica-v1\.json$`)
 
 // startReplicationPoller launches the cross-cluster auto-pull loop in a
 // goroutine and returns immediately. On each tick the lease leader lists
@@ -115,7 +115,7 @@ func (a *Agent) replicationPollTick(ctx context.Context) {
 }
 
 // extractCaptureHashes returns the set of capture hashes present in a
-// bucket listing, by matching "<hash>/manifest.json" keys. Non-manifest
+// bucket listing, by matching "<hash>/replica-v1.json" keys. Non-manifest
 // keys (tree files, partial uploads) are ignored. The result is
 // deduplicated (a listing has one manifest per hash anyway, but the
 // filter is robust to duplicates).
@@ -138,28 +138,17 @@ func extractCaptureHashes(objs []objectstore.ObjectInfo) []string {
 }
 
 // replicateOne fetches a capture's manifest, applies the GPU/driver compat
-// gate, and (if compatible) pulls it via ReplicateFromObjectStore.
-// ReplicateFromObjectStore is itself idempotent — it returns fast when the
+// gate, and (if compatible) pulls it through the normal replication path.
+// The pull is idempotent — it returns fast when the
 // L2 rox PVC is already present — so this is safe to call every tick. All
 // outcomes are logged; errors are swallowed (returned to no one) so the
 // caller continues to the next hash.
 func (a *Agent) replicateOne(ctx context.Context, hash string) {
 	log := a.log.WithField("subsys", "replication-poller").WithField("hash", hash)
 
-	mf, err := a.fetchManifest(ctx, a.objectStoreHome, hash)
-	if err != nil {
-		log.WithError(err).Warn("replication poller: fetch manifest failed; skipping")
-		return
-	}
-	if !a.captureIsCompatible(mf.SourcePodMeta, log) {
-		return
-	}
-
-	if err := a.ReplicateFromObjectStore(ctx, hash); err != nil {
+	if err := a.pullReplica(ctx, hash, "", true); err != nil {
 		log.WithError(err).Warn("replication poller: replicate failed")
-		return
 	}
-	log.Info("replication poller: capture pulled (or already present)")
 }
 
 // captureIsCompatible is the safety gate: never auto-pull a capture this
