@@ -24,7 +24,8 @@ use tracing::{debug, info, warn};
 
 use crate::auth::AuthResult;
 use crate::routing_state::{
-    RegistrationIdentity, RunningRegistration, StargateState, update_uses_connection_rtt,
+    BeginRegistrationError, RegistrationGeneration, RegistrationIdentity, RunningRegistration,
+    StargateState, update_uses_connection_rtt,
 };
 use crate::tunnel::{EnsureConnectedResult, QuicHttpProxy, RegistrationTunnel};
 
@@ -92,6 +93,8 @@ enum RegistrationError {
     AckChannelClosed,
     #[error("registration update rejected: {0}")]
     UpdateRejected(Status),
+    #[error("registration replaced by a new stream for the same inference_server_id")]
+    Replaced,
 }
 
 impl RegistrationError {
@@ -103,6 +106,7 @@ impl RegistrationError {
             Self::StreamRead(_) => "stream_read",
             Self::AckChannelClosed => "ack_channel_closed",
             Self::UpdateRejected(_) => "update_rejected",
+            Self::Replaced => "replaced",
         }
     }
 }
@@ -113,9 +117,13 @@ pub(super) async fn process_registration_stream(
     connection: RegistrationConnectionConfig,
     responses: flume::Sender<Result<InferenceServerAck, Status>>,
     auth_result: AuthResult,
-    idle_timeout: Option<Duration>,
+    timing: RegistrationStreamTiming,
     stop: CancellationToken,
 ) {
+    let RegistrationStreamTiming {
+        idle_timeout,
+        replaceable_after,
+    } = timing;
     let first_update =
         match next_registration_update(&mut stream, idle_timeout, Instant::now(), &stop).await {
             Ok(Some(received)) => received,
@@ -129,22 +137,73 @@ pub(super) async fn process_registration_stream(
                 return;
             }
         };
-    let session = match RegistrationSession::start(
-        &first_update.update,
-        state,
-        connection,
-        auth_result.routing_key.as_deref(),
-    ) {
-        Ok(session) => session,
-        Err(status) => {
-            let _ = send_registration_response(&responses, &stop, Err(status)).await;
-            return;
+    // The quiet registration this stream replaces is still ending; it removes
+    // its routes before its stream, so this wait is short.
+    let replacement_deadline = Instant::now() + REPLACEMENT_WAIT;
+    let session = loop {
+        match RegistrationSession::start_replaceable(
+            &first_update,
+            state.clone(),
+            connection.clone(),
+            auth_result.routing_key.as_deref(),
+            replaceable_after,
+        ) {
+            Ok(session) => break session,
+            Err(StartError::Replacing) if Instant::now() < replacement_deadline => {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return,
+                    _ = tokio::time::sleep(REPLACEMENT_POLL) => {}
+                }
+            }
+            Err(error) => {
+                let status = match error {
+                    StartError::Rejected(status) => status,
+                    StartError::Replacing => {
+                        warn!(
+                            inference_server_id = %first_update.update.inference_server_id,
+                            cluster_id = %first_update.update.cluster_id,
+                            wait_ms = REPLACEMENT_WAIT.as_millis(),
+                            "the replaced registration did not end in time; rejecting the new stream"
+                        );
+                        Status::already_exists(format!(
+                            "inference_server_id '{}' is already registered",
+                            first_update.update.inference_server_id
+                        ))
+                    }
+                };
+                let _ = send_registration_response(&responses, &stop, Err(status)).await;
+                return;
+            }
         }
     };
 
     session
         .run(first_update, &mut stream, &responses, idle_timeout, &stop)
         .await;
+}
+
+/// Timing negotiated from a registration stream's heartbeat metadata.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RegistrationStreamTiming {
+    /// The stream ends after this long without an update.
+    pub(super) idle_timeout: Option<Duration>,
+    /// A new stream for the same inference server may replace the
+    /// registration after this long without an update.
+    pub(super) replaceable_after: Option<Duration>,
+}
+
+/// How long a new stream waits for the quiet registration it replaces to end.
+const REPLACEMENT_WAIT: Duration = Duration::from_secs(5);
+const REPLACEMENT_POLL: Duration = Duration::from_millis(20);
+/// The shortest quiet period after which a registration may be replaced.
+const MIN_REPLACEABLE_AFTER: Duration = Duration::from_secs(1);
+
+/// Why a registration session did not start.
+enum StartError {
+    Rejected(Status),
+    /// A quiet registration with the same inference_server_id is ending.
+    Replacing,
 }
 
 /// Reads the next update. With `idle_timeout`, the stream is idle once that
@@ -208,6 +267,7 @@ struct ReceivedRegistrationUpdate {
 struct UpdateStream<'a, S> {
     stream: &'a mut S,
     identity: RegistrationIdentity,
+    generation: Arc<RegistrationGeneration>,
     idle_timeout: Option<Duration>,
     /// When the last update arrived. The idle timeout counts from it.
     idle_since: Instant,
@@ -241,6 +301,7 @@ where
             return Err(RegistrationError::UpdateRejected(status));
         }
         self.idle_since = received.received_at;
+        self.generation.note_update(received.received_at);
         Ok(Some(received))
     }
 
@@ -334,6 +395,22 @@ async fn send_registration_response(
     }
 }
 
+/// How long a registration from this stream must be quiet before a new stream
+/// for the same inference server may replace it: three missed heartbeats, at
+/// least [`MIN_REPLACEABLE_AFTER`]. Without valid heartbeat metadata it is not
+/// replaced, as before.
+pub(super) fn registration_replaceable_after(
+    metadata: &tonic::metadata::MetadataMap,
+) -> Option<Duration> {
+    let heartbeat_ms = metadata
+        .get(REGISTRATION_HEARTBEAT_MS_METADATA)?
+        .to_str()
+        .ok()?
+        .parse::<u64>()
+        .ok()?;
+    Some(Duration::from_millis(heartbeat_ms.saturating_mul(3)).max(MIN_REPLACEABLE_AFTER))
+}
+
 pub(super) fn negotiated_registration_update_idle_timeout(
     metadata: &tonic::metadata::MetadataMap,
     configured_idle_timeout: Duration,
@@ -368,6 +445,7 @@ pub(super) fn negotiated_registration_update_idle_timeout(
 }
 
 impl RegistrationSession {
+    #[cfg(test)]
     fn start(
         update: &InferenceServerRegistration,
         state: Arc<StargateState>,
@@ -377,6 +455,40 @@ impl RegistrationSession {
         let identity =
             admit_initial_registration(update, connection.reverse_tunnel.is_some(), routing_key)?;
         let registration = state.begin_registration(&identity)?;
+        Ok(Self::with_registration(state, connection, registration))
+    }
+
+    /// Starts a session that a new stream for the same inference server
+    /// replaces once it has been quiet for `replaceable_after`, counted from
+    /// its first update. It replaces a quiet registration the same way.
+    fn start_replaceable(
+        first: &ReceivedRegistrationUpdate,
+        state: Arc<StargateState>,
+        connection: RegistrationConnectionConfig,
+        routing_key: Option<&str>,
+        replaceable_after: Option<Duration>,
+    ) -> Result<Self, StartError> {
+        let identity = admit_initial_registration(
+            &first.update,
+            connection.reverse_tunnel.is_some(),
+            routing_key,
+        )
+        .map_err(StartError::Rejected)?;
+        let registration = state
+            .begin_replaceable_registration(&identity, replaceable_after, first.received_at)
+            .map_err(|error| match error {
+                BeginRegistrationError::Duplicate(status) => StartError::Rejected(status),
+                BeginRegistrationError::Replacing => StartError::Replacing,
+            })?;
+        Ok(Self::with_registration(state, connection, registration))
+    }
+
+    fn with_registration(
+        state: Arc<StargateState>,
+        connection: RegistrationConnectionConfig,
+        registration: RunningRegistration,
+    ) -> Self {
+        let identity = registration.identity().clone();
         let generation = registration.generation();
         let tunnel = if identity.reverse_tunnel {
             RegistrationTunnel::reverse(
@@ -393,14 +505,14 @@ impl RegistrationSession {
         };
         let health_check = HealthCheckHandle::start(connection.quic_proxy.clone(), generation);
 
-        Ok(Self {
+        Self {
             state,
             connection,
             registration,
             tunnel,
             health_check,
             reverse_routed: false,
-        })
+        }
     }
 
     async fn run(
@@ -411,9 +523,20 @@ impl RegistrationSession {
         idle_timeout: Option<Duration>,
         stop: &CancellationToken,
     ) {
-        let outcome = self
-            .serve(first, stream, responses, idle_timeout, stop)
-            .await;
+        // A new stream that replaces this registration ends the session the
+        // way router shutdown does.
+        let session_stop = stop.child_token();
+        let generation = self.registration.generation();
+        generation.stop_session_on_replacement(session_stop.clone());
+        let outcome = match self
+            .serve(first, stream, responses, idle_timeout, &session_stop)
+            .await
+        {
+            Ok(()) if !stop.is_cancelled() && generation.was_replaced() => {
+                Err(RegistrationError::Replaced)
+            }
+            outcome => outcome,
+        };
         let rejection = match &outcome {
             Err(RegistrationError::UpdateRejected(status)) => Some(status.clone()),
             _ => None,
@@ -443,6 +566,7 @@ impl RegistrationSession {
         let mut updates = UpdateStream {
             stream,
             identity: self.registration.identity().clone(),
+            generation: self.registration.generation(),
             idle_timeout,
             idle_since: first.received_at,
             stop,
@@ -737,7 +861,10 @@ mod tests {
             test_registration_connection_config(),
             responses,
             AuthResult { routing_key: None },
-            idle_timeout,
+            RegistrationStreamTiming {
+                idle_timeout,
+                replaceable_after: None,
+            },
             stop,
         )
         .await;
@@ -900,6 +1027,7 @@ mod tests {
         let mut updates = UpdateStream {
             stream: &mut stream,
             identity: identity.clone(),
+            generation: crate::routing_state::test_registration_generation(identity.clone()),
             idle_timeout: None,
             idle_since: Instant::now(),
             stop: &stop,

@@ -36,8 +36,8 @@ use tonic::Status;
 use super::health::HealthCheckHandle;
 use super::{
     ReceivedRegistrationUpdate, RegistrationConnectionConfig, RegistrationError,
-    RegistrationSession, ReverseTunnelRegistrationConfig, Step, UpdateStream,
-    process_registration_stream,
+    RegistrationSession, RegistrationStreamTiming, ReverseTunnelRegistrationConfig, Step,
+    UpdateStream, process_registration_stream,
 };
 use crate::auth::{AuthResult, OpenAuthenticator};
 use crate::routing_state::{RegistrationIdentity, RoutingTargetKey, StargateState};
@@ -326,6 +326,18 @@ impl RegistrationStream {
         first: InferenceServerRegistration,
         ack_capacity: usize,
     ) -> Self {
+        Self::open_replaceable(state, connection, first, ack_capacity, None)
+    }
+
+    /// Like [`Self::open`], for a stream whose registration a new stream may
+    /// replace once it has been quiet for `replaceable_after`.
+    fn open_replaceable(
+        state: Arc<StargateState>,
+        connection: RegistrationConnectionConfig,
+        first: InferenceServerRegistration,
+        ack_capacity: usize,
+        replaceable_after: Option<Duration>,
+    ) -> Self {
         let (updates, updates_rx) = mpsc::unbounded_channel();
         updates
             .send(Ok(first))
@@ -339,7 +351,10 @@ impl RegistrationStream {
             connection,
             acks_tx,
             AuthResult { routing_key: None },
-            None,
+            RegistrationStreamTiming {
+                idle_timeout: None,
+                replaceable_after,
+            },
             stop.clone(),
         ));
         Self {
@@ -737,6 +752,7 @@ async fn pending_update_supersedes_work_before_it_starts() {
     let mut updates = UpdateStream {
         stream: &mut stream,
         identity: identity.clone(),
+        generation: crate::routing_state::test_registration_generation(identity.clone()),
         idle_timeout: None,
         idle_since: Instant::now(),
         stop: &stop,
@@ -758,5 +774,85 @@ async fn pending_update_supersedes_work_before_it_starts() {
     assert!(
         updates.pending.is_some(),
         "the superseding update should be applied next"
+    );
+}
+
+/// A reset that reaches Pylon but not the router leaves the old stream open
+/// and silent. Pylon's new stream replaces that registration once it has
+/// missed its heartbeats, instead of being rejected until the idle timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_stream_replaces_a_quiet_registration() {
+    let replaceable_after = Duration::from_millis(200);
+    let state = Arc::new(StargateState::default());
+    let identity = reverse_identity("replace-quiet");
+    let update = registration(&identity, &[("model-replace-quiet", Active, 0)]);
+    let mut old = RegistrationStream::open_replaceable(
+        state.clone(),
+        connection(Some(Duration::from_secs(30))),
+        update.clone(),
+        16,
+        Some(replaceable_after),
+    );
+    old.next_response(PROMPT)
+        .await
+        .expect("the first stream should be admitted");
+
+    tokio::time::sleep(replaceable_after * 2).await;
+    let new = RegistrationStream::open_replaceable(
+        state,
+        connection(Some(Duration::from_secs(30))),
+        update,
+        16,
+        Some(replaceable_after),
+    );
+    new.next_response(PROMPT)
+        .await
+        .expect("the new stream should replace the quiet registration");
+    assert!(
+        old.finished_within(PROMPT).await,
+        "the replaced session should end"
+    );
+}
+
+/// A second live stream with the same inference_server_id is still rejected,
+/// so two workers that share an id do not displace each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_registration_is_not_replaced() {
+    let replaceable_after = Duration::from_millis(500);
+    let heartbeat_interval = Duration::from_millis(50);
+    let state = Arc::new(StargateState::default());
+    let identity = reverse_identity("replace-live");
+    let update = registration(&identity, &[("model-replace-live", Active, 0)]);
+    let mut live = RegistrationStream::open_replaceable(
+        state.clone(),
+        connection(Some(Duration::from_secs(30))),
+        update.clone(),
+        16,
+        Some(replaceable_after),
+    );
+    live.next_response(PROMPT)
+        .await
+        .expect("the first stream should be admitted");
+    // Heartbeats for longer than the quiet period keep the registration live.
+    for _ in 0..15 {
+        live.send(update.clone());
+        tokio::time::sleep(heartbeat_interval).await;
+    }
+
+    let duplicate = RegistrationStream::open_replaceable(
+        state,
+        connection(Some(Duration::from_secs(30))),
+        update,
+        16,
+        Some(replaceable_after),
+    );
+    let status = duplicate
+        .next_response(PROMPT)
+        .await
+        .expect_err("a live registration should reject the duplicate");
+    assert_eq!(status.code(), tonic::Code::AlreadyExists);
+    assert!(
+        !live.finished_within(heartbeat_interval).await,
+        "the live session should keep running"
     );
 }

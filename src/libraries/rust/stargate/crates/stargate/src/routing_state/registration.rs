@@ -15,9 +15,11 @@
 
 use super::keys::{RegistrationIdentity, RoutingTargetKey};
 use super::*;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, hash_map::Entry};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use tokio_util::sync::CancellationToken;
 
 use crate::tunnel::RegistrationConnections;
 
@@ -81,6 +83,25 @@ pub(crate) struct RegistrationGeneration {
     pub(super) identity: RegistrationIdentity,
     pub(super) cluster_generation: Arc<RegistrationClusterGeneration>,
     tunnel_connections: RegistrationConnections,
+    /// When the session last received an update.
+    last_update: Mutex<Instant>,
+    /// How long this registration must be quiet before a new stream with the
+    /// same inference_server_id and routing key may replace it. `None` keeps
+    /// it until its stream ends.
+    replaceable_after: Option<Duration>,
+    replaced: AtomicBool,
+    /// Ends the session when a new stream replaces this registration.
+    session_stop: Mutex<Option<CancellationToken>>,
+}
+
+/// Why a registration could not begin.
+#[derive(Debug)]
+pub(crate) enum BeginRegistrationError {
+    /// Another stream holds this inference_server_id.
+    Duplicate(Status),
+    /// The quiet registration that held this inference_server_id is ending;
+    /// begin again once it has.
+    Replacing,
 }
 
 #[derive(Debug)]
@@ -137,6 +158,39 @@ impl RegistrationGeneration {
 
     pub(crate) fn tunnel_connections(&self) -> &RegistrationConnections {
         &self.tunnel_connections
+    }
+
+    /// Records an update the session received at `received_at`.
+    pub(crate) fn note_update(&self, received_at: Instant) {
+        let mut last_update = self.last_update.lock();
+        if received_at > *last_update {
+            *last_update = received_at;
+        }
+    }
+
+    /// Cancels `stop` when a new stream replaces this registration.
+    pub(crate) fn stop_session_on_replacement(&self, stop: CancellationToken) {
+        let mut session_stop = self.session_stop.lock();
+        if self.replaced.load(Ordering::Acquire) {
+            stop.cancel();
+        }
+        *session_stop = Some(stop);
+    }
+
+    pub(crate) fn was_replaced(&self) -> bool {
+        self.replaced.load(Ordering::Acquire)
+    }
+
+    fn quiet_for(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(*self.last_update.lock())
+    }
+
+    fn replace(&self) {
+        let session_stop = self.session_stop.lock();
+        self.replaced.store(true, Ordering::Release);
+        if let Some(stop) = session_stop.as_ref() {
+            stop.cancel();
+        }
     }
 }
 
@@ -228,11 +282,35 @@ impl RegistrationRegistry {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn begin_registration(
         &self,
         identity: &RegistrationIdentity,
     ) -> Result<RunningRegistration, Status> {
-        self.membership.write().begin(identity)
+        let now = Instant::now();
+        self.membership
+            .write()
+            .begin(identity, None, false, now, now)
+            .map_err(|error| match error {
+                BeginRegistrationError::Duplicate(status) => status,
+                BeginRegistrationError::Replacing => duplicate_status(identity),
+            })
+    }
+
+    /// Begins a registration that a new stream for the same inference server
+    /// may replace once it has been quiet for `replaceable_after`. It replaces
+    /// a quiet registration the same way. The quiet period counts from
+    /// `received_at`, when the stream's first update arrived.
+    pub(super) fn begin_replaceable_registration(
+        &self,
+        identity: &RegistrationIdentity,
+        replaceable_after: Option<Duration>,
+        received_at: Instant,
+        now: Instant,
+    ) -> Result<RunningRegistration, BeginRegistrationError> {
+        self.membership
+            .write()
+            .begin(identity, replaceable_after, true, received_at, now)
     }
 
     pub(super) fn end_registration(
@@ -313,30 +391,71 @@ impl RegistrationRegistry {
     }
 }
 
+fn duplicate_status(identity: &RegistrationIdentity) -> Status {
+    Status::already_exists(format!(
+        "inference_server_id '{}' is already registered",
+        identity.inference_server_id
+    ))
+}
+
 impl RegistrationMembership {
-    fn begin(&mut self, identity: &RegistrationIdentity) -> Result<RunningRegistration, Status> {
+    fn begin(
+        &mut self,
+        identity: &RegistrationIdentity,
+        replaceable_after: Option<Duration>,
+        may_replace: bool,
+        received_at: Instant,
+        now: Instant,
+    ) -> Result<RunningRegistration, BeginRegistrationError> {
         let RegistrationMembership {
             registrations_by_id,
             active_clusters,
             ..
         } = self;
-        let registration_entry =
-            match registrations_by_id.entry(identity.inference_server_id.clone()) {
-                Entry::Occupied(existing) => {
-                    let existing = &existing.get().state;
-                    warn!(
-                        inference_server_id = %identity.inference_server_id,
-                        existing_url = %existing.identity.inference_server_url,
-                        existing_reverse_tunnel = existing.identity.reverse_tunnel,
-                        "duplicate inference_server_id: another stream already registered this id"
-                    );
-                    return Err(Status::already_exists(format!(
-                        "inference_server_id '{}' is already registered",
-                        identity.inference_server_id
-                    )));
+        let registration_entry = match registrations_by_id
+            .entry(identity.inference_server_id.clone())
+        {
+            Entry::Occupied(existing) => {
+                let existing = &existing.get().state;
+                let quiet_for = existing.quiet_for(now);
+                // A reset that reaches Pylon but not the router leaves the old
+                // stream open here. Its missed heartbeats tell it apart from a
+                // second live worker with the same id, which is still rejected.
+                // Once replaced, it stays replaceable until its session ends,
+                // even if a late update arrives meanwhile.
+                if may_replace
+                    && existing.identity.routing_key == identity.routing_key
+                    && (existing.was_replaced()
+                        || existing
+                            .replaceable_after
+                            .is_some_and(|replaceable_after| quiet_for >= replaceable_after))
+                {
+                    if !existing.was_replaced() {
+                        warn!(
+                            inference_server_id = %identity.inference_server_id,
+                            cluster_id = %identity.cluster_id,
+                            url = %identity.inference_server_url,
+                            existing_cluster_id = %existing.identity.cluster_id,
+                            existing_url = %existing.identity.inference_server_url,
+                            quiet_ms = quiet_for.as_millis(),
+                            "replacing a quiet registration with a new stream for the same inference_server_id"
+                        );
+                    }
+                    existing.replace();
+                    return Err(BeginRegistrationError::Replacing);
                 }
-                Entry::Vacant(vacant) => vacant,
-            };
+                warn!(
+                    inference_server_id = %identity.inference_server_id,
+                    existing_url = %existing.identity.inference_server_url,
+                    existing_reverse_tunnel = existing.identity.reverse_tunnel,
+                    "duplicate inference_server_id: another stream already registered this id"
+                );
+                return Err(BeginRegistrationError::Duplicate(duplicate_status(
+                    identity,
+                )));
+            }
+            Entry::Vacant(vacant) => vacant,
+        };
 
         let cluster_key =
             RegistrationClusterKey(identity.routing_key.clone(), identity.cluster_id.clone());
@@ -362,6 +481,10 @@ impl RegistrationMembership {
             identity: identity.clone(),
             cluster_generation,
             tunnel_connections: RegistrationConnections::new(),
+            last_update: Mutex::new(received_at),
+            replaceable_after,
+            replaced: AtomicBool::new(false),
+            session_stop: Mutex::new(None),
         });
         registration_entry.insert(RegistrationRecord {
             state: state.clone(),
@@ -511,5 +634,9 @@ pub(super) fn test_registration_generation_in_cluster(
         identity,
         cluster_generation,
         tunnel_connections: RegistrationConnections::new(),
+        last_update: Mutex::new(Instant::now()),
+        replaceable_after: None,
+        replaced: AtomicBool::new(false),
+        session_stop: Mutex::new(None),
     })
 }

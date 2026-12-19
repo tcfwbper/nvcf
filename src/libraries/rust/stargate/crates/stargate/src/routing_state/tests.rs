@@ -554,6 +554,106 @@ async fn registration_cluster_generation_tracks_overlap_and_final_retirement() {
     scenario.state.end_registration(replacement).await;
 }
 
+const REPLACEABLE_AFTER: Duration = Duration::from_secs(1);
+
+fn replaceable_identity(id: &str, routing_key: &str) -> RegistrationIdentity {
+    RegistrationIdentity {
+        inference_server_id: id.to_string(),
+        cluster_id: format!("cluster-{id}"),
+        inference_server_url: "quic://127.0.0.1:1111".to_string(),
+        routing_key: Some(routing_key.to_string()),
+        reverse_tunnel: false,
+    }
+}
+
+#[tokio::test]
+async fn replaced_registration_stays_replaceable_after_a_late_update() {
+    let scenario = RegistrationScenario::new(None);
+    let registrations = &scenario.state.registrations;
+    let identity = replaceable_identity("inst-late-update", "rk-late-update");
+    let started = Instant::now();
+    let old = registrations
+        .begin_replaceable_registration(&identity, Some(REPLACEABLE_AFTER), started, started)
+        .unwrap();
+    let replacing_at = started + REPLACEABLE_AFTER;
+    let begin_new = || {
+        registrations.begin_replaceable_registration(
+            &identity,
+            Some(REPLACEABLE_AFTER),
+            replacing_at,
+            replacing_at,
+        )
+    };
+    assert!(matches!(
+        begin_new(),
+        Err(BeginRegistrationError::Replacing)
+    ));
+
+    // An update the old stream sent before it saw the stop must not turn the
+    // new stream's retry into a duplicate.
+    old.generation().note_update(replacing_at);
+    assert!(matches!(
+        begin_new(),
+        Err(BeginRegistrationError::Replacing)
+    ));
+    scenario.state.end_registration(old).await;
+}
+
+#[tokio::test]
+async fn quiet_registration_is_not_replaced_from_another_routing_key() {
+    let scenario = RegistrationScenario::new(None);
+    let registrations = &scenario.state.registrations;
+    let started = Instant::now();
+    let old = registrations
+        .begin_replaceable_registration(
+            &replaceable_identity("inst-other-key", "rk-owner"),
+            Some(REPLACEABLE_AFTER),
+            started,
+            started,
+        )
+        .unwrap();
+    let quiet_long_enough = started + 2 * REPLACEABLE_AFTER;
+    assert!(matches!(
+        registrations.begin_replaceable_registration(
+            &replaceable_identity("inst-other-key", "rk-other"),
+            Some(REPLACEABLE_AFTER),
+            quiet_long_enough,
+            quiet_long_enough,
+        ),
+        Err(BeginRegistrationError::Duplicate(_))
+    ));
+    assert!(!old.generation().was_replaced());
+    scenario.state.end_registration(old).await;
+}
+
+#[tokio::test]
+async fn quiet_period_counts_from_the_first_update() {
+    let scenario = RegistrationScenario::new(None);
+    let registrations = &scenario.state.registrations;
+    let identity = replaceable_identity("inst-first-update", "rk-first-update");
+    // Admitted only after waiting for the registration it replaced to end.
+    let first_update_at = Instant::now();
+    let admitted_at = first_update_at + 2 * REPLACEABLE_AFTER;
+    let running = registrations
+        .begin_replaceable_registration(
+            &identity,
+            Some(REPLACEABLE_AFTER),
+            first_update_at,
+            admitted_at,
+        )
+        .unwrap();
+    assert!(matches!(
+        registrations.begin_replaceable_registration(
+            &identity,
+            Some(REPLACEABLE_AFTER),
+            admitted_at,
+            admitted_at,
+        ),
+        Err(BeginRegistrationError::Replacing)
+    ));
+    scenario.state.end_registration(running).await;
+}
+
 #[tokio::test]
 async fn stale_registration_cleanup_cannot_remove_replacement_route() {
     assert_stale_cleanup_preserves_replacement(

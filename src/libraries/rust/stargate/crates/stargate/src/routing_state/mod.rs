@@ -42,7 +42,9 @@ pub(crate) use keys::RegistrationIdentity;
 pub use registration::DEFAULT_DEREGISTERED_MODEL_GRACE;
 #[cfg(test)]
 pub(crate) use registration::test_registration_generation;
-pub(crate) use registration::{RegistrationGeneration, RunningRegistration};
+pub(crate) use registration::{
+    BeginRegistrationError, RegistrationGeneration, RunningRegistration,
+};
 pub(crate) use reservations::RoutingReservation;
 pub use reservations::apply_reservation;
 
@@ -107,11 +109,30 @@ impl StargateState {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_registration(
         &self,
         identity: &RegistrationIdentity,
     ) -> Result<RunningRegistration, Status> {
         self.registrations.begin_registration(identity)
+    }
+
+    /// Like [`Self::begin_registration`], but a new stream for the same
+    /// inference server may replace the registration once it has been quiet
+    /// for `replaceable_after` since `received_at`, when its stream's first
+    /// update arrived, and this one replaces a quiet registration.
+    pub(crate) fn begin_replaceable_registration(
+        &self,
+        identity: &RegistrationIdentity,
+        replaceable_after: Option<Duration>,
+        received_at: Instant,
+    ) -> Result<RunningRegistration, BeginRegistrationError> {
+        self.registrations.begin_replaceable_registration(
+            identity,
+            replaceable_after,
+            received_at,
+            Instant::now(),
+        )
     }
 
     /// Ends `running` and removes its routes. Returns the model ids that were

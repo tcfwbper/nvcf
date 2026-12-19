@@ -50,7 +50,8 @@ pub(crate) use self::registration::{
     RegistrationConnectionConfig, ReverseTunnelRegistrationConfig,
 };
 use self::registration::{
-    negotiated_registration_update_idle_timeout, process_registration_stream,
+    RegistrationStreamTiming, negotiated_registration_update_idle_timeout,
+    process_registration_stream, registration_replaceable_after,
 };
 use self::watch_stargates::{
     WatchStargatesPublisherConfig, spawn_watch_stargates_publisher,
@@ -290,6 +291,7 @@ impl StargateControlPlane for StargateService {
             self.registration_update_idle_timeout,
             self.registration_update_max_idle_timeout,
         );
+        let replaceable_after = registration_replaceable_after(request.metadata());
         let stop = self.tasks.shutdown_signal();
 
         self.tasks.task_tracker().spawn(async move {
@@ -299,7 +301,10 @@ impl StargateControlPlane for StargateService {
                 registration_connection_config,
                 tx,
                 auth_result,
-                idle_timeout,
+                RegistrationStreamTiming {
+                    idle_timeout,
+                    replaceable_after,
+                },
                 stop,
             )
             .await;
