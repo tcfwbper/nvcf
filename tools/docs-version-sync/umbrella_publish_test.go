@@ -376,7 +376,7 @@ func TestUmbrellaPublisherGatesPromotionOnAvailability(t *testing.T) {
 	// `secrets: inherit`. GitHub matches context names without case.
 	secret := "${{ secrets." + customerAccessKeyVariable + " }}"
 	if gateEnv[customerAccessKeyVariable] != secret {
-		t.Fatalf("availability step must read %s from the repository secret", customerAccessKeyVariable)
+		t.Fatalf("availability step must read %s from the secrets context", customerAccessKeyVariable)
 	}
 	if count := strings.Count(strings.ToLower(string(data)), "secrets"); count != 1 {
 		t.Fatalf("workflow mentions secrets %d times; only the availability step may read %s", count, customerAccessKeyVariable)

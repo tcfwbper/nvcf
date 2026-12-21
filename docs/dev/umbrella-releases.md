@@ -150,10 +150,10 @@ deletions while permitting creation by the release workflow. Keep component tag
 rules intact. The umbrella tag namespace intentionally does not match component
 release triggers. Record the effective rules in the release review.
 
-Also before the first release, set the `NGC_EXTERNAL_API_KEY` repository
-Actions secret to an NGC API key of an account outside the `nvidia/nvcf` org
-with pull access only. An org member can pull artifacts that customers
-cannot. The publish workflow passes the key only to its availability step.
+Also before the first release, set the `NGC_EXTERNAL_API_KEY` secret of the
+`release` deployment environment to an NGC API key of an account outside the
+`nvidia/nvcf` org with pull access only. An org member can pull artifacts that
+customers cannot. The publish workflow passes the key only to its availability step.
 Without the secret, every mode fails.
 
 Run `Publish Umbrella Release` from `main` with `version=X.Y.Z` and

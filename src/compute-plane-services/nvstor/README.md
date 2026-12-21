@@ -247,10 +247,6 @@ bazel build //src/compute-plane-services/nvstor/crates/nvstor-peer:nvstor-peer-i
 bazel run //src/compute-plane-services/nvstor/crates/nvstor-peer:nvstor-peer-image_load
 ```
 
-For pre-merge testing, the `image-push (manual)` workflow
-(`.github/workflows/image-push-manual.yml`) pushes the `nvstor-peer` image;
-release publishing is configured outside this repository.
-
 ## Testing
 
 ```bash

@@ -52,7 +52,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # NV_GITHUB_TOKEN is a secret of the `release` deployment environment. A
+  # published release runs this job on the release's tag ref, which the
+  # environment admits. Dispatch it manually from the default branch: the
+  # environment rejects a feature branch, and the job fails there.
   bump:
+    environment: release
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -299,7 +304,7 @@ jobs:
         id: registry
         if: steps.render.outputs.needed == 'true'
         # The render pulls the charts the stack pins from this registry. Same
-        # login as chart-push-manual.yml. Not fatal: a failed login fails the
+        # login as compute-plane-goldens.yml. Not fatal: a failed login fails the
         # render below, which is reported like any other render failure.
         continue-on-error: true
         env:
@@ -348,7 +353,7 @@ jobs:
         if: steps.bump.outputs.changed == 'true'
         env:
           BRANCH: chore/chart-version-bumps
-          # The repository secret, not github.token: GitHub starts no workflow
+          # The release token, not github.token: GitHub starts no workflow
           # for a push made with github.token, so the pull request's checks
           # never ran on the bot's commits until a person pushed. github.token
           # remains the fallback where the secret is absent, such as on a fork.

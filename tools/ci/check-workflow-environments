@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Fail when a workflow job reads a secret that belongs to a deployment
+# environment without declaring that environment.
+#
+# The secrets in the table below live only in a GitHub deployment
+# environment, whose deployment rule limits the refs that can read them. A
+# job that reads one without declaring the environment gets nothing. Some
+# release jobs then fail, but the bump jobs and the tag release notes fall
+# back to github.token, and pushes, releases and pull requests made with
+# github.token start no further workflow, so the release chain would stop
+# there without an error. This check keeps every reader of these secrets
+# inside the environment.
+#
+# A job reads a secret when a ${{ }} expression in any string under the job
+# references it, as secrets.NAME or secrets['NAME'] in any letter case, or
+# references the whole secrets context (as in toJSON(secrets)). For example,
+# secrets.NV_GITHUB_TOKEN and Secrets['nv_github_token'] read NV_GITHUB_TOKEN;
+# secrets.NV_GITHUB_TOKEN_OLD does not; `run: echo secrets.NV_GITHUB_TOKEN`
+# is script text, not an expression, so it does not either.
+#
+# Workflow-level env resolves inside each job, so a workflow-level env key
+# that references a secret counts for every job. A job whose own env
+# redefines that key replaces the workflow-level value before it is
+# resolved, so the key no longer counts for that job. An env written as one
+# expression rather than a map counts as a whole.
+#
+# Not covered: `secrets: inherit` on a reusable workflow call (plain text,
+# not an expression; no workflow here uses it, and the called workflow's
+# own jobs are checked in its own file), and a `}}` inside a string literal
+# within an expression, which ends the scanned expression early. An
+# unclosed ${{ scans on to the next }}, which can only add findings.
+#
+# Requires yq (v4) and jq, both preinstalled on GitHub-hosted Ubuntu runners.
+#
+# Usage: check-workflow-environments [dir-or-file ...]
+# Default: .github/workflows under the repository root.
+
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd "${script_dir}/../.." && pwd)"
+
+# Secret name -> the environment every job that reads it must declare.
+environment_secrets='{
+  "NV_GITHUB_TOKEN": "release",
+  "NGC_EXTERNAL_API_KEY": "release"
+}'
+
+for tool in yq jq; do
+  command -v "${tool}" >/dev/null 2>&1 \
+    || { echo "check-workflow-environments: ${tool} is required" >&2; exit 2; }
+done
+
+if [ "$#" -eq 0 ]; then
+  set -- "${repo_root}/.github/workflows"
+fi
+
+files=()
+for target in "$@"; do
+  if [ -d "${target}" ]; then
+    while IFS= read -r f; do
+      files+=("${f}")
+    done < <(find "${target}" -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)
+  elif [ -f "${target}" ]; then
+    files+=("${target}")
+  else
+    echo "check-workflow-environments: no such file or directory: ${target}" >&2
+    exit 2
+  fi
+done
+
+if [ "${#files[@]}" -eq 0 ]; then
+  echo "check-workflow-environments: no workflow files found" >&2
+  exit 2
+fi
+
+findings=""
+for f in "${files[@]}"; do
+  json="$(yq -o=json '.' "${f}")" \
+    || { echo "check-workflow-environments: cannot parse ${f}" >&2; exit 2; }
+  # Captured rather than read through a process substitution, whose exit
+  # status set -e does not see: a jq error must stop the check, not leave
+  # the file reported clean.
+  report="$(printf '%s' "${json}" | jq -r --argjson table "${environment_secrets}" '
+    # Guarded secret names that the ${{ }} expressions in text reference.
+    # Only expressions are scanned, so a script that prints the word
+    # "secrets" is not a read. A bare secrets context (not followed by . or
+    # [) carries every secret. [\s\S] rather than . because an expression
+    # in a literal block (run: |) can span lines, and . stops at a newline.
+    def reads($text):
+      ([$text | match("\\$\\{\\{([\\s\\S]*?)\\}\\}"; "g") | .captures[0].string] | join("\n")) as $exprs
+      | if ($exprs | test("\\bsecrets\\b(?!\\s*[.\\[])"; "i")) then ($table | keys)
+        else [$table | keys[] as $name
+              | select($exprs | test("\\bsecrets\\s*(\\.\\s*" + $name + "\\b|\\[\\s*\u0027" + $name + "\u0027\\s*\\])"; "i"))
+              | $name]
+        end;
+    def text: [.. | strings] | join("\n");
+    def environment_name:
+      if (.environment | type) == "object" then .environment.name else .environment end;
+
+    def env_map: if type == "object" then . else {} end;
+
+    (.env // {}) as $workflow_env
+    | (.jobs // {}) | to_entries[]
+    | .key as $job
+    | .value as $spec
+    | ($spec.env // {} | env_map) as $job_env
+    | (if ($workflow_env | type) == "object"
+       then [$workflow_env | to_entries[] | . as $entry | select($job_env | has($entry.key) | not)
+             | .value | tostring] | join("\n")
+       else $workflow_env | tostring
+       end) as $inherited
+    | (reads(($spec | text) + "\n" + $inherited)) as $names
+    | ($spec | environment_name) as $declared
+    | $names[]
+    | select($table[.] != $declared)
+    | "jobs.\($job): reads \(.) without environment: \($table[.])"')" \
+    || { echo "check-workflow-environments: cannot check ${f}" >&2; exit 2; }
+  while IFS= read -r line; do
+    [ -n "${line}" ] || continue
+    findings+="${f#"${repo_root}"/}: ${line}"$'\n'
+  done <<<"${report}"
+done
+
+if [ -n "${findings}" ]; then
+  echo "check-workflow-environments: jobs read environment secrets outside their environment:" >&2
+  printf '%s' "${findings}" >&2
+  echo "Declare the environment on each listed job, or stop reading the secret there." >&2
+  exit 1
+fi
+
+echo "check-workflow-environments: ${#files[@]} file(s) clean"

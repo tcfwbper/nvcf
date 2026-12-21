@@ -25,6 +25,8 @@ concurrency:
 jobs:
   publish:
     if: github.ref == 'refs/heads/main'
+    # NGC_EXTERNAL_API_KEY is a secret of the `release` deployment environment.
+    environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:

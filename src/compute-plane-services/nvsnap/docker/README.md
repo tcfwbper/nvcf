@@ -31,9 +31,7 @@ equal to `versions.sh`.
 Separately, [`BUILD.bazel`](../BUILD.bazel) defines two Bazel images with no
 Dockerfile, `nvsnap_agent_image` and `nvsnap_server_image`: the Go binary
 alone on distroless/static, so the agent has no CRIU or gpushare and the
-server no UI (the comments beside them). The `image-push-manual` GitHub
-workflow (manual dispatch, or a PR labelled `deploy-to-stg`) finds them by
-their `_index` targets and pushes them to the dev registry.
+server no UI (the comments beside them). No workflow pushes them.
 
 ## Stale or unreferenced
 

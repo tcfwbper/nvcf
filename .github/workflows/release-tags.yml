@@ -59,6 +59,11 @@ env:
   NVCF_GITHUB_AUTO_TAGGING_ENABLED: ${{ vars.NVCF_GITHUB_AUTO_TAGGING_ENABLED || 'false' }}
   NVCF_GITHUB_RELEASE_DRY_RUN: ${{ vars.NVCF_GITHUB_RELEASE_DRY_RUN || 'true' }}
   NVCF_GITHUB_RELEASE_DRAFT: ${{ vars.NVCF_GITHUB_RELEASE_DRAFT || 'false' }}
+  # NV_GITHUB_TOKEN is a secret of the `release` deployment environment, not a
+  # repository secret. These keys resolve inside each job, so only jobs that
+  # declare `environment: release` read it; any other job gets the
+  # github.token fallback. tools/ci/check-workflow-environments fails a job
+  # that reads it without declaring the environment.
   NV_GITHUB_TOKEN_CONFIGURED: ${{ secrets.NV_GITHUB_TOKEN != '' }}
   GH_TOKEN: ${{ secrets.NV_GITHUB_TOKEN || github.token }}
   GITHUB_TOKEN: ${{ secrets.NV_GITHUB_TOKEN || github.token }}
@@ -78,9 +83,19 @@ jobs:
   # and create releases. They are latency-bound, not CPU-bound, and were sitting
   # in the GitHub-hosted queue behind the build matrix while doing almost no
   # work.
+  #
+  # Runs only on the default branch and on the deploy/stacks maintenance
+  # branches. Those are the only branches that cut tags automatically (every
+  # other maintenance branch is tagged by hand; see "Service auto-tags" in
+  # docs/dev/github-release-process.md), and the only branches the `release`
+  # environment admits.
   service-release:
     name: service release automation
-    if: github.ref_type != 'tag' && (github.event_name != 'workflow_dispatch' || (inputs.operation == 'auto' && inputs.inventory_tag == ''))
+    if: >-
+      github.ref_type != 'tag'
+      && (github.event_name != 'workflow_dispatch' || (inputs.operation == 'auto' && inputs.inventory_tag == ''))
+      && (github.ref_name == github.event.repository.default_branch || startsWith(github.ref_name, 'release-deploy/stacks/'))
+    environment: release
     runs-on: linux-amd64-cpu4
     permissions:
       contents: write
@@ -132,10 +147,13 @@ jobs:
   # Opens the next train for a subproject that releases from a branch: creates
   # release-<tag-prefix>X.Y holding the default branch's content, and opens the
   # pull request advancing that subproject's VERSION to X.Y+1.0 on the default
-  # branch. Dispatch from any ref; the cut always uses the default branch.
+  # branch. Dispatch from the default branch: the cut always uses it, and the
+  # `release` environment that holds the release token admits only the default
+  # branch and the deploy/stacks maintenance branches.
   release-branch-cut:
     name: release branch cut
     if: github.event_name == 'workflow_dispatch' && inputs.operation == 'branch-cut'
+    environment: release
     runs-on: linux-amd64-cpu4
     permissions:
       contents: write
@@ -167,16 +185,17 @@ jobs:
 
   # Cuts X.Y.Z-rc.N at the dispatched ref. This is how an unreleased tree gets a
   # real artifact now that the stacks do not tag on main: the internal publish
-  # lanes accept -rc.N, so selecting a pull request's branch in the run dialog
-  # builds and publishes that tree without putting a version on the stack's
-  # stable line.
+  # lanes accept -rc.N, so the run builds and publishes that tree without
+  # putting a version on the stack's stable line.
   #
-  # Same-repository branches only, which is what workflow_dispatch offers. A
-  # fork's branch cannot be selected, so release credentials never run against
-  # unreviewed code.
+  # Dispatch from the default branch or a deploy/stacks maintenance branch.
+  # The job reads the release token from the `release` environment, which
+  # admits no other branch, so release credentials never run against a
+  # pull request's unreviewed branch.
   release-candidate:
     name: release candidate
     if: github.event_name == 'workflow_dispatch' && inputs.operation == 'release-candidate'
+    environment: release
     runs-on: linux-amd64-cpu4
     permissions:
       contents: write
@@ -213,7 +232,11 @@ jobs:
     runs-on: linux-amd64-cpu4
     permissions:
       contents: read
+    # Renders without publishing, so it needs no release token and stays
+    # outside the `release` environment, dispatchable from any branch. Every
+    # workflow-level key that reads the token is redefined here.
     env:
+      NV_GITHUB_TOKEN_CONFIGURED: "false"
       GH_TOKEN: ${{ github.token }}
       GITHUB_TOKEN: ${{ github.token }}
     steps:
@@ -297,9 +320,14 @@ jobs:
           path: ${{ runner.temp }}/stack-inventory.json
           if-no-files-found: error
 
+  # Creates the GitHub release with the release token, so that the release
+  # starts the chart and stack pin bump workflows. A release created with
+  # github.token starts no workflow. This is why the `release` environment
+  # admits release tags as well as branches.
   tag-release-notes:
     name: tag release
     if: github.ref_type == 'tag'
+    environment: release
     runs-on: linux-amd64-cpu4
     permissions:
       contents: write

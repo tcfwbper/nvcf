@@ -5,12 +5,12 @@
 # The chart version bump and stack pin bump workflows push their shared bot
 # branches. GitHub starts no workflow for a push made with the job's
 # github.token, so a bot pull request pushed that way had no CI until a person
-# pushed to it. The workflows push with the repository token instead, and keep
+# pushed to it. The workflows push with the release token instead, and keep
 # it away from the steps that run repository code.
 #
 # For each workflow this checks that:
 #   - every checkout leaves no credential in the git config;
-#   - the push takes the repository secret, with github.token as the fallback;
+#   - the push takes the release token, with github.token as the fallback;
 #   - no step that holds a token runs repository code;
 #   - the push's credential helper hands git the token from the environment.
 

@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Tests for tools/ci/check-workflow-environments, then runs it over the
+# repository's workflows.
+
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+check="${script_dir}/check-workflow-environments"
+work_dir="$(mktemp -d)"
+trap 'rm -rf -- "${work_dir}"' EXIT
+
+fail() { echo "test-check-workflow-environments: $*" >&2; exit 1; }
+
+# expect <pass|fail|error> <name> [grep pattern for the report]; workflow on
+# stdin. error means the check could not run (exit 2).
+expect() {
+  local want=$1 name=$2 pattern=${3:-}
+  local file="${work_dir}/${name}.yml" out rc=0
+  cat > "${file}"
+  out="$("${check}" "${file}" 2>&1)" || rc=$?
+  case "${want}" in
+    pass)
+      [ "${rc}" -eq 0 ] || fail "${name}: expected pass, got ${rc}: ${out}" ;;
+    fail)
+      [ "${rc}" -eq 1 ] || fail "${name}: expected exit 1, got ${rc}: ${out}"
+      if [ -n "${pattern}" ]; then
+        grep -Fq -- "${pattern}" <<<"${out}" || fail "${name}: report lacks '${pattern}': ${out}"
+      fi ;;
+    error)
+      [ "${rc}" -eq 2 ] || fail "${name}: expected exit 2, got ${rc}: ${out}" ;;
+  esac
+}
+
+# shellcheck disable=SC2016 # workflow text; ${{ }} stays literal
+{
+expect pass step-reads-token-in-release <<'EOF'
+jobs:
+  publish:
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.NV_GITHUB_TOKEN || github.token }}
+EOF
+
+# A job outside the environment that reads the release token gets the
+# repository-level copy, or nothing once that copy is deleted.
+expect fail step-reads-token-outside 'step-reads-token-outside.yml: jobs.publish: reads NV_GITHUB_TOKEN without environment: release' <<'EOF'
+jobs:
+  publish:
+    steps:
+      - run: ./release
+        env:
+          GH_TOKEN: ${{ secrets.NV_GITHUB_TOKEN }}
+EOF
+
+expect pass environment-object-form <<'EOF'
+jobs:
+  publish:
+    environment:
+      name: release
+      url: https://example.invalid
+    steps:
+      - run: ./check
+        env:
+          KEY: ${{ secrets.NGC_EXTERNAL_API_KEY }}
+EOF
+
+expect fail wrong-environment 'jobs.publish: reads NGC_EXTERNAL_API_KEY without environment: release' <<'EOF'
+jobs:
+  publish:
+    environment: staging
+    steps:
+      - run: ./check
+        env:
+          KEY: ${{ secrets.NGC_EXTERNAL_API_KEY }}
+EOF
+
+# Workflow-level env resolves inside each job, so every job that does not
+# redefine the key reads the secret.
+expect fail inherited-from-workflow-env 'jobs.notes: reads NV_GITHUB_TOKEN without environment: release' <<'EOF'
+env:
+  GH_TOKEN: ${{ secrets.NV_GITHUB_TOKEN || github.token }}
+jobs:
+  release:
+    environment: release
+    steps:
+      - run: ./release
+  notes:
+    steps:
+      - run: ./notes
+EOF
+
+expect pass job-redefines-inherited-key <<'EOF'
+env:
+  GH_TOKEN: ${{ secrets.NV_GITHUB_TOKEN || github.token }}
+jobs:
+  preflight:
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: ./preflight
+EOF
+
+expect fail bracket-and-case 'jobs.a: reads NGC_EXTERNAL_API_KEY without environment: release' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: ./check
+        env:
+          KEY: ${{ Secrets['ngc_external_api_key'] }}
+EOF
+
+# The whole secrets context carries every secret in it.
+expect fail whole-secrets-context 'jobs.a: reads NV_GITHUB_TOKEN without environment: release' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: ./dump
+        env:
+          ALL: ${{ toJSON(secrets) }}
+EOF
+
+expect pass unguarded-secret <<'EOF'
+jobs:
+  build:
+    steps:
+      - run: ./build
+        env:
+          CACHE_TOKEN: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
+          NGC_KEY: ${{ secrets.NGC_NCP_DEV_KEY }}
+EOF
+
+# Script text that mentions a secret is not an expression, so not a read.
+expect pass script-text-is-not-a-read <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "set secrets.NV_GITHUB_TOKEN in the release environment"
+EOF
+
+expect fail multi-line-expression 'jobs.a: reads NV_GITHUB_TOKEN without environment: release' <<'EOF'
+jobs:
+  a:
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{
+            secrets.NV_GITHUB_TOKEN
+            || github.token }}
+EOF
+
+# A literal block keeps the newline inside the expression.
+expect fail literal-block-expression 'jobs.a: reads NV_GITHUB_TOKEN without environment: release' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: |
+          echo "${{
+            secrets.NV_GITHUB_TOKEN }}"
+EOF
+
+# An env written as one expression cannot be split by key, so the whole
+# expression counts for every job.
+expect fail workflow-env-expression 'jobs.a: reads NV_GITHUB_TOKEN without environment: release' <<'EOF'
+env: ${{ fromJSON(secrets.NV_GITHUB_TOKEN) }}
+jobs:
+  a:
+    steps:
+      - run: ./x
+EOF
+
+# The check cannot tell which keys a job env expression sets, so the
+# workflow-level key still counts.
+expect fail job-env-expression 'jobs.a: reads NV_GITHUB_TOKEN without environment: release' <<'EOF'
+env:
+  GH_TOKEN: ${{ secrets.NV_GITHUB_TOKEN }}
+jobs:
+  a:
+    env: ${{ fromJSON(vars.JOB_ENV) }}
+    steps:
+      - run: ./x
+EOF
+
+# yq parses this, but a job must be a map, so the check cannot run.
+expect error job-is-not-a-map <<'EOF'
+jobs:
+  a: ./x
+EOF
+
+expect error unparseable-yaml <<'EOF'
+jobs:
+  a: [unclosed
+EOF
+
+# A longer name that starts with a guarded one is a different secret.
+expect pass guarded-name-prefix <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: ./x
+        env:
+          T: ${{ secrets.NV_GITHUB_TOKEN_OLD }}
+EOF
+}
+
+"${check}" >/dev/null || fail "a repository workflow reads a release secret outside its environment"
+
+echo "test-check-workflow-environments: all checks passed"

@@ -16,9 +16,9 @@ on:
       - ".github/actions/**"
       - "tools/ci/check-workflow-expressions"
       - "tools/ci/test-check-workflow-expressions"
+      - "tools/ci/check-workflow-environments"
+      - "tools/ci/test-check-workflow-environments"
       - "tools/ci/test-codeql-fork-metadata"
-      - "tools/ci/check-service-path"
-      - "tools/ci/test-check-service-path"
   pull_request:
     branches: [main, 'release-**', 'release/**']
     paths:
@@ -26,9 +26,9 @@ on:
       - ".github/actions/**"
       - "tools/ci/check-workflow-expressions"
       - "tools/ci/test-check-workflow-expressions"
+      - "tools/ci/check-workflow-environments"
+      - "tools/ci/test-check-workflow-environments"
       - "tools/ci/test-codeql-fork-metadata"
-      - "tools/ci/check-service-path"
-      - "tools/ci/test-check-service-path"
 
 concurrency:
   group: actionlint-${{ github.ref }}
@@ -74,8 +74,12 @@ jobs:
         # untrusted. This also runs the checker's own tests.
         run: bash tools/ci/test-check-workflow-expressions
 
+      - name: Check that release secrets are read only inside their environment
+        # A job that reads an environment secret without declaring the
+        # environment gets an empty value; where it falls back to
+        # github.token, nothing reports it. This also runs the checker's own
+        # tests.
+        run: bash tools/ci/test-check-workflow-environments
+
       - name: Check CodeQL fork comment routing
         run: bash tools/ci/test-codeql-fork-metadata
-
-      - name: Check the image push service path validator
-        run: bash tools/ci/test-check-service-path

@@ -96,8 +96,9 @@ jobs:
 
       - name: Log in to the chart registry
         id: registry
-        # The render pulls the charts the stack pins from this registry. Same
-        # login as chart-push-manual.yml. Upstream runs require both secrets;
+        # The render pulls the charts the stack pins from this registry. The
+        # bump workflows log in the same way; tools/ci/test-refresh-compute-plane-goldens
+        # keeps them in step with this one. Upstream runs require both secrets;
         # fork repositories and PRs from forks may omit them and skip this check.
         env:
           NGC_KEY: ${{ secrets.NGC_NCP_DEV_KEY }}

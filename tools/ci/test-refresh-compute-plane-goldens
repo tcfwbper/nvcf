@@ -51,15 +51,15 @@ workflow_has() {
 }
 
 # All three render the same way: helm and helmfile at the pins build-test.yml
-# renders the charts with, and the registry login chart-push-manual.yml uses.
-# Both are read from those workflows rather than repeated here.
-login="$(grep -F 'helm registry login' "${workflows}/chart-push-manual.yml" | sed 's/^[[:space:]]*//')"
-test -n "${login}" || fail "chart-push-manual.yml no longer logs in with helm registry login"
+# renders the charts with, and the registry login compute-plane-goldens.yml
+# uses. Both are read from those workflows rather than repeated here.
+login="$(grep -F 'helm registry login' "${workflows}/compute-plane-goldens.yml" | sed 's/^[[:space:]]*//')"
+test -n "${login}" || fail "compute-plane-goldens.yml no longer logs in with helm registry login"
 pins="$(grep -E '^[[:space:]]+HELM(FILE)?_(VERSION|SHA256): ' "${workflows}/build-test.yml" | sed 's/^[[:space:]]*//' | sort -u)"
 test "$(wc -l <<<"${pins}")" -eq 4 || fail "build-test.yml no longer pins one helm and one helmfile: ${pins}"
 for workflow in chart-version-bump.yml stack-pin-bump.yml compute-plane-goldens.yml; do
   test "$(grep -cF -- "${login}" "${workflows}/${workflow}")" -eq 1 \
-    || fail "${workflow} does not log in to the chart registry once, as chart-push-manual.yml does"
+    || fail "${workflow} does not log in to the chart registry once, as compute-plane-goldens.yml does"
   while IFS= read -r pin; do
     workflow_has "${workflow}" "${pin}"
   done <<<"${pins}"
