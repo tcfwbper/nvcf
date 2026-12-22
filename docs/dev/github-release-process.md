@@ -60,7 +60,32 @@ publish mode, release branch cut, release candidate, and the umbrella
 availability check then fail. The bump jobs and tag release fall back to
 `GITHUB_TOKEN` without an error, and their pushes and releases start no
 further workflow. `tools/ci/check-workflow-environments` fails any job
-that reads these secrets outside the environment.
+whose expressions read these secrets outside the environment.
+
+The deployment rule checks a ref's name, not who created the ref. A
+release workflow runs the workflow file and tools at the commit it runs
+on, so anyone who can create a matching tag or branch on their own
+commit could run their code with the secrets. The environment depends on
+two repository rulesets. Create them together with the environment:
+
+- A tag ruleset on `*-v*` and `**/v*` that restricts creations,
+  updates, and deletions. Restricting updates and deletions keeps an
+  existing release tag from being moved to another commit, or deleted
+  and recreated.
+- A branch ruleset on `release-deploy/stacks/**/*` that restricts
+  creations. A trailing `**` alone does not cross a `/`, so it would
+  miss the `release-deploy/stacks/<stack>/vX.Y` branches.
+
+Their bypass lists hold only the account that owns `NV_GITHUB_TOKEN` and
+the maintainers who tag patches by hand. A bypass list takes teams,
+roles, and apps, not single users, so add each through one of them.
+Release automation pushes tags and creates the `deploy/stacks/`
+maintenance branches with that token, so releases fail if its account is
+missing. Pushes to the default branch and to existing `release-*`
+branches need no new rule: the existing branch rulesets already require
+a reviewed pull request. Umbrella `nvcf/<version>` tags match neither
+pattern. Keep the ruleset patterns in step with the environment's
+deployment rule and with the tag triggers of `release-tags`.
 
 Each maintenance branch runs its own copy of `release-tags`. The
 `deploy/stacks/` maintenance branches carry the environment through a

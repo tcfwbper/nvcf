@@ -16,10 +16,16 @@
 #
 # A job reads a secret when a ${{ }} expression in any string under the job
 # references it, as secrets.NAME or secrets['NAME'] in any letter case, or
-# references the whole secrets context (as in toJSON(secrets)). For example,
-# secrets.NV_GITHUB_TOKEN and Secrets['nv_github_token'] read NV_GITHUB_TOKEN;
-# secrets.NV_GITHUB_TOKEN_OLD does not; `run: echo secrets.NV_GITHUB_TOKEN`
-# is script text, not an expression, so it does not either.
+# references the whole secrets context: bare (toJSON(secrets)), through the
+# object filter (secrets.*), or with a computed key (secrets[vars.NAME]),
+# any of which can reach every secret. For example, secrets.NV_GITHUB_TOKEN
+# and Secrets['nv_github_token'] read NV_GITHUB_TOKEN;
+# secrets.NV_GITHUB_TOKEN_OLD does not. Text is not a read:
+# `run: echo secrets.NV_GITHUB_TOKEN` is script text, not an expression, and
+# ${{ 'secrets.NV_GITHUB_TOKEN' }} is a string literal.
+#
+# A job declares the environment by name, in either the scalar or the
+# object form, compared without regard to letter case as GitHub does.
 #
 # Workflow-level env resolves inside each job, so a workflow-level env key
 # that references a secret counts for every job. A job whose own env
@@ -29,9 +35,11 @@
 #
 # Not covered: `secrets: inherit` on a reusable workflow call (plain text,
 # not an expression; no workflow here uses it, and the called workflow's
-# own jobs are checked in its own file), and a `}}` inside a string literal
-# within an expression, which ends the scanned expression early. An
-# unclosed ${{ scans on to the next }}, which can only add findings.
+# own jobs are checked in its own file), and expressions that do not
+# parse. An unclosed ${{ is scanned up to the next }} or the end of the
+# text, and the quote of an unclosed string literal is taken as a plain
+# character, so both can only add findings. actionlint rejects them, and the actionlint workflow
+# runs it before this check.
 #
 # Requires yq (v4) and jq, both preinstalled on GitHub-hosted Ubuntu runners.
 #
@@ -85,21 +93,41 @@ for f in "${files[@]}"; do
   # status set -e does not see: a jq error must stop the check, not leave
   # the file reported clean.
   report="$(printf '%s' "${json}" | jq -r --argjson table "${environment_secrets}" '
-    # Guarded secret names that the ${{ }} expressions in text reference.
-    # Only expressions are scanned, so a script that prints the word
-    # "secrets" is not a read. A bare secrets context (not followed by . or
-    # [) carries every secret. [\s\S] rather than . because an expression
-    # in a literal block (run: |) can span lines, and . stops at a newline.
+    # Guarded secret names that the ${{ }} expressions in text reference;
+    # the header lists the rules with examples. An expression ends at the
+    # first }} outside a string literal, or at the end of the text when it
+    # never closes. [^}] also takes a newline, so an expression in a
+    # literal block (run: |) can span lines. A literal is tried first, and
+    # a quote that opens no closed literal is taken as a plain character. A
+    # literal does not run past the next ${{, so an apostrophe in plain text
+    # (don\u0027t) after an unclosed ${{ cannot pair with a quote in the next
+    # expression and hide it. Every character is consumed by some
+    # alternative, so the body always reaches }} or the end of the text and
+    # the match never backtracks.
+    #
+    # In each expression, secrets[\u0027NAME\u0027] becomes secrets.NAME and
+    # every other literal is emptied. $context skips a property that is only
+    # named secrets, as in steps.load.outputs.secrets or x-secrets (GitHub
+    # names can contain -). (?i:) scopes case-insensitive matching because
+    # Oniguruma rejects these lookbehinds under the i flag.
     def reads($text):
-      ([$text | match("\\$\\{\\{([\\s\\S]*?)\\}\\}"; "g") | .captures[0].string] | join("\n")) as $exprs
-      | if ($exprs | test("\\bsecrets\\b(?!\\s*[.\\[])"; "i")) then ($table | keys)
+      "\u0027(?:[^\u0027$]|\\$(?!\\{\\{)|\u0027\u0027)*\u0027" as $literal
+      | "(?<![\\w.-])(?i:secrets)" as $context
+      | ([$text | match("\\$\\{\\{((?:" + $literal + "|[^}]|\\}(?!\\}))*)(?:\\}\\}|\\z)"; "g")
+          | .captures[0].string
+          | gsub("(?<ref>" + $context + "\\s*\\[\\s*\u0027(?<key>[\\w-]*)\u0027\\s*\\])|" + $literal;
+                 if .ref then "secrets.\(.key)" else "\u0027\u0027" end)]
+         | join("\n")) as $exprs
+      | if ($exprs | test($context + "(?!\\s*\\.\\s*\\w)")) then ($table | keys)
         else [$table | keys[] as $name
-              | select($exprs | test("\\bsecrets\\s*(\\.\\s*" + $name + "\\b|\\[\\s*\u0027" + $name + "\u0027\\s*\\])"; "i"))
+              | select($exprs | test($context + "(?i:\\s*\\.\\s*" + $name + ")\\b"))
               | $name]
         end;
     def text: [.. | strings] | join("\n");
+    # GitHub matches environment names without regard to case.
     def environment_name:
-      if (.environment | type) == "object" then .environment.name else .environment end;
+      (if (.environment | type) == "object" then .environment.name else .environment end)
+      | if type == "string" then ascii_downcase else . end;
 
     def env_map: if type == "object" then . else {} end;
 
@@ -116,7 +144,7 @@ for f in "${files[@]}"; do
     | (reads(($spec | text) + "\n" + $inherited)) as $names
     | ($spec | environment_name) as $declared
     | $names[]
-    | select($table[.] != $declared)
+    | select(($table[.] | ascii_downcase) != $declared)
     | "jobs.\($job): reads \(.) without environment: \($table[.])"')" \
     || { echo "check-workflow-environments: cannot check ${f}" >&2; exit 2; }
   while IFS= read -r line; do

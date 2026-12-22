@@ -14,10 +14,12 @@ trap 'rm -rf -- "${work_dir}"' EXIT
 
 fail() { echo "test-check-workflow-environments: $*" >&2; exit 1; }
 
-# expect <pass|fail|error> <name> [grep pattern for the report]; workflow on
-# stdin. error means the check could not run (exit 2).
+# expect <pass|fail|error> <name> [grep pattern for the report ...]; workflow
+# on stdin. Every pattern must appear in the report. error means the check
+# could not run (exit 2).
 expect() {
-  local want=$1 name=$2 pattern=${3:-}
+  local want=$1 name=$2 pattern
+  shift 2
   local file="${work_dir}/${name}.yml" out rc=0
   cat > "${file}"
   out="$("${check}" "${file}" 2>&1)" || rc=$?
@@ -26,9 +28,9 @@ expect() {
       [ "${rc}" -eq 0 ] || fail "${name}: expected pass, got ${rc}: ${out}" ;;
     fail)
       [ "${rc}" -eq 1 ] || fail "${name}: expected exit 1, got ${rc}: ${out}"
-      if [ -n "${pattern}" ]; then
+      for pattern in "$@"; do
         grep -Fq -- "${pattern}" <<<"${out}" || fail "${name}: report lacks '${pattern}': ${out}"
-      fi ;;
+      done ;;
     error)
       [ "${rc}" -eq 2 ] || fail "${name}: expected exit 2, got ${rc}: ${out}" ;;
   esac
@@ -115,7 +117,9 @@ jobs:
 EOF
 
 # The whole secrets context carries every secret in it.
-expect fail whole-secrets-context 'jobs.a: reads NV_GITHUB_TOKEN without environment: release' <<'EOF'
+expect fail whole-secrets-context \
+  'jobs.a: reads NV_GITHUB_TOKEN without environment: release' \
+  'jobs.a: reads NGC_EXTERNAL_API_KEY without environment: release' <<'EOF'
 jobs:
   a:
     steps:
@@ -132,6 +136,8 @@ jobs:
         env:
           CACHE_TOKEN: ${{ secrets.BAZEL_REMOTE_CACHE_TOKEN }}
           NGC_KEY: ${{ secrets.NGC_NCP_DEV_KEY }}
+          SPACED: ${{ secrets . BAZEL_REMOTE_CACHE_TOKEN }}
+          BRACKET: ${{ secrets['NGC_NCP_DEV_KEY'] }}
 EOF
 
 # Script text that mentions a secret is not an expression, so not a read.
@@ -204,6 +210,128 @@ jobs:
       - run: ./x
         env:
           T: ${{ secrets.NV_GITHUB_TOKEN_OLD }}
+EOF
+
+# The object filter selects every secret in the context.
+expect fail object-filter \
+  'jobs.a: reads NV_GITHUB_TOKEN without environment: release' \
+  'jobs.a: reads NGC_EXTERNAL_API_KEY without environment: release' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: ./dump
+        env:
+          ALL: ${{ toJSON(secrets.*) }}
+EOF
+
+# A computed key can name any secret.
+expect fail computed-key \
+  'jobs.a: reads NV_GITHUB_TOKEN without environment: release' \
+  'jobs.a: reads NGC_EXTERNAL_API_KEY without environment: release' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: ./x
+        env:
+          T: ${{ secrets[vars.TOKEN_NAME] }}
+EOF
+
+# A string literal is text, not a reference, even when it spells one.
+expect pass string-literal-is-not-a-read <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "$MESSAGE"
+        env:
+          MESSAGE: ${{ 'secrets.NV_GITHUB_TOKEN and secrets[''NGC_EXTERNAL_API_KEY'']' }}
+EOF
+
+# A }} inside a string literal does not end the expression, so the read
+# after it still counts.
+expect fail braces-in-string-literal 'jobs.a: reads NV_GITHUB_TOKEN without environment: release' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: ./x
+        env:
+          T: ${{ format('{0}}}', 'x') && secrets.NV_GITHUB_TOKEN }}
+EOF
+
+# A property named secrets on another object, or a name that only
+# contains secrets, is not the secrets context.
+expect pass property-named-secrets <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: ./x
+        env:
+          ALL: ${{ steps.load.outputs.secrets }}
+          ONE: ${{ steps.load.outputs.secrets.NV_GITHUB_TOKEN }}
+          DASHED: ${{ steps.load-secrets.outputs.secrets-list }}
+EOF
+
+# An unclosed string literal is invalid and actionlint rejects it, but its
+# quote is then taken as a plain character, so the read before it counts.
+expect fail unclosed-literal 'jobs.a: reads NV_GITHUB_TOKEN without environment: release' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: ./x
+        env:
+          T: ${{ secrets.NV_GITHUB_TOKEN && 'x }}
+EOF
+
+# A ${{ that never closes is invalid and actionlint rejects it, but it is
+# still scanned up to the next }} or the end of the text, so a read in it
+# counts, and an apostrophe in it cannot hide the expression after it.
+expect fail unclosed-expression-reads \
+  'jobs.a: reads NV_GITHUB_TOKEN without environment: release' \
+  'jobs.b: reads NGC_EXTERNAL_API_KEY without environment: release' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ secrets.NV_GITHUB_TOKEN"
+  b:
+    steps:
+      - run: echo "${{ x don't ${{ secrets.NGC_EXTERNAL_API_KEY == 'x' }}"
+EOF
+
+# A ${{ that never closes is not an expression; actionlint rejects it. The
+# string literals after it must not make the scan backtrack until jq gives
+# up, which would stop the check with exit 2.
+expect pass unclosed-expression <<EOF
+jobs:
+  a:
+    steps:
+      - run: echo \${{ x $(printf " 'a%d'" $(seq 1 40))
+EOF
+
+# GitHub matches environment names without regard to case.
+expect pass environment-name-case <<'EOF'
+jobs:
+  a:
+    environment: Release
+    steps:
+      - run: ./x
+        env:
+          T: ${{ secrets.NV_GITHUB_TOKEN }}
+  b:
+    environment:
+      name: RELEASE
+    steps:
+      - run: ./x
+        env:
+          T: ${{ secrets.NGC_EXTERNAL_API_KEY }}
+EOF
+
+expect fail environment-name-differs 'jobs.a: reads NV_GITHUB_TOKEN without environment: release' <<'EOF'
+jobs:
+  a:
+    environment: releases
+    steps:
+      - run: ./x
+        env:
+          T: ${{ secrets.NV_GITHUB_TOKEN }}
 EOF
 }
 
