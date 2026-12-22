@@ -14,8 +14,9 @@ trap 'rm -rf -- "${work_dir}"' EXIT
 
 fail() { echo "test-check-workflow-environments: $*" >&2; exit 1; }
 
-# expect <pass|fail|error> <name> [grep pattern for the report ...]; workflow
-# on stdin. Every pattern must appear in the report. error means the check
+# expect <pass|fail|error> <name> [text in the report ...]; workflow on
+# stdin. For fail, every text must appear in the report, as a fixed string;
+# one written as !TEXT means TEXT must not appear. error means the check
 # could not run (exit 2).
 expect() {
   local want=$1 name=$2 pattern
@@ -29,7 +30,11 @@ expect() {
     fail)
       [ "${rc}" -eq 1 ] || fail "${name}: expected exit 1, got ${rc}: ${out}"
       for pattern in "$@"; do
-        grep -Fq -- "${pattern}" <<<"${out}" || fail "${name}: report lacks '${pattern}': ${out}"
+        if [ "${pattern#!}" != "${pattern}" ]; then
+          ! grep -Fq -- "${pattern#!}" <<<"${out}" || fail "${name}: report has '${pattern#!}': ${out}"
+        else
+          grep -Fq -- "${pattern}" <<<"${out}" || fail "${name}: report lacks '${pattern}': ${out}"
+        fi
       done ;;
     error)
       [ "${rc}" -eq 2 ] || fail "${name}: expected exit 2, got ${rc}: ${out}" ;;
@@ -257,8 +262,8 @@ jobs:
           T: ${{ format('{0}}}', 'x') && secrets.NV_GITHUB_TOKEN }}
 EOF
 
-# A property named secrets on another object, or a name that only
-# contains secrets, is not the secrets context.
+# A property named secrets on another object, even with whitespace around
+# the dot, or a name that only contains secrets, is not the secrets context.
 expect pass property-named-secrets <<'EOF'
 jobs:
   a:
@@ -268,6 +273,24 @@ jobs:
           ALL: ${{ steps.load.outputs.secrets }}
           ONE: ${{ steps.load.outputs.secrets.NV_GITHUB_TOKEN }}
           DASHED: ${{ steps.load-secrets.outputs.secrets-list }}
+          SPACED: ${{ steps.load.outputs . secrets }}
+          SPACED_ONE: ${{ steps.load.outputs . secrets . NV_GITHUB_TOKEN }}
+      - run: |
+          echo "${{ steps.load.outputs
+            .	secrets }}"
+EOF
+
+# Whitespace around the dot does not hide a real read, and the read stays
+# one secret by name rather than the whole context.
+expect fail spaced-read \
+  'jobs.a: reads NV_GITHUB_TOKEN without environment: release' \
+  '!NGC_EXTERNAL_API_KEY' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: ./x
+        env:
+          T: ${{ secrets . NV_GITHUB_TOKEN }}
 EOF
 
 # An unclosed string literal is invalid and actionlint rejects it, but its

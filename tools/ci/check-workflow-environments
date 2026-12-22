@@ -15,10 +15,11 @@
 # inside the environment.
 #
 # A job reads a secret when a ${{ }} expression in any string under the job
-# references it, as secrets.NAME or secrets['NAME'] in any letter case, or
-# references the whole secrets context: bare (toJSON(secrets)), through the
-# object filter (secrets.*), or with a computed key (secrets[vars.NAME]),
-# any of which can reach every secret. For example, secrets.NV_GITHUB_TOKEN
+# references it as secrets.NAME or secrets['NAME'], in any letter case and
+# with or without whitespace around the dot or bracket. A job reads every
+# secret when it references the whole secrets context: bare
+# (toJSON(secrets)), through the object filter (secrets.*), or with a
+# computed key (secrets[vars.NAME]). For example, secrets.NV_GITHUB_TOKEN
 # and Secrets['nv_github_token'] read NV_GITHUB_TOKEN;
 # secrets.NV_GITHUB_TOKEN_OLD does not. Text is not a read:
 # `run: echo secrets.NV_GITHUB_TOKEN` is script text, not an expression, and
@@ -38,8 +39,8 @@
 # own jobs are checked in its own file), and expressions that do not
 # parse. An unclosed ${{ is scanned up to the next }} or the end of the
 # text, and the quote of an unclosed string literal is taken as a plain
-# character, so both can only add findings. actionlint rejects them, and the actionlint workflow
-# runs it before this check.
+# character, so both can only add findings. actionlint rejects them, and
+# the actionlint workflow runs it before this check.
 #
 # Requires yq (v4) and jq, both preinstalled on GitHub-hosted Ubuntu runners.
 #
@@ -106,21 +107,25 @@ for f in "${files[@]}"; do
     # the match never backtracks.
     #
     # In each expression, secrets[\u0027NAME\u0027] becomes secrets.NAME and
-    # every other literal is emptied. $context skips a property that is only
-    # named secrets, as in steps.load.outputs.secrets or x-secrets (GitHub
-    # names can contain -). (?i:) scopes case-insensitive matching because
-    # Oniguruma rejects these lookbehinds under the i flag.
+    # every other literal is emptied. Then whitespace around each dot is
+    # removed, because GitHub skips it between tokens, so
+    # steps.load.outputs . secrets reads as steps.load.outputs.secrets.
+    # $context skips a property that is only named secrets, as in
+    # steps.load.outputs.secrets or x-secrets (GitHub names can contain -).
+    # (?i:) scopes case-insensitive matching because Oniguruma rejects these
+    # lookbehinds under the i flag.
     def reads($text):
       "\u0027(?:[^\u0027$]|\\$(?!\\{\\{)|\u0027\u0027)*\u0027" as $literal
       | "(?<![\\w.-])(?i:secrets)" as $context
       | ([$text | match("\\$\\{\\{((?:" + $literal + "|[^}]|\\}(?!\\}))*)(?:\\}\\}|\\z)"; "g")
           | .captures[0].string
           | gsub("(?<ref>" + $context + "\\s*\\[\\s*\u0027(?<key>[\\w-]*)\u0027\\s*\\])|" + $literal;
-                 if .ref then "secrets.\(.key)" else "\u0027\u0027" end)]
+                 if .ref then "secrets.\(.key)" else "\u0027\u0027" end)
+          | gsub("\\s*\\.\\s*"; ".")]
          | join("\n")) as $exprs
-      | if ($exprs | test($context + "(?!\\s*\\.\\s*\\w)")) then ($table | keys)
+      | if ($exprs | test($context + "(?!\\.\\w)")) then ($table | keys)
         else [$table | keys[] as $name
-              | select($exprs | test($context + "(?i:\\s*\\.\\s*" + $name + ")\\b"))
+              | select($exprs | test($context + "(?i:\\." + $name + ")\\b"))
               | $name]
         end;
     def text: [.. | strings] | join("\n");
